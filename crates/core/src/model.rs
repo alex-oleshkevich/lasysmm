@@ -134,6 +134,8 @@ pub struct Chat {
     pub kind: ChatKind,
     pub title: String,
     pub messages: Vec<Message>,
+    /// Столько первых сообщений пришло вместе с папкой: просьбами человека они не считаются.
+    pub foreign: usize,
     pub caption: String,
     pub comment: String,
     pub version: Option<u32>,
