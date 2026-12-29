@@ -674,6 +674,7 @@ impl Workspace {
         };
         match deleted {
             Ok(()) => {
+                self.schedule.reply = None;
                 if let Doomed::Client(id) = doomed {
                     self.fresh.remove(&id);
                     self.schedule.only = self.schedule.only.filter(|only| *only != id);
