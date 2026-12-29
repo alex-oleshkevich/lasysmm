@@ -68,6 +68,8 @@ All work is in Denrei, project `SMM`, through the `mcp__denrei__*` tools. Beads 
 - **Publishing is optional** and off by default. The schedule works the same without it.
 - **Search needs no key of its own** by default. Brave and Exa are a choice.
 - **Models are the user's choice**: OpenRouter or any compatible service.
+- **Draw interface ideas on screenshots of the app.** Take them with `live-testing` (`docs/mockups` if the screen cannot be reached), draw the
+  change on top and show the PNG. This covers every proposal about a screen, motion too: its frames or a clip on the same screenshot.
 - **Few tests**: only for logic that can lose data, money or a post. The rest is checked on the screen, after every epic.
 - **The user writes Russian and gets Russian answers**, short and plain. The interface, `docs/`, the README and code comments are in
   Russian; this file and the skills are in English.
