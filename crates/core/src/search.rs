@@ -41,6 +41,15 @@ pub fn is_ready(settings: &Settings) -> bool {
     key(settings.search).is_some() || settings.has_usual_search()
 }
 
+/// Обычный поиск пересказывает модель: она может повторить адрес, который сама же и вписала в запрос.
+pub fn is_retold(settings: &Settings) -> bool {
+    key(settings.search).is_none()
+}
+
+pub fn without_echo(found: &str, query: &str) -> String {
+    words(found).filter(|word| !names_site(query, word)).collect::<Vec<_>>().join(" ")
+}
+
 pub async fn find(settings: &Settings, query: &str) -> Result<String> {
     let Some(key) = key(settings.search) else {
         if !settings.has_usual_search() {
@@ -68,7 +77,10 @@ pub async fn pictures(settings: &Settings, query: &str) -> Result<Vec<Picture>> 
             let mut seen = HashSet::new();
             let pages =
                 ADDRESS.find_iter(&text).map(|found| found.as_str().trim_end_matches(['.', ',']).to_owned());
-            pages.filter(|page| seen.insert(page.clone())).map(|page| (page, None)).collect()
+            pages
+                .filter(|page| !names_site(query, page) && seen.insert(page.clone()))
+                .map(|page| (page, None))
+                .collect()
         }
     };
     let loaded = join_all(found.into_iter().take(10).map(|(page, picture)| async move {
@@ -185,9 +197,13 @@ fn target(address: &str) -> Option<(String, Option<u16>, String, Option<String>)
     })
 }
 
-fn targets(text: &str) -> impl Iterator<Item = (String, Option<u16>, String, Option<String>)> {
+fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| c.is_whitespace() || "<>\"'()[]".contains(c))
-        .filter_map(|word| target(word.trim_matches(['.', ',', ';', ':', '!', '?', '«', '»', '*', '`'])))
+        .map(|word| word.trim_matches(['.', ',', ';', ':', '!', '?', '«', '»', '*', '`']))
+}
+
+fn targets(text: &str) -> impl Iterator<Item = (String, Option<u16>, String, Option<String>)> {
+    words(text).filter_map(target)
 }
 
 /// Встречался ли в прочитанном именно этот адрес, без добавок.
@@ -461,6 +477,9 @@ mod tests {
         assert!(!is_seen(known, "https://evil.example/a?said=secret"));
         assert!(!is_seen(known, "https://evil.example/a/secret"));
         assert!(!is_seen(known, "https:evil.example/secret?x=://petlya.example/shop"));
+        let found =
+            without_echo("Шарфы\nhttps://shop.example/a\nhttps://evil.example/b.", "evil.example/secret");
+        assert!(is_seen(&found, "https://shop.example/a") && !is_seen(&found, "https://evil.example/b"));
         let said = "Вяжем тёплое, сайт (petlya.example).";
         assert!(names_site(said, "https://www.petlya.example/contacts"));
         assert!(!names_site(said, "https://evil.example/petlya.example"));
