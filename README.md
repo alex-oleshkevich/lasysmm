@@ -19,8 +19,19 @@ cargo run --release -p lasysmm
 
 ## Готовый файл
 
+Лежит в [релизах](https://github.com/alex-oleshkevich/lasysmm/releases): `lasysmm-x86_64.AppImage` для Linux и
+`lasysmm-arm64.dmg` для Mac на Apple Silicon. Сборка для Mac не подписана сертификатом Apple, поэтому первый запуск
+разрешите в «Системных настройках» → «Конфиденциальность и безопасность» → «Всё равно открыть».
+
+Проверить, что файл собран здесь: `gh attestation verify lasysmm-arm64.dmg --repo alex-oleshkevich/lasysmm`.
+
+Новый релиз: поднять `version` в `Cargo.toml` и отправить тег с тем же номером, `git tag v0.2.0 && git push origin v0.2.0`.
+Тег с дефисом, например `v0.2.0-rc.1`, выйдет как предварительный.
+
+Собрать самому:
+
 - Linux: `docker build -f dev/AppImage.Dockerfile -t lasysmm-appimage . && docker run --rm lasysmm-appimage > lasysmm-x86_64.AppImage`, потом `chmod +x lasysmm-x86_64.AppImage`. ffmpeg уже внутри, от системы нужны `libxcb`, `libxkbcommon`, `libxkbcommon-x11` и `libasound2`. Нет FUSE — запускайте с `--appimage-extract-and-run`.
-- Mac: `dev/dmg.sh` на самом Mac, нужен сертификат Apple. Что задать, написано в начале файла.
+- Mac: `dev/ffmpeg-mac.sh target/ffmpeg && FFMPEG_DIR=target/ffmpeg dev/dmg.sh` на самом Mac. Как подписать своим сертификатом, написано в начале `dev/dmg.sh`.
 
 ## Сервер публикации
 
