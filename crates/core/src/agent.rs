@@ -27,6 +27,8 @@ const MAX_STEPS: usize = 40;
 const MAX_TITLE: usize = 40;
 const MAX_ADDRESSES: usize = 1000;
 const MAX_TEXT_FIXES: u32 = 2;
+/// Начало строки о видео, которое заказано, но ещё не получено.
+const ORDERED: &str = "заказ видео";
 const MAX_VIDEO_SECONDS: u32 = 15;
 /// Столько файлов модель видит сразу: каждый стоит денег.
 const SEEN: usize = 6;
@@ -445,7 +447,8 @@ impl Work {
             chat.busy = false;
             let mut late: Vec<Message> = Vec::new();
             if is_answer {
-                chat.made.clear();
+                // Незабранное видео уже оплачено: ответ невпопад не должен его потерять.
+                chat.made.retain(|made| made.starts_with(ORDERED));
                 let (read, mut seen) = (self.read.load(Ordering::Relaxed), 0);
                 (late, chat.messages) = std::mem::take(&mut chat.messages).into_iter().partition(|message| {
                     let is_user = matches!(message, Message::User { .. });
@@ -1339,7 +1342,7 @@ impl Work {
         };
         let id =
             llm.order_video(&asked.prompt, first_frame.as_deref(), asked.seconds).await.map_err(refused)?;
-        self.remember_made(format!("заказ видео «{id}»{order}"))?;
+        self.remember_made(format!("{ORDERED} «{id}»{order}"))?;
         Ok(id)
     }
 
@@ -1355,17 +1358,16 @@ impl Work {
             llm => llm?,
         };
         let client_id = self.client_id()?;
-        let order = format!(", {} с: {} {:?}", asked.seconds, asked.prompt, asked.image);
+        let image = asked.image.as_deref().unwrap_or("нет");
+        let order = format!(", seconds {}, image {image}, prompt: {}", asked.seconds, asked.prompt);
         let name = match self.made_before("видео", &order)? {
             Some(name) => name,
             None => {
-                let id = match find_made(&self.store.chat(self.chat_id)?.made, "заказ видео", &order)
-                {
+                let id = match find_made(&self.store.chat(self.chat_id)?.made, ORDERED, &order) {
                     Some(id) => id,
                     None => {
                         let made = self.store.chat(self.chat_id)?.made;
-                        if let Some(open) = made.iter().find(|made| made.starts_with("заказ видео"))
-                        {
+                        if let Some(open) = made.iter().find(|made| made.starts_with(ORDERED)) {
                             return Err(anyhow!(
                                 "сначала забери оплаченное, повтори make_video с теми же аргументами: {open}"
                             )
@@ -1384,11 +1386,13 @@ impl Work {
                         ordered.inspect_err(|_| self.has_video.store(false, Ordering::Relaxed))?
                     }
                 };
-                let ordered = format!("заказ видео «{id}»{order}");
+                let ordered = format!("{ORDERED} «{id}»{order}");
                 let forget =
                     || self.store.edit_chat(self.chat_id, |chat| chat.made.retain(|made| *made != ordered));
                 let made = match llm.video(&id).await {
                     Err(error @ LlmError::Refused(_)) => {
+                        // Прежнее «да» уже потрачено: на новую попытку спросим снова.
+                        self.remember_made(format!("видео не вышло{order}"))?;
                         forget()?;
                         return Err(refused(error));
                     }
