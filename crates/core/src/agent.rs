@@ -621,6 +621,7 @@ impl Work {
         Ok(())
     }
 
+    /// Документ проверяем целиком: адрес можно спрятать и в имени клиента, и в названии раздела.
     fn check_addresses(&self, text: &str) -> Result<()> {
         search::addresses(text).try_for_each(|address| self.check_address(address))
     }
@@ -929,6 +930,8 @@ impl Work {
                     )
                     .into());
                 }
+                let new = about::set_title(&self.store.about(id), &name);
+                self.check_addresses(&new)?;
                 let handle = handle.trim().trim_start_matches('@').to_owned();
                 let is_new_handle = client.handle.is_empty() || self.asked_for(&[&handle.to_lowercase()])?;
                 self.store.edit_client(id, |client| {
@@ -938,12 +941,11 @@ impl Work {
                         client.handle = handle;
                     }
                 })?;
-                self.store.save_about(id, &about::set_title(&self.store.about(id), &name))?;
+                self.store.save_about(id, &new)?;
                 Ok(Done::Text("Записал.".into()))
             }
             "remember" => {
                 let Remember { text, for_all, section } = arguments(call)?;
-                self.check_addresses(&text)?;
                 if for_all {
                     if self.asked_for(&["не для всех"])?
                         || !self.asked_for(&[
@@ -963,6 +965,7 @@ impl Work {
                         )
                         .into());
                     }
+                    self.check_addresses(&text)?;
                     let shared = self.store.shared();
                     let rule = text.trim().trim_start_matches("- ");
                     self.store.save_shared(format!("{}\n- {rule}\n", shared.trim_end()).trim_start())?;
@@ -971,6 +974,7 @@ impl Work {
                     let section = section.filter(|name| !name.trim().is_empty());
                     let section = section.as_deref().unwrap_or("Как говорит");
                     let new = about::remember(&self.store.about(id), section, &text);
+                    self.check_addresses(&new)?;
                     // Правило могла подсказать чужая страница, а в документе оно останется навсегда.
                     if !wants_remembered(&self.said()?) {
                         self.show(Message::Proposal {
@@ -1078,7 +1082,8 @@ impl Work {
         if old == asked.text.trim() {
             return Ok(Done::Text("Там уже так и написано.".into()));
         }
-        self.check_addresses(&asked.text)?;
+        let text = about::set_section(&text, &asked.section, &asked.text);
+        self.check_addresses(&text)?;
         if !about::is_empty(&old) && written.get(&asked.section) != Some(&old) {
             self.show(Message::Proposal {
                 section: asked.section,
@@ -1087,7 +1092,6 @@ impl Work {
             });
             return Ok(Done::Text("Раздел уже заполнен. Человек увидит предложение и решит сам.".into()));
         }
-        let text = about::set_section(&text, &asked.section, &asked.text);
         self.store.save_about(id, &text)?;
         let now = about::section(&text, &asked.section).unwrap_or_default();
         written.insert(asked.section, now);
