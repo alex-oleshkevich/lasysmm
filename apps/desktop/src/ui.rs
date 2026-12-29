@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use gpui::{Animation, AnimationExt, accesskit::Role};
+use gpui::{Animation, AnimationElement, AnimationExt, accesskit::Role};
 use gpui::{
-    AnyElement, App, Div, ElementId, FontWeight, Hsla, ObjectFit, Pixels, SharedString, Stateful, Svg,
-    Transformation, div, img, percentage, prelude::*, px, svg,
+    App, Div, ElementId, FontWeight, Hsla, ObjectFit, Pixels, SharedString, Stateful, Svg,
+    TimedTransformation, Transformation, div, ease_out_quint, img, prelude::*, px, svg,
 };
 use lasysmm_core::model::Client;
 use lasysmm_core::store::Store;
@@ -14,14 +15,22 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
     svg().path(SharedString::from(format!("icons/{name}.svg"))).size(px(size)).flex_none().text_color(color)
 }
 
-pub fn spinner(size: f32, cx: &App) -> AnyElement {
-    icon("spinner", size, colors(cx).ink)
-        .with_animation(
-            "spinner",
-            Animation::new(std::time::Duration::from_millis(900)).repeat(),
-            |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
-        )
-        .into_any_element()
+pub fn spinner(size: f32, cx: &App) -> Svg {
+    // Обычная анимация перерисовывала бы всё окно на каждом кадре.
+    let turn = TimedTransformation::rotation(Duration::from_millis(900), Transformation::default());
+    icon("spinner", size, colors(cx).ink).with_timed_transformation(turn)
+}
+
+/// Проявляется, приходя со сдвига `from`. Место занимает сразу, соседи не двигаются.
+pub fn appear(id: impl Into<ElementId>, ms: u64, from: (f32, f32), body: Div) -> AnimationElement<Div> {
+    body.relative().with_animation(
+        id,
+        Animation::new(Duration::from_millis(ms)).with_easing(ease_out_quint()),
+        move |body, done| {
+            let rest = 1.0 - done;
+            body.opacity(done).left(px(from.0 * rest)).top(px(from.1 * rest))
+        },
+    )
 }
 
 fn base(id: impl Into<ElementId>, label: &SharedString) -> Stateful<Div> {

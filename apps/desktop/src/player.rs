@@ -14,13 +14,23 @@ pub struct PlayerView {
 }
 
 impl PlayerView {
-    pub fn open(path: &Path, window: &mut Window, cx: &mut App) -> Result<Entity<Self>> {
+    /// `before` держится на экране до первого кадра нового ролика.
+    pub fn open(
+        path: &Path,
+        before: Option<Arc<RenderImage>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Entity<Self>> {
         let player = Player::open(path, 960)?;
         Ok(cx.new(|cx| {
-            let mut view = Self { player, picture: None, is_ticking: false };
+            let mut view = Self { player, picture: before, is_ticking: false };
             view.start_ticking(window, cx);
             view
         }))
+    }
+
+    pub fn picture(&self) -> Option<Arc<RenderImage>> {
+        self.picture.clone()
     }
 
     pub fn position_ms(&self) -> u64 {

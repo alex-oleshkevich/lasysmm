@@ -1,5 +1,10 @@
+use std::time::Duration;
+
 use chrono::{Datelike, Days, Local, NaiveDate, Timelike};
-use gpui::{AnyElement, Context, Div, Entity, FontWeight, Subscription, Window, div, prelude::*, px};
+use gpui::{
+    Animation, AnimationExt, AnyElement, Context, Div, Entity, FontWeight, Subscription, Window, div,
+    prelude::*, px,
+};
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use lasysmm_core::model::{Chat, ChatKind, Client, Status};
 use lasysmm_core::planner::{Reply, Undo};
@@ -16,6 +21,9 @@ pub struct Schedule {
     pub only: Option<i64>,
     pub input: Entity<TextareaState>,
     pub reply: Option<Reply>,
+    /// Посты, которые сейчас переставили, и их новое время: они обведены рамкой.
+    pub moved: Vec<(i64, i64)>,
+    moves: usize,
     is_thinking: bool,
     /// Праздник, для которого ещё не выбрали клиента.
     asking: Option<NaiveDate>,
@@ -35,7 +43,22 @@ impl Schedule {
                 view.ask_planner(window, cx);
             }
         });
-        Self { weeks: 0, only: None, input, reply: None, is_thinking: false, asking: None, _listen: listen }
+        Self {
+            weeks: 0,
+            only: None,
+            input,
+            reply: None,
+            moved: Vec::new(),
+            moves: 0,
+            is_thinking: false,
+            asking: None,
+            _listen: listen,
+        }
+    }
+
+    fn mark_moved(&mut self, moved: Vec<(i64, i64)>) {
+        self.moved = moved;
+        self.moves += 1;
     }
 }
 
@@ -86,6 +109,14 @@ impl Workspace {
             let answer = asked.await.unwrap_or_else(|_| Err(anyhow::anyhow!("Прервалось")));
             let _ = view.update(cx, |view: &mut Self, cx| {
                 view.schedule.is_thinking = false;
+                if let Ok(reply) = &answer {
+                    let store = &crate::hub::hub(cx).store;
+                    let moved = reply.undo.iter().filter_map(|undo| {
+                        let (Undo::Move { chat_id, .. } | Undo::Restore { chat_id, .. }) = undo;
+                        Some((*chat_id, store.chat(*chat_id).ok()?.kit?.at))
+                    });
+                    view.schedule.mark_moved(moved.collect());
+                }
                 view.schedule.reply = Some(match answer {
                     Ok(reply) => reply,
                     Err(error) => Reply { text: error.to_string(), undo: Vec::new() },
@@ -99,6 +130,11 @@ impl Workspace {
 
     fn undo(&mut self, undo: Vec<Undo>, cx: &mut Context<Self>) {
         self.schedule.reply = Some(Reply { text: "Вернул как было.".into(), undo: Vec::new() });
+        let moved = undo.iter().map(|undo| match undo {
+            Undo::Move { chat_id, at } => (*chat_id, *at),
+            Undo::Restore { chat_id, kit } => (*chat_id, kit.at),
+        });
+        self.schedule.mark_moved(moved.collect());
         self.on_server(cx, move |hub, _| async move { hub.planner.undo(&hub.settings, undo).await });
     }
 
@@ -156,6 +192,7 @@ impl Workspace {
                 .bg(c.paper)
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.schedule.weeks += by;
+                    view.schedule.moved.clear();
                     cx.notify();
                 }))
         };
@@ -192,23 +229,23 @@ impl Workspace {
         });
         let weeks: Vec<AnyElement> = weeks.collect();
 
+        let plan = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(head)
+            .children(trouble.map(|bar| div().px(px(20.0)).pb(px(12.0)).child(bar)))
+            .child(names)
+            .children(weeks)
+            .child(self.planner_line(cx));
+        let side = self.schedule_side(cx);
         div()
             .flex_1()
             .min_h_0()
             .flex()
-            .child(self.schedule_side(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(head)
-                    .children(trouble.map(|bar| div().px(px(20.0)).pb(px(12.0)).child(bar)))
-                    .child(names)
-                    .children(weeks)
-                    .child(self.planner_line(cx)),
-            )
+            .child(self.steady("plan-side", c.side, side))
+            .child(self.arriving("plan", self.shift, c.paper, plan))
             .into_any_element()
     }
 
@@ -252,6 +289,7 @@ impl Workspace {
             .child(words("Все клиенты".into(), format!("{count} {} в плане", posts_word(count)), false))
             .on_click(cx.listener(|view, _, _, cx| {
                 view.schedule.only = None;
+                view.schedule.moved.clear();
                 cx.notify();
             }));
         let rows: Vec<AnyElement> =
@@ -280,6 +318,7 @@ impl Workspace {
                         .child(words(client.name.clone(), below, is_bad))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.schedule.only = Some(id);
+                            view.schedule.moved.clear();
                             if view.client.as_ref().is_none_or(|client| client.id != id) {
                                 view.open_client(id, window, cx);
                                 view.show_tab(Tab::Schedule, window, cx);
@@ -438,6 +477,7 @@ impl Workspace {
     fn schedule_card(&self, at: i64, chat: &Chat, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let id = chat.id;
+        let is_moved = self.schedule.moved.contains(&(id, at));
         let at = local(at);
         let client = self.clients.iter().find(|client| client.id == chat.client_id);
         let version = chat.kit.as_ref().map_or(1, |kit| kit.version);
@@ -497,6 +537,14 @@ impl Workspace {
                     )
                     .child(div().truncate().child(chat.title.clone())),
             )
+            .when(is_moved, |card| {
+                let ring = div().absolute().inset_0().rounded(px(7.0)).border_2().border_color(c.ink);
+                card.relative().child(ring.with_animation(
+                    ("moved", self.schedule.moves),
+                    Animation::new(Duration::from_secs(1)),
+                    |ring, done| ring.opacity(((1.0 - done) / 0.4).min(1.0)),
+                ))
+            })
             .on_click(cx.listener(move |view, _, window, cx| view.go(Place::Chat(id), window, cx)))
             .when(can_move, |card| {
                 card.on_drag(Dragged { id, title: chat.title.clone() }, |dragged, _, _, cx| {
@@ -572,6 +620,9 @@ impl Workspace {
 
     pub fn show_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = tab;
+        if self.page() != self.page {
+            self.turn(0.0);
+        }
         self.menu = None;
         self.notice = None;
         let input = if tab == Tab::Work { &self.composer } else { &self.schedule.input };
