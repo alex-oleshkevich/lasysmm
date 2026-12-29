@@ -6,6 +6,9 @@ const MAX_CAPTION: usize = 2200;
 const MAX_HASHTAGS: usize = 30;
 const MAX_MENTIONS: usize = 20;
 
+/// Задаёт код, а не модель: «да» на её собственные слова согласием не считается.
+pub const VIDEO_QUESTION: &str = "Снять видео? Это платно.";
+
 static TELLS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         r"(?i)не просто [^.!?\n]{2,60}[,—–-]\s*(?:а|но|это) ",
@@ -64,9 +67,48 @@ pub fn limits(caption: &str) -> Vec<String> {
     found
 }
 
+/// Сколько видео человек разрешил заказать. Уговорить модель на трату могла чужая страница,
+/// поэтому при любом отрицании ответ — ноль, и человека спросят.
+pub fn videos_allowed(said: &str, question: &str) -> usize {
+    let said = said.to_lowercase();
+    let words: Vec<&str> =
+        said.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    let has = |list: &[&str]| words.iter().any(|word| list.contains(word));
+    if has(&["не", "нет", "нельзя", "незачем", "потом", "передумал", "передумала", "отмена", "стоп"])
+    {
+        return 0;
+    }
+    let verbs = ["сними", "снять", "сделай", "сгенерируй"];
+    let asks = words.windows(2).any(|pair| verbs.contains(&pair[0]) && pair[1] == "видео");
+    if asks || has(&["оживи", "оживить", "анимируй"]) {
+        return 3;
+    }
+    let agrees = ["да", "ага", "угу", "давай", "ок", "конечно", "снимай", "можно"];
+    let is_yes = !words.is_empty() && words.iter().all(|word| agrees.contains(word));
+    usize::from(is_yes && question == VIDEO_QUESTION)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::problems;
+    use super::{VIDEO_QUESTION, problems, videos_allowed};
+
+    #[test]
+    fn a_paid_video_needs_the_persons_own_consent() {
+        assert_eq!(videos_allowed("Оживи этот снимок", ""), 3);
+        assert_eq!(videos_allowed("сними видео про шарф", ""), 3);
+        assert_eq!(videos_allowed("Да, давай!", VIDEO_QUESTION), 1);
+        for (said, question) in [
+            ("не надо, оживи потом", ""),
+            ("нет", VIDEO_QUESTION),
+            ("да, но сначала поправь подпись", VIDEO_QUESTION),
+            ("да", "Поправить подпись и снять видео?"),
+            ("сгенерируй картинку", ""),
+            ("собери ролик из этого видео", ""),
+            ("", VIDEO_QUESTION),
+        ] {
+            assert_eq!(videos_allowed(said, question), 0, "{said}");
+        }
+    }
 
     #[test]
     fn a_cliche_is_a_problem_unless_the_client_says_so() {
