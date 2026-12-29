@@ -11,7 +11,7 @@ chrono.workspace = true
 futures = "0.3"
 gpui = "0.3.0"
 gpui-component = "1.1.0"
-gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 lasysmm-core = { path = "../../crates/core" }
 notify-rust = "4.19.1"
