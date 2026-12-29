@@ -59,7 +59,8 @@ sh dev/box.sh cargo build --workspace --locked
 
 ## Hard rules
 
-- **Commit and push only when the user asks.**
+- **Commit when the user asks. After every deploy push `master` and the release tag to `origin`** without asking again, and see that CI is green.
+  The repository is public: no secrets, no real client data.
 - **Live runs happen in the sandbox**, with its own data folder, key file and scripted services. The user's screen, keyring, keys and
   accounts stay out of it.
 - **Keys** live in the system keyring only: never in a file, a log, an error text or a `Debug` output.
