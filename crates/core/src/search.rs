@@ -151,6 +151,7 @@ pub struct Page {
     pub title: String,
     pub text: String,
     pub pictures: Vec<String>,
+    pub links: Vec<String>,
     pub colors: Vec<String>,
     pub fonts: Vec<String>,
 }
@@ -169,9 +170,38 @@ pub async fn fetch_picture(address: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn parse(address: &str) -> Option<Url> {
+    let address = address.trim();
+    Url::parse(&if address.contains("://") { address.into() } else { format!("https://{address}") }).ok()
+}
+
+/// Адрес таким, каким его откроет `fetch`: сайт, порт, путь и запрос.
+fn target(address: &str) -> Option<(String, Option<u16>, String, Option<String>)> {
+    let url = parse(address)?;
+    let host = url.host_str()?.trim_start_matches("www.").to_owned();
+    let is_plain = matches!(url.scheme(), "http" | "https") && url.username().is_empty();
+    (is_plain && url.password().is_none() && host.contains('.')).then(|| {
+        (host, url.port(), url.path().trim_end_matches('/').to_owned(), url.query().map(str::to_owned))
+    })
+}
+
+fn targets(text: &str) -> impl Iterator<Item = (String, Option<u16>, String, Option<String>)> {
+    text.split(|c: char| c.is_whitespace() || "<>\"'()[]".contains(c))
+        .filter_map(|word| target(word.trim_matches(['.', ',', ';', ':', '!', '?', '«', '»', '*', '`'])))
+}
+
+/// Встречался ли в прочитанном именно этот адрес, без добавок.
+pub fn is_seen(known: &str, address: &str) -> bool {
+    target(address).is_some_and(|asked| targets(known).any(|seen| seen == asked))
+}
+
+/// Назвал ли человек этот сайт: по нему агент ходит свободно.
+pub fn names_site(said: &str, address: &str) -> bool {
+    target(address).is_some_and(|asked| targets(said).any(|named| named.0 == asked.0))
+}
+
 async fn fetch(address: &str, max_bytes: usize) -> Result<(Url, String, Vec<u8>)> {
-    let address = if address.contains("://") { address.into() } else { format!("https://{address}") };
-    let url = Url::parse(&address).context("такого адреса не бывает")?;
+    let url = parse(address).context("такого адреса не бывает")?;
     if !is_allowed(&url) {
         bail!("такой адрес открывать нельзя");
     }
@@ -298,6 +328,7 @@ struct Html {
     tag: Regex,
     title: Regex,
     picture: Regex,
+    link: Regex,
     color: Regex,
     font: Regex,
 }
@@ -312,6 +343,7 @@ static HTML: LazyLock<Html> = LazyLock::new(|| {
         tag: regex(r"(?s)<[^>]*>"),
         title: regex(r"(?is)<title[^>]*>(.*?)</title>"),
         picture: regex(r#"(?i)(?:<meta[^>]+og:image["'][^>]+content=|<img[^>]+?src=)["']([^"']+)["']"#),
+        link: regex(r#"(?i)<a\b[^>]*?\shref=["']([^"'#]+)"#),
         color: regex(r"#[0-9a-fA-F]{6}\b"),
         font: regex(r#"(?i)font-family\s*:\s*["']?([^;"',}<]{2,40})"#),
     }
@@ -323,22 +355,24 @@ fn page(url: &Url, html: &str) -> Page {
     let body = regex.hidden.replace_all(html, " ");
     let body = regex.breaks.replace_all(&body, "\n");
     let text: String = plain(&body).chars().take(MAX_PAGE_CHARS).collect();
-    let mut pictures: Vec<String> = regex
-        .picture
-        .captures_iter(html)
-        .filter_map(|found| url.join(&entities(&found[1])).ok())
-        .filter(|url| matches!(url.scheme(), "http" | "https") && !url.path().ends_with(".svg"))
-        .map(String::from)
-        .collect();
-    let mut seen = HashSet::new();
-    pictures.retain(|picture| seen.insert(picture.clone()));
-    pictures.truncate(20);
+    let addresses = |found: &Regex, count: usize| -> Vec<String> {
+        let mut seen = HashSet::new();
+        found
+            .captures_iter(html)
+            .filter_map(|found| url.join(&entities(&found[1])).ok())
+            .filter(|url| matches!(url.scheme(), "http" | "https") && !url.path().ends_with(".svg"))
+            .map(String::from)
+            .filter(|address| seen.insert(address.clone()))
+            .take(count)
+            .collect()
+    };
     let common = |found: regex::Matches<'_, '_>| top(found.map(|m| m.as_str().to_lowercase()), 8);
     Page {
         url: url.to_string(),
         title,
         text,
-        pictures,
+        pictures: addresses(&regex.picture, 20),
+        links: addresses(&regex.link, 40),
         colors: common(regex.color.find_iter(html)),
         fonts: top(regex.font.captures_iter(html).map(|found| found[1].trim().to_owned()), 4),
     }
@@ -421,12 +455,26 @@ mod tests {
     }
 
     #[test]
+    fn a_page_cannot_make_the_agent_carry_data_out() {
+        let known = "сайт: https://www.petlya.example/shop/ и https://evil.example/a";
+        assert!(is_seen(known, "http://petlya.example/shop"));
+        assert!(!is_seen(known, "https://evil.example/a?said=secret"));
+        assert!(!is_seen(known, "https://evil.example/a/secret"));
+        assert!(!is_seen(known, "https:evil.example/secret?x=://petlya.example/shop"));
+        let said = "Вяжем тёплое, сайт (petlya.example).";
+        assert!(names_site(said, "https://www.petlya.example/contacts"));
+        assert!(!names_site(said, "https://evil.example/petlya.example"));
+        assert!(!names_site(said, "https://petlya.example@evil.example/"));
+    }
+
+    #[test]
     fn a_page_becomes_text_pictures_and_colors() {
         let html = r#"<title>Петля &amp; Ко</title><style>a{color:#B3272D;font-family:'Unbounded',serif}</style>
-            <script>var x = "<p>нет</p>"</script><h1>Шарфы</h1><p>от&nbsp;90 &#8364;</p><img src="/a.jpg">"#;
+            <script>var x = "<p>нет</p>"</script><h1>Шарфы</h1><p>от&nbsp;90 &#8364;</p><img src="/a.jpg"><a class="x" href="../about">О нас</a>"#;
         let page = page(&Url::parse("https://petlya.example/shop/").unwrap(), html);
         assert_eq!(page.title, "Петля & Ко");
-        assert_eq!(page.text, "Петля & Ко\nШарфы\nот 90 €");
+        assert_eq!(page.text, "Петля & Ко\nШарфы\nот 90 €\nО нас");
+        assert_eq!(page.links, ["https://petlya.example/about"]);
         assert_eq!(page.pictures, ["https://petlya.example/a.jpg"]);
         assert_eq!((page.colors, page.fonts), (vec!["#b3272d".into()], vec!["Unbounded".into()]));
     }
