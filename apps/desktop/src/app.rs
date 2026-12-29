@@ -253,7 +253,13 @@ impl Workspace {
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hub = hub(cx).clone();
         self.clients = hub.store.clients().unwrap_or_default();
-        self.chats = hub.store.chats().unwrap_or_default();
+        let before = std::mem::replace(&mut self.chats, hub.store.chats().unwrap_or_default());
+        if self.tab == Tab::Schedule {
+            let slot = |chat: &Chat| Some((chat.id, chat.kit.as_ref()?.at));
+            let before: Vec<_> = before.iter().filter_map(slot).collect();
+            let now = self.chats.iter().filter_map(slot);
+            self.schedule.moved.extend(now.filter(|slot| !before.contains(slot)));
+        }
         let wanted = self.client.as_ref().map(|client| client.id).or(hub.settings.last_client);
         self.client =
             self.clients.iter().find(|client| Some(client.id) == wanted).or(self.clients.first()).cloned();

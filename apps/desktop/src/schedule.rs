@@ -21,9 +21,8 @@ pub struct Schedule {
     pub only: Option<i64>,
     pub input: Entity<TextareaState>,
     pub reply: Option<Reply>,
-    /// Посты, которые сейчас переставили, и их новое время: они обведены рамкой.
+    /// Посты, которые переставили при открытом расписании, и их новое время: они обведены рамкой.
     pub moved: Vec<(i64, i64)>,
-    moves: usize,
     is_thinking: bool,
     /// Праздник, для которого ещё не выбрали клиента.
     asking: Option<NaiveDate>,
@@ -49,16 +48,10 @@ impl Schedule {
             input,
             reply: None,
             moved: Vec::new(),
-            moves: 0,
             is_thinking: false,
             asking: None,
             _listen: listen,
         }
-    }
-
-    fn mark_moved(&mut self, moved: Vec<(i64, i64)>) {
-        self.moved = moved;
-        self.moves += 1;
     }
 }
 
@@ -109,14 +102,6 @@ impl Workspace {
             let answer = asked.await.unwrap_or_else(|_| Err(anyhow::anyhow!("Прервалось")));
             let _ = view.update(cx, |view: &mut Self, cx| {
                 view.schedule.is_thinking = false;
-                if let Ok(reply) = &answer {
-                    let store = &crate::hub::hub(cx).store;
-                    let moved = reply.undo.iter().filter_map(|undo| {
-                        let (Undo::Move { chat_id, .. } | Undo::Restore { chat_id, .. }) = undo;
-                        Some((*chat_id, store.chat(*chat_id).ok()?.kit?.at))
-                    });
-                    view.schedule.mark_moved(moved.collect());
-                }
                 view.schedule.reply = Some(match answer {
                     Ok(reply) => reply,
                     Err(error) => Reply { text: error.to_string(), undo: Vec::new() },
@@ -130,11 +115,6 @@ impl Workspace {
 
     fn undo(&mut self, undo: Vec<Undo>, cx: &mut Context<Self>) {
         self.schedule.reply = Some(Reply { text: "Вернул как было.".into(), undo: Vec::new() });
-        let moved = undo.iter().map(|undo| match undo {
-            Undo::Move { chat_id, at } => (*chat_id, *at),
-            Undo::Restore { chat_id, kit } => (*chat_id, kit.at),
-        });
-        self.schedule.mark_moved(moved.collect());
         self.on_server(cx, move |hub, _| async move { hub.planner.undo(&hub.settings, undo).await });
     }
 
@@ -477,7 +457,7 @@ impl Workspace {
     fn schedule_card(&self, at: i64, chat: &Chat, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let id = chat.id;
-        let is_moved = self.schedule.moved.contains(&(id, at));
+        let moved = self.schedule.moved.contains(&(id, at)).then_some(("moved", at as u64));
         let at = local(at);
         let client = self.clients.iter().find(|client| client.id == chat.client_id);
         let version = chat.kit.as_ref().map_or(1, |kit| kit.version);
@@ -537,10 +517,10 @@ impl Workspace {
                     )
                     .child(div().truncate().child(chat.title.clone())),
             )
-            .when(is_moved, |card| {
+            .when_some(moved, |card, moved| {
                 let ring = div().absolute().inset_0().rounded(px(7.0)).border_2().border_color(c.ink);
                 card.relative().child(ring.with_animation(
-                    ("moved", self.schedule.moves),
+                    moved,
                     Animation::new(Duration::from_secs(1)),
                     |ring, done| ring.opacity(((1.0 - done) / 0.4).min(1.0)),
                 ))
