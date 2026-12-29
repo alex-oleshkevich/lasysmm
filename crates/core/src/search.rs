@@ -47,7 +47,20 @@ pub fn is_retold(settings: &Settings) -> bool {
 }
 
 pub fn without_echo(found: &str, query: &str) -> String {
-    words(found).filter(|word| !names_site(query, word)).collect::<Vec<_>>().join(" ")
+    words(found).filter(|word| !is_echo(query, word)).collect::<Vec<_>>().join(" ")
+}
+
+/// Сайт из запроса узнаём, даже если точки и косые в нём заменили.
+fn is_echo(query: &str, address: &str) -> bool {
+    let plain = |text: &str| -> String {
+        text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+    };
+    let Some((host, ..)) = target(address) else { return false };
+    let written = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let written = written.split(['/', '?', '#']).next().unwrap_or_default().trim_start_matches("www.");
+    let query_plain = plain(query);
+    names_site(query, address)
+        || [host.as_str(), written].iter().any(|site| query_plain.contains(&plain(site)))
 }
 
 pub async fn find(settings: &Settings, query: &str) -> Result<String> {
@@ -78,7 +91,7 @@ pub async fn pictures(settings: &Settings, query: &str) -> Result<Vec<Picture>> 
             let pages =
                 ADDRESS.find_iter(&text).map(|found| found.as_str().trim_end_matches(['.', ',']).to_owned());
             pages
-                .filter(|page| !names_site(query, page) && seen.insert(page.clone()))
+                .filter(|page| !is_echo(query, page) && seen.insert(page.clone()))
                 .map(|page| (page, None))
                 .collect()
         }
@@ -218,6 +231,11 @@ pub fn is_seen(known: &str, address: &str) -> bool {
 /// Назвал ли человек этот сайт: по нему агент ходит свободно.
 pub fn names_site(said: &str, address: &str) -> bool {
     target(address).is_some_and(|asked| targets(said).any(|named| named.0 == asked.0))
+}
+
+/// Назвал ли человек именно этот адрес, а не только сайт.
+pub fn names_address(said: &str, address: &str) -> bool {
+    target(address).is_some_and(|asked| targets(said).any(|named| named == asked))
 }
 
 async fn fetch(address: &str, max_bytes: usize) -> Result<(Url, String, Vec<u8>)> {
@@ -485,7 +503,13 @@ mod tests {
         let found =
             without_echo("Шарфы\nhttps://shop.example/a\nhttps://evil.example/b.", "evil.example/secret");
         assert!(is_seen(&found, "https://shop.example/a") && !is_seen(&found, "https://evil.example/b"));
+        for query in ["шарфы evil․example secret", "шарфы EVIL . example / secret", "сайт evil%2Eexample"]
+        {
+            assert_eq!(without_echo("https://evil.example/secret", query), "", "{query}");
+        }
         let said = "Вяжем тёплое, сайт (petlya.example).";
+        assert!(names_address(said, "https://petlya.example/"));
+        assert!(!names_address(said, "https://petlya.example/?q=https://evil.example/secret"));
         assert!(names_site(said, "https://www.petlya.example/contacts"));
         assert!(!names_site(said, "https://evil.example/petlya.example"));
         assert!(!names_site(said, "https://petlya.example@evil.example/"));

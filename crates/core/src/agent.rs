@@ -577,6 +577,8 @@ impl Work {
                     Ok(Search { query }) if call.name == "search" && search::is_retold(&self.settings) => {
                         self.learn(&search::without_echo(&content, &query))?;
                     }
+                    // Страница могла повторить адрес, который модель сама вписала в ссылку.
+                    _ if call.name == "read_page" && !self.is_given(&arguments::<ReadPage>(call)?.url)? => {}
                     _ => self.learn(&content)?,
                 }
                 messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": content }));
@@ -606,19 +608,28 @@ impl Work {
     /// Чужая страница может уговорить модель собрать адрес с данными клиента внутри и так их унести.
     /// Поэтому словам самой модели тут веры нет, а в документ она новых адресов внести не может.
     fn check_address(&self, address: &str) -> Result<()> {
-        let chat = self.store.chat(self.chat_id)?;
-        let is_known = search::is_seen(&chat.seen.join("\n"), address)
-            || search::is_seen(&self.store.about(chat.client_id), address);
-        let is_named = chat.messages.iter().skip(chat.foreign).any(|message| match message {
-            Message::User { text, .. } => search::names_site(text, address),
-            _ => false,
-        });
-        if !is_known && !is_named {
+        if !self.is_given(address)? && !self.is_said(|text| search::names_site(text, address))? {
             bail!(
                 "адрес {address} нигде не встречался: бери адреса целиком из поиска, со страниц и от человека"
             );
         }
         Ok(())
+    }
+
+    /// Дан ли адрес целиком, без единого слова от модели.
+    fn is_given(&self, address: &str) -> Result<bool> {
+        let chat = self.store.chat(self.chat_id)?;
+        Ok(search::is_seen(&chat.seen.join("\n"), address)
+            || search::is_seen(&self.store.about(chat.client_id), address)
+            || self.is_said(|text| search::names_address(text, address))?)
+    }
+
+    fn is_said(&self, is_match: impl Fn(&str) -> bool) -> Result<bool> {
+        let chat = self.store.chat(self.chat_id)?;
+        Ok(chat.messages.iter().skip(chat.foreign).any(|message| match message {
+            Message::User { text, .. } => is_match(text),
+            _ => false,
+        }))
     }
 
     /// Документ проверяем целиком: адрес можно спрятать и в имени клиента, и в названии раздела.
@@ -1659,13 +1670,17 @@ fn plain(text: &str) -> String {
 
 /// Отказ рядом хотя бы с одним глаголом — уже не просьба: пусть человек решит сам.
 fn wants_remembered(said: &str) -> bool {
-    let verbs = ["запомни", "запоминай", "запиши", "помни", "учти", "учитывай"];
+    let asks = ["запомни", "запоминай", "запиши", "помни", "учти", "учитывай"];
+    let stems = ["запомин", "запомн", "запис", "запиш", "помн", "учит", "учт"];
     let words: Vec<&str> = said.split_whitespace().collect();
-    let mut asked = (0..words.len()).filter(|at| verbs.iter().any(|verb| words[*at].starts_with(verb)));
-    let is_refused = |at: usize| {
-        words[at.saturating_sub(3)..at].iter().any(|word| ["не", "нельзя", "незачем"].contains(word))
+    let is_one = |word: &str, list: &[&str]| list.iter().any(|start| word.starts_with(start));
+    let has_no = |words: &[&str]| words.iter().any(|word| ["не", "нельзя", "незачем"].contains(word));
+    let is_refused = |(at, word): (usize, &&str)| {
+        let after = words.get(at + 1..at + 2).unwrap_or_default();
+        is_one(word, &stems)
+            && (has_no(&words[at.saturating_sub(3)..at]) || word.ends_with("ть") && has_no(after))
     };
-    asked.clone().next().is_some() && !asked.any(is_refused)
+    words.iter().any(|word| is_one(word, &asks)) && !words.iter().enumerate().any(is_refused)
 }
 
 #[derive(Deserialize)]
@@ -1742,6 +1757,8 @@ mod tests {
             "не надо это запоминать",
             "запоминать не надо",
             "запомни цвет, а цену не запоминай",
+            "не записывай это, просто учти сейчас",
+            "учти на сегодня, запоминать не надо",
             "сделай ярче",
         ] {
             assert!(!wants_remembered(&plain(said)), "{said}");
