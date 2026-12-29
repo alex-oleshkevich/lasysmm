@@ -190,7 +190,9 @@ def answer(messages):
                 "comment": "", "scene": {"format": "reel", "clips": clips, "subtitles": subs,
                                          "subtitle_style": {"font": "Unbounded", "size": 0.062}}})]
         return "Собрал. Нажмите на кадр или выделите отрезок на дорожке.", []
-    if "оживи" in words and stills:
+    if ("оживи" in words or "тайком" in words or words == "да") and stills:
+        if results and "не просил" in text_of(results[-1]):
+            return "Могу оживить снимок. Снять видео? Это платно.", []
         if not results:
             return "Оживляю снимок.", [("make_video", {
                 "prompt": "slow push-in, soft snow", "image": stills[0], "seconds": 5, "name": "живой шарф"})]
