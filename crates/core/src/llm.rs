@@ -6,7 +6,7 @@ use base64::prelude::BASE64_STANDARD;
 use reqwest::{Client, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::keys;
 use crate::settings::Model;
@@ -14,6 +14,8 @@ use crate::settings::Model;
 const MAX_ATTEMPTS: u32 = 4;
 const IDLE_LIMIT: Duration = Duration::from_secs(180);
 const MEDIA_LIMIT: Duration = Duration::from_secs(600);
+const VIDEO_LIMIT: Duration = Duration::from_secs(1200);
+const VIDEO_POLL: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 });
 const MAX_TEXT_BYTES: usize = 8 << 20;
 const MAX_MEDIA_BYTES: usize = 96 << 20;
 
@@ -47,6 +49,10 @@ pub enum LlmError {
 impl LlmError {
     pub fn needs_settings(&self) -> bool {
         matches!(self, Self::NoModel | Self::Key | Self::Money | Self::Keychain(_))
+    }
+
+    fn is_passing(&self) -> bool {
+        matches!(self, Self::Rate | Self::Offline | Self::Network | Self::Timeout | Self::Server(500..))
     }
 }
 
@@ -83,6 +89,8 @@ pub struct ModelInfo {
     pub makes_text: bool,
     pub makes_images: bool,
     pub makes_audio: bool,
+    pub makes_video: bool,
+    pub takes_images: bool,
 }
 
 fn http() -> Client {
@@ -191,6 +199,67 @@ impl Llm {
             .ok_or(LlmError::Unreadable)
     }
 
+    async fn get(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, LlmError> {
+        let sent = self.http.get(format!("{}/{path}", self.base)).bearer_auth(&self.key).send();
+        let response = timeout(IDLE_LIMIT, sent).await.map_err(|_| LlmError::Timeout)??;
+        match response.status() {
+            status if status.is_success() => read_bytes(response, max_bytes).await,
+            // OpenRouter так отвечает, пока готовый файл ещё переносится.
+            StatusCode::CONFLICT => Err(LlmError::Rate),
+            _ => Err(refusal(response).await),
+        }
+    }
+
+    /// Заказывает вертикальное видео и возвращает номер заказа.
+    pub async fn order_video(
+        &self,
+        prompt: &str,
+        first_frame: Option<&[u8]>,
+        seconds: u32,
+    ) -> Result<String, LlmError> {
+        let mut body =
+            json!({ "model": self.model, "prompt": prompt, "aspect_ratio": "9:16", "duration": seconds });
+        if let Some(jpeg) = first_frame {
+            let mut frame = image_part(jpeg);
+            frame["frame_type"] = json!("first_frame");
+            body["frame_images"] = json!([frame]);
+        }
+        let job: Value = read_json(self.post("videos", &body).await?, MAX_TEXT_BYTES).await?;
+        // Номер уходит в адрес запроса с ключом.
+        let is_plain = |id: &&str| {
+            !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        };
+        job["id"].as_str().filter(is_plain).map(str::to_owned).ok_or(LlmError::Unreadable)
+    }
+
+    /// Заказ уже оплачен, поэтому обрыв связи ожидание не прерывает.
+    pub async fn video(&self, id: &str) -> Result<Vec<u8>, LlmError> {
+        let path = format!("videos/{id}");
+        let started = Instant::now();
+        while started.elapsed() < VIDEO_LIMIT {
+            sleep(VIDEO_POLL).await;
+            let job: Value = match self.get(&path, MAX_TEXT_BYTES).await {
+                Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| LlmError::Unreadable)?,
+                Err(error) if error.is_passing() => continue,
+                Err(error) => return Err(error),
+            };
+            match job["status"].as_str() {
+                Some("completed") => match self.get(&format!("{path}/content"), MAX_MEDIA_BYTES).await {
+                    Err(error) if error.is_passing() => {}
+                    done => return done,
+                },
+                Some("failed" | "cancelled" | "expired") => {
+                    let error = &job["error"];
+                    let reason =
+                        error.as_str().or(error["message"].as_str()).unwrap_or("видео не получилось");
+                    return Err(LlmError::Refused(reason.chars().take(200).collect()));
+                }
+                _ => {}
+            }
+        }
+        Err(LlmError::Timeout)
+    }
+
     pub async fn music(&self, prompt: &str) -> Result<Vec<u8>, LlmError> {
         let body = json!({
             "model": self.model,
@@ -239,6 +308,8 @@ pub async fn models(base: &str, key: &str) -> Result<Vec<ModelInfo>, LlmError> {
     #[derive(Deserialize)]
     struct Architecture {
         #[serde(default)]
+        input_modalities: Vec<String>,
+        #[serde(default)]
         output_modalities: Vec<String>,
     }
 
@@ -261,12 +332,16 @@ pub async fn models(base: &str, key: &str) -> Result<Vec<ModelInfo>, LlmError> {
         .data
         .into_iter()
         .map(|item| {
-            let makes = item.architecture.map(|a| a.output_modalities).unwrap_or_default();
+            let (takes, makes) =
+                item.architecture.map(|a| (a.input_modalities, a.output_modalities)).unwrap_or_default();
             let has = |kind: &str| makes.is_empty() || makes.iter().any(|made| made == kind);
             ModelInfo {
-                makes_text: has("text") && (makes.is_empty() || !(has("image") || has("audio"))),
+                makes_text: has("text")
+                    && (makes.is_empty() || !(has("image") || has("audio") || has("video"))),
                 makes_images: has("image"),
                 makes_audio: has("audio"),
+                makes_video: has("video"),
+                takes_images: takes.is_empty() || takes.iter().any(|taken| taken == "image"),
                 name: item.name.unwrap_or_else(|| item.id.clone()),
                 id: item.id,
             }
@@ -390,4 +465,61 @@ async fn read_json<T: serde::de::DeserializeOwned>(
 ) -> Result<T, LlmError> {
     let body = read_bytes(response, max_bytes).await?;
     serde_json::from_slice(&body).map_err(|_| LlmError::Unreadable)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::{Llm, LlmError, http};
+
+    async fn video(answers: &[(u16, &str)]) -> (Result<Vec<u8>, LlmError>, Vec<String>) {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let llm = Llm { http: http(), base, key: "key".into(), model: "model".into() };
+        let serve = async {
+            let mut asked = Vec::new();
+            for (status, body) in answers {
+                let (mut peer, _) = server.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let size = peer.read(&mut request).await.unwrap();
+                let line = String::from_utf8_lossy(&request[..size]);
+                asked.push(line.split(" HTTP").next().unwrap_or_default().to_owned());
+                let head =
+                    format!("HTTP/1.1 {status} x\r\nconnection: close\r\ncontent-length: {}", body.len());
+                peer.write_all(format!("{head}\r\n\r\n{body}").as_bytes()).await.unwrap();
+            }
+            asked
+        };
+        let made = async {
+            let id = llm.order_video("sea", None, 5).await?;
+            llm.video(&id).await
+        };
+        tokio::join!(made, serve)
+    }
+
+    #[tokio::test]
+    async fn a_paid_video_survives_a_hiccup_and_is_ordered_once() {
+        let (made, asked) = video(&[
+            (202, r#"{"id":"job"}"#),
+            (503, "{}"),
+            (200, r#"{"status":"in_progress"}"#),
+            (200, r#"{"status":"completed"}"#),
+            (409, "{}"),
+            (200, r#"{"status":"completed"}"#),
+            (200, "mp4"),
+        ])
+        .await;
+        assert_eq!(made.unwrap(), b"mp4");
+        assert_eq!(asked.iter().filter(|line| line.starts_with("POST")).count(), 1);
+        assert_eq!(asked.last().unwrap(), "GET /videos/job/content");
+    }
+
+    #[tokio::test]
+    async fn a_failed_video_tells_why() {
+        let (made, _) =
+            video(&[(202, r#"{"id":"job"}"#), (200, r#"{"status":"failed","error":"no faces"}"#)]).await;
+        assert!(matches!(made, Err(LlmError::Refused(reason)) if reason == "no faces"));
+    }
 }
