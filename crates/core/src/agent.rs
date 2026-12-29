@@ -608,7 +608,14 @@ impl Work {
     /// Чужая страница может уговорить модель собрать адрес с данными клиента внутри и так их унести.
     /// Поэтому словам самой модели тут веры нет, а в документ она новых адресов внести не может.
     fn check_address(&self, address: &str) -> Result<()> {
-        if !self.is_given(address)? && !self.is_said(|text| search::names_site(text, address))? {
+        if self.is_said(|text| search::names_site(text, address))? {
+            return Ok(());
+        }
+        self.check_given(address)
+    }
+
+    fn check_given(&self, address: &str) -> Result<()> {
+        if !self.is_given(address)? {
             bail!(
                 "адрес {address} нигде не встречался: бери адреса целиком из поиска, со страниц и от человека"
             );
@@ -633,8 +640,9 @@ impl Work {
     }
 
     /// Документ проверяем целиком: адрес можно спрятать и в имени клиента, и в названии раздела.
+    /// Адресам из документа верим, поэтому свою ссылку на сайт человека модель туда не впишет.
     fn check_addresses(&self, text: &str) -> Result<()> {
-        search::addresses(text).try_for_each(|address| self.check_address(address))
+        search::addresses(text).try_for_each(|address| self.check_given(address))
     }
 
     /// Без связи ждём сами: сообщение уйдёт, когда она вернётся.
