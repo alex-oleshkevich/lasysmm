@@ -67,46 +67,30 @@ pub fn limits(caption: &str) -> Vec<String> {
     found
 }
 
-/// Сколько видео человек разрешил заказать. Уговорить модель на трату могла чужая страница,
-/// поэтому при любом отрицании ответ — ноль, и человека спросят.
-pub fn videos_allowed(said: &str, question: &str) -> usize {
+/// Согласие на платное видео — только короткое «да» на вопрос приложения. По словам просьбы его не угадать:
+/// «оживи подпись» — не про видео, а уговорить модель на трату могла и чужая страница.
+pub fn agrees_to_video(said: &str, question: &str) -> bool {
     let said = said.to_lowercase();
-    let words: Vec<&str> =
-        said.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
-    let has = |list: &[&str]| words.iter().any(|word| list.contains(word));
-    if has(&["не", "нет", "нельзя", "незачем", "потом", "передумал", "передумала", "отмена", "стоп"])
-    {
-        return 0;
-    }
-    let verbs = ["сними", "снять", "сделай", "сгенерируй"];
-    let asks = words.windows(2).any(|pair| verbs.contains(&pair[0]) && pair[1] == "видео");
-    if asks || has(&["оживи", "оживить", "анимируй"]) {
-        return 3;
-    }
-    let agrees = ["да", "ага", "угу", "давай", "ок", "конечно", "снимай", "можно"];
-    let is_yes = !words.is_empty() && words.iter().all(|word| agrees.contains(word));
-    usize::from(is_yes && question == VIDEO_QUESTION)
+    let mut words = said.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).peekable();
+    let agrees = ["да", "ага", "угу", "давай", "ок", "конечно", "снимай"];
+    question == VIDEO_QUESTION && words.peek().is_some() && words.all(|word| agrees.contains(&word))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{VIDEO_QUESTION, problems, videos_allowed};
+    use super::{VIDEO_QUESTION, agrees_to_video, problems};
 
     #[test]
-    fn a_paid_video_needs_the_persons_own_consent() {
-        assert_eq!(videos_allowed("Оживи этот снимок", ""), 3);
-        assert_eq!(videos_allowed("сними видео про шарф", ""), 3);
-        assert_eq!(videos_allowed("Да, давай!", VIDEO_QUESTION), 1);
+    fn a_paid_video_needs_a_plain_yes_to_the_apps_question() {
+        assert!(agrees_to_video("Да, давай!", VIDEO_QUESTION));
         for (said, question) in [
-            ("не надо, оживи потом", ""),
-            ("нет", VIDEO_QUESTION),
-            ("да, но сначала поправь подпись", VIDEO_QUESTION),
             ("да", "Поправить подпись и снять видео?"),
-            ("сгенерируй картинку", ""),
-            ("собери ролик из этого видео", ""),
+            ("да, но сначала поправь подпись", VIDEO_QUESTION),
+            ("не надо", VIDEO_QUESTION),
+            ("оживи подпись", VIDEO_QUESTION),
             ("", VIDEO_QUESTION),
         ] {
-            assert_eq!(videos_allowed(said, question), 0, "{said}");
+            assert!(!agrees_to_video(said, question), "{said}");
         }
     }
 
