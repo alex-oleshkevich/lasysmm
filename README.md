@@ -16,6 +16,7 @@ cargo run --release -p lasysmm
 поиск. Поиск с OpenRouter работает без отдельного ключа, Brave Search и Exa — по желанию. Ключи лежат в системном хранилище паролей.
 
 Данные: `~/.local/share/lasysmm` на Linux, `~/Library/Application Support/lasysmm` на Mac.
+Файлы, чаты и версии клиента лежат в его папке, её выбирают кнопкой «Открыть папку клиента».
 
 ## Готовый файл
 
