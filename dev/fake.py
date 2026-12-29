@@ -45,7 +45,7 @@ def text_of(message):
 
 def is_said(message):
     """Слова человека, а не снимки после look: у тех первой идёт подпись «имя файла»."""
-    return message["role"] == "user" and bool(text_of(message).strip()) and not text_of(message).startswith("«")
+    return message["role"] == "user" and bool(text_of(message).strip()) and not text_of(message).startswith(("«", "Уже готово"))
 
 
 def files_of(system):
