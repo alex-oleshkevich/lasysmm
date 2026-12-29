@@ -774,6 +774,10 @@ impl Workspace {
         // Слева от вкладок; на Mac там ещё кнопки окна.
         let taken = if cfg!(target_os = "macos") { 220.0 } else { 140.0 };
         let room = (f32::from(window.viewport_size().width) / 2.0 - taken).max(120.0);
+        let back = |cx: &mut Context<Self>| {
+            ui::icon_button("back", "chevron-left", "Назад", cx)
+                .on_click(cx.listener(|view, _, window, cx| view.go(Place::New, window, cx)))
+        };
         let head = self.client.as_ref().filter(|_| is_split).map(|client| {
             let store = &hub(cx).store;
             let avatar = ui::avatar(client, store, 22.0);
@@ -784,15 +788,16 @@ impl Workspace {
                 .gap(px(7.0))
                 .max_w(px(room))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    ui::icon_button("back", "chevron-left", "Назад", cx)
-                        .on_click(cx.listener(|view, _, window, cx| view.go(Place::New, window, cx))),
-                )
+                .child(back(cx))
                 .child(avatar)
                 .child(
                     div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(client.name.clone()),
                 )
                 .child(div().flex_1().min_w_0().truncate().text_color(c.dim).child(title))
+        });
+        let is_adding = self.tab == Tab::Work && self.place == Place::NewClient && !self.clients.is_empty();
+        let leave = is_adding.then(|| {
+            div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(back(cx))
         });
         let settings = (!is_split && self.welcome.is_none()).then(|| {
             div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
@@ -811,7 +816,7 @@ impl Workspace {
                     .border_color(c.line)
                     .text_size(px(13.0))
                     .text_color(c.ink)
-                    .child(div().min_w_0().flex().children(head).children(settings)),
+                    .child(div().min_w_0().flex().children(head).children(leave).children(settings)),
             )
             .child(
                 div()
