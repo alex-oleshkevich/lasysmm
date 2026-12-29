@@ -11,6 +11,7 @@ optional publishing server that the user hosts.
 | any feature | `docs/product.md`: what the app promises, and what was cut on purpose |
 | a screen or words a person reads | the `interface` skill, `docs/mockups` |
 | releases, the schedule, `apps/server` | the `publishing` skill |
+| an issue, an epic, a feature page or a version | Tracking below |
 | GPUI code | the `gpui-kit` skill; this app imports `gpui` and `gpui_component` directly |
 
 ## Skills
@@ -46,6 +47,20 @@ sh dev/box.sh cargo build --workspace --locked
 - `docker build -f dev/AppImage.Dockerfile` runs cargo past the queue. Here build `--target tools`, run `cargo build --release` in that image
   with `~/.cargo` and `~/.rustup` mounted, then `sh dev/appimage.sh target/release/lasysmm target/dist/lasysmm-x86_64.AppImage`.
 
+## Tracking
+
+All work is in Denrei, project `SMM`, through the `mcp__denrei__*` tools. Beads is retired: never run `bd`; each old bead names its new key in
+`external_ref`. If the tools are missing, say so and do not track work in a file.
+
+- **Issue first.** Whatever the user asks for gets an issue in Russian before the code, with its epic, `apps` (`Приложение`, `Сервер`) and
+  `release`. Acceptance criteria are GIVEN/WHEN/THEN, one result each, and cover the failure too.
+- **Mark a criterion `passed` only after you saw it in the window.** CI and reading the code do not count. What nobody saw goes to an issue of
+  its own.
+- **Feature pages** are under `Specs` and are attached to their epic. When behavior changes, edit `docs/product.md` first, then the page, and
+  replace its screenshots: `reference_upload` and `reference_add` on the issue, then `![name.png](file:FILE_ID)` in the page.
+- **Releases are planned in Denrei, the tag ships them.** Both apps share the version in `Cargo.toml`. Before the tag, the release holds its
+  issues and Russian release notes. After GitHub has the files, call `release_ship`.
+
 ## What the user decided
 
 - **Keep it simple.** The smallest thing that does the job. Three entities only: client, chat, version.
@@ -67,5 +82,4 @@ sh dev/box.sh cargo build --workspace --locked
 - **Paid requests** (models, pictures, music) are never repeated without the person asking. A finished result is kept across a restart.
 - **What comes from the model, web pages and the server is hostile**: check file names, addresses and sizes before use.
 - **A comment** is one line in Russian for a fact the code cannot show. No module headers, no comments that restate a name.
-- **Tasks are in beads**: `bd ready`, `bd show ID`. Close a task after its live check.
 - **Say what was not checked.** Mac, real OpenRouter search and real Instagram have not been tried yet.
