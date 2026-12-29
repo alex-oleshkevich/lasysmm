@@ -598,7 +598,7 @@ impl Work {
             search::is_seen(&known, address)
         };
         let chat = self.store.chat(self.chat_id)?;
-        let is_named = users(&chat).any(|message| match message {
+        let is_named = chat.messages.iter().skip(chat.foreign).any(|message| match message {
             Message::User { text, .. } => search::names_site(text, address),
             _ => false,
         });
@@ -981,7 +981,7 @@ impl Work {
     fn said(&self) -> Result<String> {
         let chat = self.store.chat(self.chat_id)?;
         let mut said = String::new();
-        for message in chat.messages.iter().rev() {
+        for message in chat.messages.iter().skip(chat.foreign).rev() {
             match message {
                 Message::User { text, .. } if said.is_empty() => {
                     said = text.to_lowercase();
