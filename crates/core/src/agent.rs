@@ -1165,9 +1165,14 @@ impl Work {
         ] });
         match llm.chat(&[asked], &[], |_| {}).await {
             Ok(reply) => Ok(Done::Text(reply.text)),
-            Err(LlmError::Refused(_) | LlmError::Server(_)) => {
+            Err(LlmError::Refused(_)) => {
                 Err(anyhow!("эта модель не слышит звук: честно скажи об этом и попроси текст словами").into())
             }
+            // Так отвечают и на временный сбой, и на звук, который модель не принимает.
+            Err(error @ LlmError::Server(_)) => Err(anyhow!(
+                "{error}, запись не разобрана: скажи об этом, предложи повторить или прислать текст словами"
+            )
+            .into()),
             Err(error) => Err(error.into()),
         }
     }

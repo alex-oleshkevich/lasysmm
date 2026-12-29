@@ -202,6 +202,7 @@ impl Player {
             .context("Не нашёл ffmpeg: без него ролик не сыграть")?;
         let mut stdout = child.stdout.take().context("нет вывода ffmpeg")?;
         let (send, frames) = sync_channel(FRAMES_AHEAD);
+        let (first, first_frame) = channel::<()>();
         std::thread::spawn(move || {
             for i in 0.. {
                 let mut bgra = vec![0; (width * height * 4) as usize];
@@ -211,6 +212,9 @@ impl Player {
                 {
                     return;
                 }
+                if i == 0 {
+                    let _ = first.send(());
+                }
             }
         });
         let clock = Clock::new();
@@ -219,7 +223,7 @@ impl Player {
             frames,
             waiting: None,
             child,
-            _sound: start_sound(self.sound.clone(), from_ms, clock.clone()),
+            _sound: start_sound(self.sound.clone(), from_ms, clock.clone(), first_frame),
             clock,
         });
         Ok(())
@@ -389,10 +393,19 @@ pub fn wave(path: &Path, points: usize) -> Vec<f32> {
 }
 
 /// Играет, пока жив возвращённый отправитель. Нет звука или колонок — часы идут сами.
-fn start_sound(sound: Arc<OnceLock<Vec<f32>>>, from_ms: u64, clock: Arc<Clock>) -> Sender<()> {
+fn start_sound(
+    sound: Arc<OnceLock<Vec<f32>>>,
+    from_ms: u64,
+    clock: Arc<Clock>,
+    first_frame: Receiver<()>,
+) -> Sender<()> {
     let (stop, stopped) = channel::<()>();
     std::thread::spawn(move || {
         let is_silent = sound.wait().is_empty();
+        // ffmpeg отдаёт первый кадр не сразу, без ожидания звук убегает вперёд.
+        if first_frame.recv().is_err() {
+            return;
+        }
         let stream = if is_silent { None } else { open_speaker(sound, from_ms, clock.clone()).ok() };
         if stream.is_none() {
             clock.correct(0);
