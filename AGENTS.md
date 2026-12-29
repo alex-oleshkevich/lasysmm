@@ -57,8 +57,7 @@ All work is in Denrei, project `SMM`, through the `mcp__denrei__*` tools. Beads 
 
 - **Issue first.** Whatever the user asks for gets an issue in Russian before the code, with its epic, `apps` (`Приложение`, `Сервер`) and
   `release`. Acceptance criteria are GIVEN/WHEN/THEN, one result each, and cover the failure too.
-- **Mark a criterion `passed` only after you saw it in the window.** CI and reading the code do not count. What nobody saw goes to an issue of
-  its own.
+- **Mark a criterion `passed` only after you saw it in the window.** CI and reading the code do not count. What nobody saw stays open on the same issue.
 - **Feature pages** are under `Specs` and are attached to their epic. When behavior changes, edit `docs/product.md` first, then the page, and
   replace its screenshots: `reference_upload` and `reference_add` on the issue, then `![name.png](file:FILE_ID)` in the page.
 - **Releases are planned in Denrei, the tag ships them.** Both apps share the version in `Cargo.toml`. Before the tag, the release holds its
