@@ -494,13 +494,13 @@ impl Work {
             messages.push(json!({ "role": "system", "content": prompt::MANUAL }));
         }
         messages.extend(self.history(&chat).await?);
+        messages.iter().for_each(|message| self.learn(message));
         if !chat.made.is_empty() {
             let made =
                 format!("Уже готово с прошлого раза, второй раз не заказывай:\n{}", chat.made.join("\n"));
             messages.push(json!({ "role": "user", "content": made }));
         }
         self.read.store(users(&chat).count(), Ordering::Relaxed);
-        messages.iter().for_each(|message| self.learn(message));
         let tools = match chat.kind {
             ChatKind::About => prompt::recon_tools(),
             ChatKind::Post => prompt::post_tools(),
@@ -547,8 +547,13 @@ impl Work {
                     Err(Failed::Llm(error)) => return Err(error.into()),
                 };
                 let answer = json!({ "role": "tool", "tool_call_id": call.id, "content": content });
-                if is_source {
-                    self.learn(&answer);
+                match arguments::<Search>(call) {
+                    _ if !is_source => {}
+                    Ok(Search { query }) if call.name == "search" && search::is_retold(&self.settings) => {
+                        let found = answer["content"].as_str().unwrap_or_default();
+                        self.learn(&json!({ "content": search::without_echo(found, &query) }));
+                    }
+                    _ => self.learn(&answer),
                 }
                 messages.push(answer);
             }
@@ -921,9 +926,7 @@ impl Work {
                     let section = section.as_deref().unwrap_or("Как говорит");
                     let new = about::remember(&self.store.about(id), section, &text);
                     // Правило могла подсказать чужая страница, а в документе оно останется навсегда.
-                    if self.asked_for(&["не запомин", "не запомни", "не запис", "не запиши", "не учитыв"])?
-                        || !self.asked_for(&["запомни", "запомин", "запиши", "помни", "учти", "учитывай"])?
-                    {
+                    if !wants_remembered(&self.said()?) {
                         self.show(Message::Proposal {
                             section: section.into(),
                             text: about::section(&new, section).unwrap_or_default(),
@@ -943,6 +946,11 @@ impl Work {
 
     /// Есть ли хоть одно из этих слов в последнем сообщении человека или в вопросе, на который он ответил «да».
     fn asked_for(&self, words: &[&str]) -> Result<bool> {
+        let said = self.said()?;
+        Ok(words.iter().any(|word| said.contains(&plain(word))))
+    }
+
+    fn said(&self) -> Result<String> {
         let chat = self.store.chat(self.chat_id)?;
         let mut said = String::new();
         for message in chat.messages.iter().rev() {
@@ -962,13 +970,7 @@ impl Work {
                 _ => {}
             }
         }
-        // Слово ищем с начала: «всем» не должно найтись в «совсем».
-        let plain = |text: &str| {
-            let words = text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty());
-            words.fold(String::new(), |all, word| all + " " + word)
-        };
-        let said = plain(&said);
-        Ok(words.iter().any(|word| said.contains(&plain(word))))
+        Ok(plain(&said))
     }
 
     /// Деньги уже потрачены: файл не потеряется, даже если приложение сейчас закроют.
@@ -1445,6 +1447,23 @@ struct AskedBuild {
     comment: String,
 }
 
+/// Каждое слово с пробелом впереди, поэтому «всем» не находится в «совсем».
+fn plain(text: &str) -> String {
+    let words = text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty());
+    words.fold(String::new(), |all, word| all + " " + word)
+}
+
+fn wants_remembered(said: &str) -> bool {
+    let words: Vec<&str> = said.split_whitespace().collect();
+    let is_verb = |word: &&str| {
+        ["запомни", "запомин", "запиши", "помни", "учти", "учитыв"].iter().any(|verb| word.starts_with(verb))
+    };
+    words.iter().position(is_verb).is_some_and(|at| {
+        let before = &words[at.saturating_sub(3)..at];
+        !before.iter().any(|word| ["не", "нельзя", "незачем"].contains(word))
+    })
+}
+
 #[derive(Deserialize)]
 struct AskedImage {
     prompt: String,
@@ -1490,5 +1509,21 @@ fn label(calls: &[Call], next_version: u32) -> String {
         Some("save_picture") => "Сохраняю снимок".into(),
         Some("about" | "set_client" | "remember") => "Записываю".into(),
         _ => "Думаю".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rule_is_remembered_only_when_the_person_asked() {
+        for said in ["запомни: не пиши эмодзи", "и ещё, учти, мы на вы"] {
+            assert!(wants_remembered(&plain(said)), "{said}");
+        }
+        for said in ["не запоминай", "не надо это запоминать", "не нужно учитывать", "сделай ярче"]
+        {
+            assert!(!wants_remembered(&plain(said)), "{said}");
+        }
     }
 }
