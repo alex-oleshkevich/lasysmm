@@ -25,6 +25,7 @@ use crate::{about, dates, media, prompt, reel, render, search, texts};
 
 const MAX_STEPS: usize = 40;
 const MAX_TITLE: usize = 40;
+const MAX_ADDRESSES: usize = 1000;
 const MAX_TEXT_FIXES: u32 = 2;
 /// Начало строки о видео, которое заказано, но ещё не получено.
 const ORDERED: &str = "заказ видео";
@@ -139,7 +140,6 @@ impl Agents {
             text_fixes: Mutex::default(),
             read: AtomicUsize::default(),
             has_video: AtomicBool::default(),
-            known: Mutex::default(),
         };
         let task = RUNTIME.spawn(async move {
             let outcome = work.run().await;
@@ -383,8 +383,6 @@ struct Work {
     /// Сколько сообщений человека модель уже видела.
     read: AtomicUsize,
     has_video: AtomicBool,
-    /// Всё, что модель прочла: открывать можно только адреса отсюда.
-    known: Mutex<String>,
 }
 
 enum Outcome {
@@ -517,7 +515,6 @@ impl Work {
             messages.push(json!({ "role": "system", "content": prompt::MANUAL }));
         }
         messages.extend(self.history(&chat).await?);
-        messages.iter().for_each(|message| self.learn(message));
         if !chat.made.is_empty() {
             let made =
                 format!("Уже готово с прошлого раза, второй раз не заказывай:\n{}", chat.made.join("\n"));
@@ -534,7 +531,6 @@ impl Work {
             let text = reply.text.trim().to_owned();
             let before = self.read.load(Ordering::Relaxed);
             let news = self.news().await?;
-            news.iter().for_each(|message| self.learn(message));
             if reply.calls.is_empty() {
                 if news.is_empty() {
                     return Ok(text);
@@ -561,6 +557,10 @@ impl Work {
                 let content = match result {
                     Ok(Done::Text(text)) => text,
                     Ok(Done::Look(text, seen)) => {
+                        if is_source {
+                            let said = seen.iter().filter_map(|part| part["text"].as_str());
+                            self.learn(&said.collect::<Vec<_>>().join("\n"))?;
+                        }
                         pictures.extend(seen);
                         text
                     }
@@ -572,16 +572,14 @@ impl Work {
                     Err(Failed::Tool(error)) => format!("Не вышло: {error:#}"),
                     Err(Failed::Llm(error)) => return Err(error.into()),
                 };
-                let answer = json!({ "role": "tool", "tool_call_id": call.id, "content": content });
                 match arguments::<Search>(call) {
                     _ if !is_source => {}
                     Ok(Search { query }) if call.name == "search" && search::is_retold(&self.settings) => {
-                        let found = answer["content"].as_str().unwrap_or_default();
-                        self.learn(&json!({ "content": search::without_echo(found, &query) }));
+                        self.learn(&search::without_echo(&content, &query))?;
                     }
-                    _ => self.learn(&answer),
+                    _ => self.learn(&content)?,
                 }
-                messages.push(answer);
+                messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": content }));
             }
             if !pictures.is_empty() {
                 messages.push(json!({ "role": "user", "content": pictures }));
@@ -592,30 +590,39 @@ impl Work {
         Err(anyhow!("слишком много шагов, остановился").into())
     }
 
-    fn learn(&self, message: &Value) {
-        let mut known = self.known.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let parts = message["content"].as_array().into_iter().flatten().map(|part| &part["text"]);
-        for text in parts.chain([&message["content"]]).filter_map(Value::as_str) {
-            *known += "\n";
-            *known += text;
+    fn learn(&self, text: &str) -> Result<()> {
+        let mut new: Vec<String> = search::addresses(text).map(str::to_owned).collect();
+        if new.is_empty() {
+            return Ok(());
         }
+        self.store.edit_chat(self.chat_id, |chat| {
+            new.retain(|address| !chat.seen.contains(address));
+            chat.seen.append(&mut new);
+            let extra = chat.seen.len().saturating_sub(MAX_ADDRESSES);
+            chat.seen.drain(..extra);
+        })
     }
 
     /// Чужая страница может уговорить модель собрать адрес с данными клиента внутри и так их унести.
+    /// Поэтому словам самой модели тут веры нет, а в документ она новых адресов внести не может.
     fn check_address(&self, address: &str) -> Result<()> {
-        let is_known = {
-            let known = self.known.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            search::is_seen(&known, address)
-        };
         let chat = self.store.chat(self.chat_id)?;
+        let is_known = search::is_seen(&chat.seen.join("\n"), address)
+            || search::is_seen(&self.store.about(chat.client_id), address);
         let is_named = chat.messages.iter().skip(chat.foreign).any(|message| match message {
             Message::User { text, .. } => search::names_site(text, address),
             _ => false,
         });
         if !is_known && !is_named {
-            bail!("этот адрес нигде не встречался: бери адреса целиком из поиска, со страниц и от человека");
+            bail!(
+                "адрес {address} нигде не встречался: бери адреса целиком из поиска, со страниц и от человека"
+            );
         }
         Ok(())
+    }
+
+    fn check_addresses(&self, text: &str) -> Result<()> {
+        search::addresses(text).try_for_each(|address| self.check_address(address))
     }
 
     /// Без связи ждём сами: сообщение уйдёт, когда она вернётся.
@@ -936,6 +943,7 @@ impl Work {
             }
             "remember" => {
                 let Remember { text, for_all, section } = arguments(call)?;
+                self.check_addresses(&text)?;
                 if for_all {
                     if self.asked_for(&["не для всех"])?
                         || !self.asked_for(&[
@@ -1070,6 +1078,7 @@ impl Work {
         if old == asked.text.trim() {
             return Ok(Done::Text("Там уже так и написано.".into()));
         }
+        self.check_addresses(&asked.text)?;
         if !about::is_empty(&old) && written.get(&asked.section) != Some(&old) {
             self.show(Message::Proposal {
                 section: asked.section,

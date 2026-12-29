@@ -151,6 +151,8 @@ pub struct Chat {
     pub sent: Option<Kit>,
     /// Платная работа, после которой ответа ещё не было. При повторе она не заказывается заново.
     pub made: Vec<String>,
+    /// Адреса из поиска и с прочитанных страниц: их агент может открыть и позже.
+    pub seen: Vec<String>,
     pub comment_status: CommentStatus,
     pub link: String,
     pub trouble: Option<Trouble>,
