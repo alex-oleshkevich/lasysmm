@@ -529,6 +529,9 @@ impl Work {
             let results = join_all(reply.calls.iter().map(|call| self.call(call))).await;
             let mut pictures = Vec::new();
             for (call, result) in reply.calls.iter().zip(results) {
+                // В ошибках и прочих ответах бывает текст самой модели: он не делает адрес знакомым.
+                let is_source = result.is_ok()
+                    && matches!(call.name.as_str(), "search" | "find_references" | "insta" | "read_page");
                 let content = match result {
                     Ok(Done::Text(text)) => text,
                     Ok(Done::Look(text, seen)) => {
@@ -544,7 +547,9 @@ impl Work {
                     Err(Failed::Llm(error)) => return Err(error.into()),
                 };
                 let answer = json!({ "role": "tool", "tool_call_id": call.id, "content": content });
-                self.learn(&answer);
+                if is_source {
+                    self.learn(&answer);
+                }
                 messages.push(answer);
             }
             if !pictures.is_empty() {
@@ -916,7 +921,8 @@ impl Work {
                     let section = section.as_deref().unwrap_or("Как говорит");
                     let new = about::remember(&self.store.about(id), section, &text);
                     // Правило могла подсказать чужая страница, а в документе оно останется навсегда.
-                    if !self.asked_for(&["запомни", "запомин", "запиши", "помни", "учти", "учитывай"])?
+                    if self.asked_for(&["не запомин", "не запомни", "не запис", "не запиши", "не учитыв"])?
+                        || !self.asked_for(&["запомни", "запомин", "запиши", "помни", "учти", "учитывай"])?
                     {
                         self.show(Message::Proposal {
                             section: section.into(),
