@@ -86,3 +86,27 @@ jobs:
           flags=
           case "$GITHUB_REF_NAME" in *-*) flags=--prerelease ;; esac
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes $flags
+      - name: Mark the release as shipped in Denrei
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          DENREI_API_KEY: ${{ secrets.DENREI_API_KEY }}
+          DENREI_URL: https://denrei.dev
+          DENREI_WORKSPACE: ${{ vars.DENREI_WORKSPACE }}
+          DENREI_PROJECT_ID: 01a2c215-514a-7000-b995-a74b339d1e5d
+        run: |
+          if [ -z "$DENREI_API_KEY" ] || [ -z "$DENREI_WORKSPACE" ]; then
+            echo "::warning::DENREI_API_KEY or DENREI_WORKSPACE is not set: ship the release in Denrei by hand"
+            exit 0
+          fi
+          releases_url="$DENREI_URL/api/workspaces/$DENREI_WORKSPACE/projects/$DENREI_PROJECT_ID/releases"
+          version=${GITHUB_REF_NAME#v}
+          releases=$(curl --fail-with-body --silent --show-error \
+            --header "Authorization: Bearer $DENREI_API_KEY" \
+            --get --data-urlencode "version=$version" "$releases_url")
+          release_id=$(printf '%s\n' "$releases" | jq -er --arg version "$version" \
+            'if length == 1 and (.[0].version | ascii_downcase) == ($version | ascii_downcase)
+             then .[0].release_id else error("Expected one release with this version") end')
+          curl --fail-with-body --silent --show-error \
+            --header "Authorization: Bearer $DENREI_API_KEY" \
+            --header 'Content-Type: application/json' --data '{}' \
+            "$releases_url/$release_id/ship"

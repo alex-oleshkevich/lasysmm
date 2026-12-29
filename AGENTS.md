@@ -16,8 +16,9 @@ optional publishing server that the user hosts.
 
 ## Skills
 
-Load `karpathy-guidelines` before any change to the code, and `live-testing` before you call something done. `adversarial-review`
-and `dogfood` are for reviews; for `dogfood`, drive the window with `live-testing` in place of `agent-browser`.
+Load `karpathy-guidelines` before any change to the code, `testing` to choose a check, and `live-testing` before you call something
+done. With several workers or sessions, `work-in-team`. `adversarial-review` and `dogfood` are for reviews; for `dogfood`, drive the
+window with `live-testing` in place of `agent-browser`.
 
 Install them once in each checkout, and again when `apm.yml` or `.apm/` changed:
 
@@ -41,6 +42,8 @@ sh dev/box.sh cargo build --workspace --locked
 
 - `dev/box.sh` runs a command in the `lasysmm-dev` container, which has the libraries this computer lacks. Build its image first with
   `docker build -t lasysmm-dev dev`. When docker sees the home folder under another path, give that path in `HOST_HOME`.
+- The container mounts only the main checkout, `~/.t3/projects/lasysmm`: from a worktree outside it `dev/box.sh` builds the main
+  checkout, not your branch. There, rely on the CI of the pull request, or build a train in the main checkout when no session works in it.
 - The queue is the only way to a compiler: no `rustc` beside it and no `XPS_CARGO_SLOT` by hand. Never hold a place between commands
   or queue for one with nothing to build.
 - `cargo fmt --all` does not wait in the queue.
@@ -59,7 +62,8 @@ All work is in Denrei, project `SMM`, through the `mcp__denrei__*` tools. Beads 
 - **Feature pages** are under `Specs` and are attached to their epic. When behavior changes, edit `docs/product.md` first, then the page, and
   replace its screenshots: `reference_upload` and `reference_add` on the issue, then `![name.png](file:FILE_ID)` in the page.
 - **Releases are planned in Denrei, the tag ships them.** Both apps share the version in `Cargo.toml`. Before the tag, the release holds its
-  issues and Russian release notes. After GitHub has the files, call `release_ship`.
+  issues and Russian release notes. The tag `vX.Y.Z` builds the files, publishes the GitHub release and marks the Denrei release `X.Y.Z`
+  shipped; when the workflow warns that it skipped Denrei, call `release_ship`.
 
 ## What the user decided
 
@@ -74,7 +78,8 @@ All work is in Denrei, project `SMM`, through the `mcp__denrei__*` tools. Beads 
 
 ## Hard rules
 
-- **Commit when the user asks. After every deploy push `master` and the release tag to `origin`** without asking again, and see that CI is green.
+- **Commit when the user asks.** Branch `t3/`, `fix/` or `check/`; `master` changes only through a pull request titled `SMM-N …`, the
+  version bump of a release too. To deploy, push the tag of the merged commit without asking again, and see that CI is green.
   The repository is public: no secrets, no real client data.
 - **Live runs happen in the sandbox**, with its own data folder, key file and scripted services. The user's screen, keyring, keys and
   accounts stay out of it.

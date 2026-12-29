@@ -22,6 +22,42 @@ dependencies:
     .agents/skills/adversarial-review/SKILL.md: sha256:b8ce5e9dfeae719d148dfc8d1cb254ca1f991f8f3d9ff319a0e24a19ac37ce27
     .claude/skills/adversarial-review/SKILL.md: sha256:b8ce5e9dfeae719d148dfc8d1cb254ca1f991f8f3d9ff319a0e24a19ac37ce27
   content_hash: sha256:09c2e5ac27a57d5512a046cb5dc450343797d52a7fff94b58cded666e8091507
+- repo_url: alex-oleshkevich/skills
+  name: epic-orchestrator
+  host: github.com
+  resolved_commit: c39c467babfd8a6555f38a8d538396c759506dd5
+  resolved_ref: c39c467babfd8a6555f38a8d538396c759506dd5
+  version: unknown
+  virtual_path: epic-orchestrator
+  is_virtual: true
+  package_type: claude_skill
+  deployed_files:
+  - .agents/skills/epic-orchestrator
+  - .agents/skills/epic-orchestrator/SKILL.md
+  - .claude/skills/epic-orchestrator
+  - .claude/skills/epic-orchestrator/SKILL.md
+  deployed_file_hashes:
+    .agents/skills/epic-orchestrator/SKILL.md: sha256:d533a3f6090db7571ae03a61ab8db7a0f796db15a3c28352efaddfe29a35f4a8
+    .claude/skills/epic-orchestrator/SKILL.md: sha256:d533a3f6090db7571ae03a61ab8db7a0f796db15a3c28352efaddfe29a35f4a8
+  content_hash: sha256:cd16ec89ac6998748f4c1de681c62b3afcacdb0d4a07bf7e576192620f460772
+- repo_url: alex-oleshkevich/skills
+  name: spec-precision
+  host: github.com
+  resolved_commit: c39c467babfd8a6555f38a8d538396c759506dd5
+  resolved_ref: c39c467babfd8a6555f38a8d538396c759506dd5
+  version: unknown
+  virtual_path: spec-precision
+  is_virtual: true
+  package_type: claude_skill
+  deployed_files:
+  - .agents/skills/spec-precision
+  - .agents/skills/spec-precision/SKILL.md
+  - .claude/skills/spec-precision
+  - .claude/skills/spec-precision/SKILL.md
+  deployed_file_hashes:
+    .agents/skills/spec-precision/SKILL.md: sha256:949a8960e17d760df6ec4c1a748eb0eb10626ead3e994b729bc709ab825fae3d
+    .claude/skills/spec-precision/SKILL.md: sha256:949a8960e17d760df6ec4c1a748eb0eb10626ead3e994b729bc709ab825fae3d
+  content_hash: sha256:ff19b631b4395edbbd38c3afc78a8b3106f0df7fff0694a5c28a2432e16b4826
 - repo_url: apollographql/skills
   name: rust-best-practices
   host: github.com
@@ -372,6 +408,24 @@ deployments:
   content_hash: sha256:55eef9286e32e595dcfca30db76352e9f1d149a78b60b54644eb701072364f35
 - kind: project-relative
   target: agent-skills
+  value: .agents/skills/epic-orchestrator
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/epic-orchestrator
+  active_owner: alex-oleshkevich/skills/epic-orchestrator
+  content_hash: null
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/epic-orchestrator/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/epic-orchestrator
+  active_owner: alex-oleshkevich/skills/epic-orchestrator
+  content_hash: sha256:d533a3f6090db7571ae03a61ab8db7a0f796db15a3c28352efaddfe29a35f4a8
+- kind: project-relative
+  target: agent-skills
   value: .agents/skills/gpui-kit
   runtime: null
   scope: project
@@ -702,7 +756,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:821227d7f71ad090116ea0bb1814ba5ed0c9baaee442878e9937a0fa581e22d3
+  content_hash: sha256:861764f92ebe8ce279306dd336ae41c23d7bf01135ae7bdf46c89426100f37d2
 - kind: project-relative
   target: agent-skills
   value: .agents/skills/publishing
@@ -831,6 +885,42 @@ deployments:
   content_hash: sha256:bdd59af111d402e4385c77e26fa6d53fc113e40ef678a9cf7aaff221e5c21917
 - kind: project-relative
   target: agent-skills
+  value: .agents/skills/spec-precision
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/spec-precision
+  active_owner: alex-oleshkevich/skills/spec-precision
+  content_hash: null
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/spec-precision/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/spec-precision
+  active_owner: alex-oleshkevich/skills/spec-precision
+  content_hash: sha256:949a8960e17d760df6ec4c1a748eb0eb10626ead3e994b729bc709ab825fae3d
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/testing
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: null
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/testing/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: sha256:26b072b19c0b4e2ac9ad8f7a815a7571779b07f69ef0cd089afb2bf9dac05355
+- kind: project-relative
+  target: agent-skills
   value: .agents/skills/tokio-patterns
   runtime: null
   scope: project
@@ -856,6 +946,24 @@ deployments:
   - geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns
   active_owner: geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns
   content_hash: sha256:13045f18ad616259f1912c0b0ec76854f5a8952286c899dade2b09e8c21d7866
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/work-in-team
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: null
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/work-in-team/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: sha256:599cdfc983e9115527ee7166bd5116ab52ffa3ebaad479692e0f85eb4a1ac0d2
 - kind: project-relative
   target: claude
   value: .claude/skills/adversarial-review
@@ -919,6 +1027,24 @@ deployments:
   - vercel-labs/agent-browser/skill-data/dogfood
   active_owner: vercel-labs/agent-browser/skill-data/dogfood
   content_hash: sha256:55eef9286e32e595dcfca30db76352e9f1d149a78b60b54644eb701072364f35
+- kind: project-relative
+  target: claude
+  value: .claude/skills/epic-orchestrator
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/epic-orchestrator
+  active_owner: alex-oleshkevich/skills/epic-orchestrator
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/epic-orchestrator/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/epic-orchestrator
+  active_owner: alex-oleshkevich/skills/epic-orchestrator
+  content_hash: sha256:d533a3f6090db7571ae03a61ab8db7a0f796db15a3c28352efaddfe29a35f4a8
 - kind: project-relative
   target: claude
   value: .claude/skills/gpui-kit
@@ -1251,7 +1377,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:821227d7f71ad090116ea0bb1814ba5ed0c9baaee442878e9937a0fa581e22d3
+  content_hash: sha256:861764f92ebe8ce279306dd336ae41c23d7bf01135ae7bdf46c89426100f37d2
 - kind: project-relative
   target: claude
   value: .claude/skills/publishing
@@ -1380,6 +1506,42 @@ deployments:
   content_hash: sha256:bdd59af111d402e4385c77e26fa6d53fc113e40ef678a9cf7aaff221e5c21917
 - kind: project-relative
   target: claude
+  value: .claude/skills/spec-precision
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/spec-precision
+  active_owner: alex-oleshkevich/skills/spec-precision
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/spec-precision/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - alex-oleshkevich/skills/spec-precision
+  active_owner: alex-oleshkevich/skills/spec-precision
+  content_hash: sha256:949a8960e17d760df6ec4c1a748eb0eb10626ead3e994b729bc709ab825fae3d
+- kind: project-relative
+  target: claude
+  value: .claude/skills/testing
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/testing/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: sha256:26b072b19c0b4e2ac9ad8f7a815a7571779b07f69ef0cd089afb2bf9dac05355
+- kind: project-relative
+  target: claude
   value: .claude/skills/tokio-patterns
   runtime: null
   scope: project
@@ -1405,6 +1567,24 @@ deployments:
   - geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns
   active_owner: geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns
   content_hash: sha256:13045f18ad616259f1912c0b0ec76854f5a8952286c899dade2b09e8c21d7866
+- kind: project-relative
+  target: claude
+  value: .claude/skills/work-in-team
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: null
+- kind: project-relative
+  target: claude
+  value: .claude/skills/work-in-team/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: sha256:599cdfc983e9115527ee7166bd5116ab52ffa3ebaad479692e0f85eb4a1ac0d2
 local_deployed_files:
 - .agents/skills/interface
 - .agents/skills/interface/SKILL.md
@@ -1412,16 +1592,28 @@ local_deployed_files:
 - .agents/skills/live-testing/SKILL.md
 - .agents/skills/publishing
 - .agents/skills/publishing/SKILL.md
+- .agents/skills/testing
+- .agents/skills/testing/SKILL.md
+- .agents/skills/work-in-team
+- .agents/skills/work-in-team/SKILL.md
 - .claude/skills/interface
 - .claude/skills/interface/SKILL.md
 - .claude/skills/live-testing
 - .claude/skills/live-testing/SKILL.md
 - .claude/skills/publishing
 - .claude/skills/publishing/SKILL.md
+- .claude/skills/testing
+- .claude/skills/testing/SKILL.md
+- .claude/skills/work-in-team
+- .claude/skills/work-in-team/SKILL.md
 local_deployed_file_hashes:
   .agents/skills/interface/SKILL.md: sha256:ec42c8f3298aef9f83f64c56cef28dc380eb50890ae1b21225a36dd7fa8cdc29
-  .agents/skills/live-testing/SKILL.md: sha256:821227d7f71ad090116ea0bb1814ba5ed0c9baaee442878e9937a0fa581e22d3
+  .agents/skills/live-testing/SKILL.md: sha256:861764f92ebe8ce279306dd336ae41c23d7bf01135ae7bdf46c89426100f37d2
   .agents/skills/publishing/SKILL.md: sha256:f0563691cbb0b66eec96de1e3bac2ac5ea4025b1526af42319aae240ffbfb93f
+  .agents/skills/testing/SKILL.md: sha256:26b072b19c0b4e2ac9ad8f7a815a7571779b07f69ef0cd089afb2bf9dac05355
+  .agents/skills/work-in-team/SKILL.md: sha256:599cdfc983e9115527ee7166bd5116ab52ffa3ebaad479692e0f85eb4a1ac0d2
   .claude/skills/interface/SKILL.md: sha256:ec42c8f3298aef9f83f64c56cef28dc380eb50890ae1b21225a36dd7fa8cdc29
-  .claude/skills/live-testing/SKILL.md: sha256:821227d7f71ad090116ea0bb1814ba5ed0c9baaee442878e9937a0fa581e22d3
+  .claude/skills/live-testing/SKILL.md: sha256:861764f92ebe8ce279306dd336ae41c23d7bf01135ae7bdf46c89426100f37d2
   .claude/skills/publishing/SKILL.md: sha256:f0563691cbb0b66eec96de1e3bac2ac5ea4025b1526af42319aae240ffbfb93f
+  .claude/skills/testing/SKILL.md: sha256:26b072b19c0b4e2ac9ad8f7a815a7571779b07f69ef0cd089afb2bf9dac05355
+  .claude/skills/work-in-team/SKILL.md: sha256:599cdfc983e9115527ee7166bd5116ab52ffa3ebaad479692e0f85eb4a1ac0d2
