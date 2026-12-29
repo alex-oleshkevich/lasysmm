@@ -1300,8 +1300,9 @@ impl Work {
     }
 
     fn agrees_to_video(&self) -> Result<bool> {
-        let messages = self.store.chat(self.chat_id)?.messages;
-        let mut before = messages.iter().rev().skip_while(|message| !matches!(message, Message::User { .. }));
+        let chat = self.store.chat(self.chat_id)?;
+        let own = chat.messages.iter().skip(chat.foreign).rev();
+        let mut before = own.skip_while(|message| !matches!(message, Message::User { .. }));
         let Some(Message::User { text: said, .. }) = before.next() else { return Ok(false) };
         let question = before.find_map(|message| match message {
             Message::Agent { text } => Some(text.as_str()),
