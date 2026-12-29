@@ -1,0 +1,433 @@
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use futures::future::join_all;
+use regex::Regex;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::redirect::Policy;
+use reqwest::{Client, Url};
+use serde_json::{Value, json};
+
+use crate::keys;
+use crate::llm::Llm;
+use crate::settings::{Search, Settings, address};
+
+const MAX_PAGE_BYTES: usize = 6 << 20;
+const MAX_PICTURE_BYTES: usize = 25 << 20;
+const MAX_PAGE_CHARS: usize = 40_000;
+const MAX_REDIRECTS: usize = 6;
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+struct Hit {
+    title: String,
+    url: String,
+    text: String,
+    picture: Option<String>,
+}
+
+pub struct Picture {
+    pub page: String,
+    pub bytes: Vec<u8>,
+}
+
+fn key(search: Search) -> Option<String> {
+    keys::read(search.key_name()?).ok().flatten()
+}
+
+pub fn is_ready(settings: &Settings) -> bool {
+    key(settings.search).is_some() || settings.has_usual_search()
+}
+
+pub async fn find(settings: &Settings, query: &str) -> Result<String> {
+    let Some(key) = key(settings.search) else {
+        if !settings.has_usual_search() {
+            bail!("поиск не подключён");
+        }
+        return Ok(Llm::of(settings.agent.as_ref())?.search(query).await?);
+    };
+    let hits = ask(settings.search, &key, query, false).await?;
+    if hits.is_empty() {
+        return Ok("Ничего не нашлось.".into());
+    }
+    let lines = hits.iter().map(|hit| format!("{}\n{}\n{}", hit.title, hit.url, hit.text));
+    Ok(lines.collect::<Vec<_>>().join("\n\n"))
+}
+
+pub async fn pictures(settings: &Settings, query: &str) -> Result<Vec<Picture>> {
+    let found: Vec<(String, Option<String>)> = match key(settings.search) {
+        Some(key) => {
+            let hits = ask(settings.search, &key, query, true).await?;
+            hits.into_iter().map(|hit| (hit.url, hit.picture)).collect()
+        }
+        None => {
+            let text =
+                find(settings, &format!("{query}. Нужны страницы, на которых есть такие картинки")).await?;
+            let mut seen = HashSet::new();
+            let pages =
+                ADDRESS.find_iter(&text).map(|found| found.as_str().trim_end_matches(['.', ',']).to_owned());
+            pages.filter(|page| seen.insert(page.clone())).map(|page| (page, None)).collect()
+        }
+    };
+    let loaded = join_all(found.into_iter().take(10).map(|(page, picture)| async move {
+        let picture = match picture {
+            Some(picture) => picture,
+            None => read_page(&page).await.ok()?.pictures.into_iter().next()?,
+        };
+        Some(Picture { bytes: fetch_picture(&picture).await.ok()?, page })
+    }));
+    Ok(loaded.await.into_iter().flatten().collect())
+}
+
+static ADDRESS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"https?://[^\s<>"'()\[\]]+"#).expect("выражение проверено тестом"));
+
+async fn ask(search: Search, key: &str, query: &str, wants_pictures: bool) -> Result<Vec<Hit>> {
+    let http = Client::builder().timeout(TIMEOUT).redirect(Policy::none()).build()?;
+    let request = match search {
+        Search::Usual | Search::Brave => {
+            let path = if wants_pictures { "images/search" } else { "web/search" };
+            http.get(format!(
+                "{}/res/v1/{path}",
+                address("LASYSMM_BRAVE_URL", "https://api.search.brave.com")
+            ))
+            .query(&[("q", query), ("count", "12")])
+            .header("X-Subscription-Token", key)
+        }
+        Search::Exa => http
+            .post(format!("{}/search", address("LASYSMM_EXA_URL", "https://api.exa.ai")))
+            .header("x-api-key", key)
+            .json(&json!({
+                "query": query, "type": "auto", "numResults": 12, "contents": { "highlights": true }
+            })),
+    };
+    let response = request.send().await.map_err(|_| anyhow!("поиск не отвечает"))?;
+    match response.status().as_u16() {
+        200..=299 => {}
+        401 | 403 => bail!("ключ поиска не подошёл"),
+        402 | 429 => bail!("у поиска кончились запросы"),
+        status => bail!("поиск ответил ошибкой {status}"),
+    }
+    let answer: Value = response.json().await.map_err(|_| anyhow!("поиск ответил непонятно"))?;
+    Ok(hits(search, wants_pictures, &answer))
+}
+
+fn hits(search: Search, wants_pictures: bool, answer: &Value) -> Vec<Hit> {
+    let items = match (search, wants_pictures) {
+        (Search::Usual | Search::Brave, false) => &answer["web"]["results"],
+        _ => &answer["results"],
+    };
+    let word = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    items
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| Hit {
+            title: word(&item["title"]),
+            url: word(&item["url"]),
+            text: match search {
+                Search::Usual | Search::Brave => plain(&word(&item["description"])),
+                Search::Exa => item["highlights"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" … "),
+            },
+            picture: match search {
+                Search::Usual | Search::Brave => item["properties"]["url"].as_str(),
+                Search::Exa => item["image"].as_str(),
+            }
+            .map(str::to_owned),
+        })
+        .collect()
+}
+
+pub struct Page {
+    pub url: String,
+    pub title: String,
+    pub text: String,
+    pub pictures: Vec<String>,
+    pub colors: Vec<String>,
+    pub fonts: Vec<String>,
+}
+
+/// Адрес выбирает модель, начитавшись чужих страниц, поэтому внутрь сети дороги нет.
+pub async fn read_page(address: &str) -> Result<Page> {
+    let (url, kind, bytes) = fetch(address, MAX_PAGE_BYTES).await?;
+    if !kind.contains("html") && !kind.starts_with("text/") {
+        bail!("это не страница, а {kind}");
+    }
+    Ok(page(&url, &decode(&kind, &bytes)))
+}
+
+pub async fn fetch_picture(address: &str) -> Result<Vec<u8>> {
+    let (_, _, bytes) = fetch(address, MAX_PICTURE_BYTES).await?;
+    Ok(bytes)
+}
+
+async fn fetch(address: &str, max_bytes: usize) -> Result<(Url, String, Vec<u8>)> {
+    let address = if address.contains("://") { address.into() } else { format!("https://{address}") };
+    let url = Url::parse(&address).context("такого адреса не бывает")?;
+    if !is_allowed(&url) {
+        bail!("такой адрес открывать нельзя");
+    }
+    let http = Client::builder()
+        .timeout(TIMEOUT)
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicOnly))
+        .redirect(Policy::custom(|attempt| {
+            if attempt.previous().len() > MAX_REDIRECTS || !is_allowed(attempt.url()) {
+                attempt.error("перенаправление не туда")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0 Safari/537.36")
+        .build()?;
+    let mut response = http.get(url).send().await.map_err(|_| anyhow!("страница не открылась"))?;
+    if !response.status().is_success() {
+        bail!("страница ответила ошибкой {}", response.status().as_u16());
+    }
+    let kind = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("text/html")
+        .to_lowercase();
+    let url = response.url().clone();
+    let mut bytes = Vec::new();
+    while let Some(piece) = response.chunk().await.map_err(|_| anyhow!("связь оборвалась"))? {
+        if bytes.len() + piece.len() > max_bytes {
+            bail!("файл слишком большой");
+        }
+        bytes.extend_from_slice(&piece);
+    }
+    Ok((url, kind, bytes))
+}
+
+fn is_allowed(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host_str().map(|host| host.trim_matches(['[', ']'])) {
+        None => false,
+        Some(host) => {
+            host.parse::<IpAddr>().is_ok_and(is_public) || {
+                host.parse::<IpAddr>().is_err()
+                    && (is_test() || host.contains('.') && !host.ends_with(".local"))
+            }
+        }
+    }
+}
+
+/// Проверки ходят на поддельный сайт на этом же компьютере.
+fn is_test() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("LASYSMM_LOCAL_PAGES").is_some()
+}
+
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        _ if is_test() => true,
+        IpAddr::V4(ip) => is_public_v4(ip),
+        IpAddr::V6(ip) => match ip.to_ipv4() {
+            Some(ip) => is_public_v4(ip),
+            None => {
+                let first = ip.segments()[0];
+                // 2002:: и 64:ff9b:: прячут внутри адрес IPv4.
+                first & 0xe000 == 0x2000 && first != 0x2002
+            }
+        },
+    }
+}
+
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || a == 0
+        || a >= 240
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 198 && (18..20).contains(&b))
+        || (a == 192 && b == 0))
+}
+
+struct PublicOnly;
+
+impl Resolve for PublicOnly {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let host = name.as_str().to_owned();
+            let found = tokio::task::spawn_blocking(move || (host.as_str(), 0).to_socket_addrs())
+                .await??
+                .filter(|address| is_public(address.ip()))
+                .collect::<Vec<SocketAddr>>();
+            if found.is_empty() {
+                return Err("адрес внутри сети".into());
+            }
+            Ok(Box::new(found.into_iter()) as Addrs)
+        })
+    }
+}
+
+static CHARSET: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?i)charset\s*=\s*["']?([\w-]+)"#).ok());
+
+fn decode(kind: &str, bytes: &[u8]) -> String {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(2048)]).into_owned();
+    let charset = CHARSET
+        .as_ref()
+        .and_then(|charset| charset.captures(kind).or_else(|| charset.captures(&head)))
+        .map(|found| found[1].to_lowercase());
+    match charset.as_deref().and_then(|name| encoding_rs::Encoding::for_label(name.as_bytes())) {
+        Some(encoding) => encoding.decode(bytes).0.into_owned(),
+        None => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+struct Html {
+    hidden: Regex,
+    breaks: Regex,
+    tag: Regex,
+    title: Regex,
+    picture: Regex,
+    color: Regex,
+    font: Regex,
+}
+
+static HTML: LazyLock<Html> = LazyLock::new(|| {
+    let regex = |text: &str| Regex::new(text).expect("выражение проверено тестом");
+    Html {
+        hidden: regex(
+            r"(?is)<(script|style|noscript|svg|template)\b.*?</(script|style|noscript|svg|template)>|<!--.*?-->",
+        ),
+        breaks: regex(r"(?i)</?(p|div|br|li|h[1-6]|tr|section|article|header|footer|ul|ol|table)\b[^>]*>"),
+        tag: regex(r"(?s)<[^>]*>"),
+        title: regex(r"(?is)<title[^>]*>(.*?)</title>"),
+        picture: regex(r#"(?i)(?:<meta[^>]+og:image["'][^>]+content=|<img[^>]+?src=)["']([^"']+)["']"#),
+        color: regex(r"#[0-9a-fA-F]{6}\b"),
+        font: regex(r#"(?i)font-family\s*:\s*["']?([^;"',}<]{2,40})"#),
+    }
+});
+
+fn page(url: &Url, html: &str) -> Page {
+    let regex = &*HTML;
+    let title = regex.title.captures(html).map(|found| plain(&found[1])).unwrap_or_default();
+    let body = regex.hidden.replace_all(html, " ");
+    let body = regex.breaks.replace_all(&body, "\n");
+    let text: String = plain(&body).chars().take(MAX_PAGE_CHARS).collect();
+    let mut pictures: Vec<String> = regex
+        .picture
+        .captures_iter(html)
+        .filter_map(|found| url.join(&entities(&found[1])).ok())
+        .filter(|url| matches!(url.scheme(), "http" | "https") && !url.path().ends_with(".svg"))
+        .map(String::from)
+        .collect();
+    let mut seen = HashSet::new();
+    pictures.retain(|picture| seen.insert(picture.clone()));
+    pictures.truncate(20);
+    let common = |found: regex::Matches<'_, '_>| top(found.map(|m| m.as_str().to_lowercase()), 8);
+    Page {
+        url: url.to_string(),
+        title,
+        text,
+        pictures,
+        colors: common(regex.color.find_iter(html)),
+        fonts: top(regex.font.captures_iter(html).map(|found| found[1].trim().to_owned()), 4),
+    }
+}
+
+fn top(words: impl Iterator<Item = String>, count: usize) -> Vec<String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for word in words {
+        *counts.entry(word).or_default() += 1;
+    }
+    let mut counts: Vec<_> = counts.into_iter().collect();
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    counts.into_iter().take(count).map(|(word, _)| word).collect()
+}
+
+fn plain(html: &str) -> String {
+    let text = entities(&HTML.tag.replace_all(html, " "));
+    let lines = text.lines().map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "));
+    lines.filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+fn entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let name = rest[1..].split_once(';').map(|(name, _)| name).filter(|name| name.len() <= 8);
+        let value = name.and_then(|name| match name {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" | "laquo" | "raquo" => Some('"'),
+            "nbsp" => Some(' '),
+            "mdash" | "ndash" => Some('—'),
+            _ => {
+                let code = name.strip_prefix('#')?;
+                let code = match code.strip_prefix(['x', 'X']) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                    None => code.parse().ok()?,
+                };
+                char::from_u32(code)
+            }
+        });
+        match (value, name) {
+            (Some(value), Some(name)) => {
+                out.push(value);
+                rest = &rest[name.len() + 2..];
+            }
+            _ => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out + rest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_model_cannot_reach_inside_the_network() {
+        for bad in [
+            "http://127.0.0.1/",
+            "http://10.0.0.5/",
+            "http://169.254.169.254/latest",
+            "http://[::1]/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://100.64.0.1/",
+            "http://localhost/",
+            "file:///etc/passwd",
+            "http://nas.local/",
+        ] {
+            assert!(!is_allowed(&Url::parse(bad).unwrap()), "{bad}");
+        }
+        assert!(is_allowed(&Url::parse("https://petlya.example/").unwrap()));
+        assert!(is_public("93.184.216.34".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_page_becomes_text_pictures_and_colors() {
+        let html = r#"<title>Петля &amp; Ко</title><style>a{color:#B3272D;font-family:'Unbounded',serif}</style>
+            <script>var x = "<p>нет</p>"</script><h1>Шарфы</h1><p>от&nbsp;90 &#8364;</p><img src="/a.jpg">"#;
+        let page = page(&Url::parse("https://petlya.example/shop/").unwrap(), html);
+        assert_eq!(page.title, "Петля & Ко");
+        assert_eq!(page.text, "Петля & Ко\nШарфы\nот 90 €");
+        assert_eq!(page.pictures, ["https://petlya.example/a.jpg"]);
+        assert_eq!((page.colors, page.fonts), (vec!["#b3272d".into()], vec!["Unbounded".into()]));
+    }
+}

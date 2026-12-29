@@ -1,0 +1,236 @@
+use std::path::{Path, PathBuf};
+
+use gpui::{Animation, AnimationExt, accesskit::Role};
+use gpui::{
+    AnyElement, App, Div, ElementId, FontWeight, Hsla, ObjectFit, Pixels, SharedString, Stateful, Svg,
+    Transformation, div, img, percentage, prelude::*, px, svg,
+};
+use lasysmm_core::model::Client;
+use lasysmm_core::store::Store;
+
+use crate::theme::{self, colors};
+
+pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
+    svg().path(SharedString::from(format!("icons/{name}.svg"))).size(px(size)).flex_none().text_color(color)
+}
+
+pub fn spinner(size: f32, cx: &App) -> AnyElement {
+    icon("spinner", size, colors(cx).ink)
+        .with_animation(
+            "spinner",
+            Animation::new(std::time::Duration::from_millis(900)).repeat(),
+            |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
+        )
+        .into_any_element()
+}
+
+fn base(id: impl Into<ElementId>, label: &SharedString) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .tab_index(0)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+}
+
+/// Чёрная кнопка главного действия: на экране она одна.
+pub fn primary(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+    let label = label.into();
+    let c = colors(cx);
+    base(id, &label)
+        .h(px(34.0))
+        .px(px(15.0))
+        .rounded(px(8.0))
+        .bg(c.ink)
+        .text_color(c.paper)
+        .font_weight(FontWeight::MEDIUM)
+        .hover(|style| style.opacity(0.88))
+        .focus_visible(|style| style.border_2().border_color(c.dim))
+        .child(label)
+}
+
+pub fn outlined(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+    let label = label.into();
+    let c = colors(cx);
+    base(id, &label)
+        .h(px(34.0))
+        .px(px(14.0))
+        .gap(px(8.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(c.border)
+        .bg(c.paper)
+        .font_weight(FontWeight::MEDIUM)
+        .hover(|style| style.bg(c.stage))
+        .focus_visible(|style| style.border_color(c.ink))
+        .child(label)
+}
+
+pub fn quiet(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+    let label = label.into();
+    let c = colors(cx);
+    base(id, &label)
+        .h(px(30.0))
+        .px(px(10.0))
+        .rounded(px(7.0))
+        .font_weight(FontWeight::MEDIUM)
+        .hover(|style| style.bg(c.hover))
+        .focus_visible(|style| style.bg(c.hover))
+        .child(label)
+}
+
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    name: &str,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    let c = colors(cx);
+    base(id, &label.into())
+        .size(px(28.0))
+        .rounded(px(7.0))
+        .hover(|style| style.bg(c.hover))
+        .focus_visible(|style| style.bg(c.hover))
+        .child(icon(name, 18.0, c.ink))
+}
+
+pub fn round_button(
+    id: impl Into<ElementId>,
+    name: &str,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    let c = colors(cx);
+    base(id, &label.into())
+        .size(px(32.0))
+        .rounded_full()
+        .border_1()
+        .border_color(c.border)
+        .bg(c.paper)
+        .hover(|style| style.bg(c.stage))
+        .focus_visible(|style| style.border_color(c.ink))
+        .child(icon(name, 18.0, c.ink))
+}
+
+pub fn segments(cx: &App) -> Div {
+    div().flex().p(px(2.0)).rounded(px(8.0)).bg(colors(cx).track)
+}
+
+pub fn segment(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    is_on: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let label = label.into();
+    let c = colors(cx);
+    base(id, &label)
+        .role(Role::Tab)
+        .aria_selected(is_on)
+        .relative()
+        .h(px(26.0))
+        .px(px(18.0))
+        .rounded(px(6.0))
+        .text_size(px(13.0))
+        .when(is_on, |tab| tab.bg(c.segment).font_weight(FontWeight::SEMIBOLD).shadow_xs())
+        .child(label)
+}
+
+pub fn menu(cx: &App) -> Div {
+    let c = colors(cx);
+    div()
+        .occlude()
+        .p(px(5.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(c.line)
+        .bg(c.paper)
+        .shadow_md()
+        .flex()
+        .flex_col()
+}
+
+pub fn menu_item(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+    let c = colors(cx);
+    base(id, &label.into())
+        .role(Role::MenuItem)
+        .justify_start()
+        .gap(px(10.0))
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(6.0))
+        .hover(|style| style.bg(c.stage))
+        .focus_visible(|style| style.bg(c.stage))
+}
+
+pub fn avatar(client: &Client, store: &Store, size: f32) -> Div {
+    let picture = client.avatar.as_ref().and_then(|name| store.file(client.id, name).ok());
+    let letter: String = client.name.chars().next().into_iter().flat_map(char::to_uppercase).collect();
+    div().size(px(size)).flex_none().rounded_full().overflow_hidden().map(|circle| match picture {
+        Some(path) => circle.child(photo(path).size_full().rounded_full()),
+        None => circle
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgb(client.color))
+            .text_color(gpui::white())
+            .text_size(px(size * 0.45))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(letter),
+    })
+}
+
+pub fn photo(path: PathBuf) -> gpui::Img {
+    // Раскладка держит высоту не меньше «ширина / пропорции». Размеры здесь всегда заданы, пропорции не нужны.
+    img(path).object_fit(ObjectFit::Cover).aspect_ratio(1000.0)
+}
+
+/// Миниатюра первого кадра версии.
+pub fn cover(dir: &Path) -> Option<PathBuf> {
+    ["s1.jpg", "cover.jpg"].map(|name| dir.join(name)).into_iter().find(|path| path.is_file())
+}
+
+/// Файл из материалов: у ролика — его кадр, у звука — значок.
+pub fn tile(client_id: i64, name: &str, size: f32, store: &Store, cx: &App) -> Option<Div> {
+    let path = store.file(client_id, name).ok()?;
+    let poster = store.poster(client_id, name);
+    let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    let picture = if poster.is_file() {
+        Some(poster)
+    } else {
+        matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp").then_some(path)
+    };
+    let c = colors(cx);
+    let tile = div().size(px(size)).flex_none().rounded(px(6.0)).overflow_hidden();
+    Some(match picture {
+        Some(picture) => tile.child(photo(picture).size_full().rounded(px(6.0))),
+        None => {
+            tile.bg(c.track).flex().items_center().justify_center().child(icon("music", size * 0.4, c.ink))
+        }
+    })
+}
+
+/// Жёлтая капля с номером: остриё внизу слева показывает на место.
+pub fn pin(n: usize) -> Div {
+    let size: Pixels = px(28.0);
+    div()
+        .size(size)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(size / 2.0)
+        .rounded_bl(px(4.0))
+        .border_2()
+        .border_color(gpui::white())
+        .bg(theme::mark())
+        .text_color(theme::mark_ink())
+        .text_size(px(13.0))
+        .font_weight(FontWeight::BOLD)
+        .shadow_sm()
+        .child(n.to_string())
+}

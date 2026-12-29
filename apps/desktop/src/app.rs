@@ -1,0 +1,843 @@
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::{
+    AnyElement, Bounds, Context, Div, Entity, ExternalPaths, FocusHandle, FontWeight, MouseButton, Pixels,
+    ScrollHandle, Subscription, Task, Window, actions, div, prelude::*, px,
+};
+use gpui_component::TitleBar;
+use gpui_component::input::{InputEvent, TextareaState};
+use lasysmm_core::agent::{add_client, answer_proposal, choose_idea};
+use lasysmm_core::model::{Chat, ChatKind, Client, Draft, Mark, Message, Version};
+use lasysmm_core::store::{Store, write_whole};
+use lasysmm_core::{media, render};
+
+use crate::about::AboutEdit;
+use crate::editor::Field;
+use crate::hub::{edit_settings, hub};
+use crate::player::PlayerView;
+use crate::release::{Login, ReleaseForm};
+use crate::schedule::Schedule;
+use crate::settings::{SettingsView, Welcomed};
+use crate::theme::{self, colors};
+use crate::timeline::{Pull, Track};
+use crate::ui;
+
+actions!(lasysmm, [OpenSettings, NewChat, SendAll, Escape, TogglePlay, CloseSettings]);
+
+pub const BAR: f32 = 52.0;
+
+static EMPTY: Draft = Draft { text: String::new(), marks: Vec::new(), files: Vec::new(), parked: Vec::new() };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Work,
+    Schedule,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    New,
+    NewClient,
+    About,
+    Chat(i64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Doomed {
+    Chat(i64),
+    Client(i64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Menu {
+    Clients,
+    Versions,
+    Day,
+    Time,
+}
+
+pub struct Workspace {
+    pub tab: Tab,
+    pub place: Place,
+    pub clients: Vec<Client>,
+    pub chats: Vec<Chat>,
+    pub client: Option<Client>,
+    pub versions: Vec<Version>,
+    /// Черновики новых чатов по клиентам: в базе таких чатов ещё нет. Новый клиент — под номером 0.
+    fresh: HashMap<i64, Draft>,
+    pub composer: Entity<TextareaState>,
+    pub menu: Option<Menu>,
+    pub field: Option<Field>,
+    pub open_steps: HashSet<usize>,
+    pub scroll: ScrollHandle,
+    pub picture: Rc<Cell<Bounds<Pixels>>>,
+    pub player: Option<Entity<PlayerView>>,
+    pub track: Option<Track>,
+    pub track_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub pull: Option<Pull>,
+    /// Открытый кадр карусели.
+    pub slide: usize,
+    pub notice: Option<String>,
+    pub copied: Option<&'static str>,
+    pub about_edit: Option<AboutEdit>,
+    /// Клиент, заведённый под брошенный файл ещё до первого сообщения.
+    pub adopted: Option<i64>,
+    pub release: Option<ReleaseForm>,
+    pub login: Option<Login>,
+    pub logins: u64,
+    pub when_scroll: ScrollHandle,
+    /// Чат или клиент, про которого спросили «Удалить?».
+    pub deleting: Option<Doomed>,
+    pub is_caption_open: bool,
+    pub schedule: Schedule,
+    pub focus: FocusHandle,
+    welcome: Option<Entity<SettingsView>>,
+    said: usize,
+    hint: &'static str,
+    _watch: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Workspace {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 8)
+                .submit_on_enter(true)
+                .placeholder("Тема, идея или просто фото")
+        });
+        let subscriptions = vec![
+            cx.subscribe_in(&composer, window, |view, _, event, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => view.send(window, cx),
+                InputEvent::Blur => view.keep_text(cx),
+                _ => {}
+            }),
+            cx.observe_window_appearance(window, |_, window, cx| {
+                let choice = hub(cx).settings.theme;
+                theme::apply(choice, window.appearance(), cx);
+            }),
+            // Документ могли поправить в другом редакторе.
+            cx.observe_window_activation(window, |view, window, cx| {
+                if window.is_window_active() {
+                    view.reload(window, cx);
+                    crate::release::sync(cx);
+                } else {
+                    view.keep_text(cx);
+                }
+            }),
+            cx.on_app_quit(|view, cx| {
+                view.keep_all(cx);
+                async {}
+            }),
+            // Нажатая кнопка часто исчезает вместе с фокусом, а без фокуса молчат сочетания клавиш.
+            cx.on_focus_lost(window, |view, window, cx| {
+                if view.welcome.is_none()
+                    && view.tab == Tab::Work
+                    && matches!(view.place, Place::New | Place::Chat(_))
+                {
+                    view.composer.update(cx, |input, cx| input.focus(window, cx));
+                } else {
+                    view.focus.focus(window, cx);
+                }
+            }),
+        ];
+        let mut changes = hub(cx).store.watch();
+        let watch = cx.spawn_in(window, async move |view, cx| {
+            while changes.changed().await.is_ok() {
+                if view.update_in(cx, |view, window, cx| view.reload(window, cx)).is_err() {
+                    return;
+                }
+                // Ход работы меняется часто, перечитывать базу чаще незачем.
+                cx.background_executor().timer(Duration::from_millis(60)).await;
+            }
+        });
+        // Строка с секундами у долгого шага.
+        cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let ticked = view.update(cx, |view: &mut Self, cx| {
+                    if let Place::Chat(id) = view.place
+                        && hub(cx).agents.live(id).is_some()
+                    {
+                        cx.notify();
+                    }
+                });
+                if ticked.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+
+        let mut view = Self {
+            tab: Tab::Work,
+            place: Place::New,
+            clients: Vec::new(),
+            chats: Vec::new(),
+            client: None,
+            versions: Vec::new(),
+            fresh: HashMap::new(),
+            composer,
+            menu: None,
+            field: None,
+            open_steps: HashSet::new(),
+            scroll: ScrollHandle::new(),
+            picture: Rc::default(),
+            player: None,
+            track: None,
+            track_bounds: Rc::default(),
+            pull: None,
+            slide: 0,
+            notice: None,
+            copied: None,
+            about_edit: None,
+            adopted: None,
+            release: None,
+            login: None,
+            logins: 0,
+            when_scroll: ScrollHandle::new(),
+            deleting: None,
+            is_caption_open: false,
+            schedule: Schedule::new(window, cx),
+            focus: cx.focus_handle(),
+            welcome: None,
+            said: 0,
+            hint: "",
+            _watch: watch,
+            _subscriptions: subscriptions,
+        };
+        view.reload(window, cx);
+        if view.clients.is_empty() && hub(cx).settings.agent.is_none() {
+            let welcome = cx.new(|cx| SettingsView::welcome(window, cx));
+            cx.subscribe_in(&welcome, window, |view, _, _: &Welcomed, window, cx| {
+                view.welcome = None;
+                view.go(Place::New, window, cx);
+            })
+            .detach();
+            view.welcome = Some(welcome);
+        } else {
+            view.composer.update(cx, |input, cx| input.focus(window, cx));
+        }
+        view
+    }
+
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hub = hub(cx).clone();
+        self.clients = hub.store.clients().unwrap_or_default();
+        self.chats = hub.store.chats().unwrap_or_default();
+        let wanted = self.client.as_ref().map(|client| client.id).or(hub.settings.last_client);
+        self.client =
+            self.clients.iter().find(|client| Some(client.id) == wanted).or(self.clients.first()).cloned();
+        self.versions = match self.place {
+            Place::Chat(id) => hub.store.versions(id).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        self.refresh_stage(window, cx);
+        self.refresh_release(window, cx);
+        let said = self.chat().map_or(0, |chat| chat.messages.len())
+            + self.live(cx).map_or(0, |live| live.lines.len());
+        if said != self.said {
+            self.said = said;
+            self.scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    /// Плеер открывается заново, только когда сменился сам файл.
+    fn refresh_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let scene = self.scene().cloned().unwrap_or_default();
+        self.slide = self.slide.min(scene.slides.len().saturating_sub(1));
+        let dir = self
+            .chat()
+            .and_then(|chat| Some(hub(cx).store.version_dir(chat.id, chat.version?)))
+            .filter(|_| scene.is_video());
+        if self.track.as_ref().map(|track| &track.dir) == dir.as_ref() {
+            return;
+        }
+        let at = self.player.take().map_or(0, |player| player.read(cx).position_ms());
+        self.track = None;
+        let Some(dir) = dir else { return };
+        match PlayerView::open(&dir.join("video.mp4"), window, cx) {
+            Ok(player) => {
+                if at > 0 {
+                    player.update(cx, |player, cx| player.seek(at, window, cx));
+                }
+                self.player = Some(player);
+            }
+            Err(error) => self.notice = Some(format!("Ролик не открылся: {error}")),
+        }
+        self.track = Some(Track::open(dir, scene));
+    }
+
+    pub fn live(&self, cx: &Context<Self>) -> Option<lasysmm_core::agent::Live> {
+        match self.place {
+            Place::Chat(id) => hub(cx).agents.live(id),
+            _ => None,
+        }
+    }
+
+    pub fn chat(&self) -> Option<&Chat> {
+        match self.place {
+            Place::Chat(id) => self.chats.iter().find(|chat| chat.id == id),
+            _ => None,
+        }
+    }
+
+    pub fn draft(&self) -> &Draft {
+        match self.chat() {
+            Some(chat) => &chat.draft,
+            None => self.fresh.get(&self.fresh_key()).unwrap_or(&EMPTY),
+        }
+    }
+
+    fn fresh_key(&self) -> i64 {
+        self.client.as_ref().filter(|_| self.place != Place::NewClient).map_or(0, |client| client.id)
+    }
+
+    pub fn edit_draft(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Draft)) {
+        self.edit_draft_of(self.place, self.fresh_key(), cx, edit);
+    }
+
+    fn edit_draft_of(
+        &mut self,
+        place: Place,
+        fresh: i64,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut Draft),
+    ) {
+        match place {
+            Place::New | Place::NewClient | Place::About => edit(self.fresh.entry(fresh).or_default()),
+            Place::Chat(id) => {
+                let store = &hub(cx).store;
+                if let Err(error) = store.edit_chat(id, |chat| edit(&mut chat.draft)) {
+                    self.notice = Some(format!("Черновик не сохранился: {error}"));
+                }
+                if let Ok(fresh) = store.chat(id)
+                    && let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == id)
+                {
+                    *chat = fresh;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn keep_text(&mut self, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).value().to_string();
+        if self.draft().text != text {
+            self.edit_draft(cx, |draft| draft.text = text);
+        }
+    }
+
+    /// Всё недописанное: метка, сообщение, документ, карточка выпуска.
+    fn keep_all(&mut self, cx: &mut Context<Self>) {
+        self.save_field(cx);
+        self.keep_text(cx);
+        self.save_about(cx);
+        self.keep_release(cx);
+    }
+
+    pub fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        self.notice = None;
+        self.keep_all(cx);
+        self.arrive(place, window, cx);
+    }
+
+    /// Чужой чат закрывается вместе со сменой клиента.
+    pub fn open_client(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.notice = None;
+        self.keep_all(cx);
+        self.pick_client(id, cx);
+        self.arrive(Place::New, window, cx);
+    }
+
+    fn arrive(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        if place == Place::NewClient || self.place == Place::NewClient {
+            self.fresh.remove(&0);
+        }
+        self.deleting = None;
+        self.copied = None;
+        self.is_caption_open = false;
+        self.place = place;
+        self.tab = Tab::Work;
+        self.menu = None;
+        self.player = None;
+        self.track = None;
+        self.pull = None;
+        self.slide = 0;
+        self.open_steps.clear();
+        self.said = usize::MAX;
+        if let Some(client_id) = self.chat().map(|chat| chat.client_id) {
+            self.pick_client(client_id, cx);
+        }
+        self.reload(window, cx);
+        let text = self.draft().text.clone();
+        self.composer.update(cx, |input, cx| {
+            input.set_value(text, window, cx);
+            input.focus(window, cx);
+        });
+    }
+
+    pub fn pick_client(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.client = self.clients.iter().find(|client| client.id == id).cloned();
+        if hub(cx).settings.last_client != Some(id) {
+            edit_settings(cx, |settings| settings.last_client = Some(id));
+        }
+    }
+
+    pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_field(cx);
+        self.keep_text(cx);
+        let fresh = self.fresh_key();
+        let draft = self.draft().clone();
+        if draft.is_empty() {
+            return;
+        }
+        if draft.text.trim().to_lowercase() == "открой настройки" {
+            self.composer.update(cx, |input, cx| input.set_value("", window, cx));
+            self.keep_text(cx);
+            crate::settings::open(cx);
+            return;
+        }
+        let hub = hub(cx).clone();
+        let sent = (|| -> anyhow::Result<i64> {
+            let id = match (self.place, &self.client) {
+                (Place::Chat(id), _) => id,
+                (Place::New | Place::About, Some(client)) => {
+                    hub.store.add_chat(client.id, ChatKind::Post, "")?
+                }
+                _ => hub.store.about_chat(match self.adopted {
+                    Some(id) => id,
+                    None => add_client(&hub.store, &draft.text)?,
+                })?,
+            };
+            let version = hub.store.chat(id)?.version;
+            let message = Message::User {
+                text: draft.text.trim().into(),
+                marks: draft.marks,
+                version,
+                files: draft.files,
+            };
+            hub.agents.send(id, message, &hub.settings)?;
+            hub.store.edit_chat(id, |chat| {
+                let parked = std::mem::take(&mut chat.draft.parked);
+                chat.draft = Draft { parked, ..Draft::default() };
+            })?;
+            self.adopted = None;
+            Ok(id)
+        })();
+        match sent {
+            Ok(id) => {
+                self.fresh.remove(&fresh);
+                self.composer.update(cx, |input, cx| input.set_value("", window, cx));
+                self.notice = None;
+                self.place = Place::Chat(id);
+                self.reload(window, cx);
+                if let Some(client) = self.chat().map(|chat| chat.client_id) {
+                    self.pick_client(client, cx);
+                }
+            }
+            Err(error) => {
+                self.notice = Some(format!("Не отправилось: {error}"));
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn retry(&mut self, cx: &mut Context<Self>) {
+        let hub = hub(cx).clone();
+        if let Place::Chat(id) = self.place
+            && let Err(error) = hub.agents.start(id, &hub.settings)
+        {
+            self.notice = Some(error.to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Place::Chat(id) = self.place {
+            hub(cx).agents.stop(id);
+        }
+    }
+
+    pub fn choose(&mut self, message: usize, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |input, cx| input.focus(window, cx));
+        let Place::Chat(id) = self.place else { return };
+        if self.chat().is_some_and(|chat| chat.busy) {
+            self.notice = Some("Агент ещё собирает. Выберите заход, когда он закончит".into());
+            cx.notify();
+            return;
+        }
+        if let Err(error) = choose_idea(&hub(cx).store, id, message, index) {
+            self.notice = Some(format!("Заход не открылся: {error}"));
+        }
+        cx.notify();
+    }
+
+    pub fn take_reference(
+        &mut self,
+        message: usize,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer.update(cx, |input, cx| input.focus(window, cx));
+        let Place::Chat(id) = self.place else { return };
+        let hub = hub(cx).clone();
+        let taken = hub.store.edit_chat(id, |chat| match chat.messages.get_mut(message) {
+            Some(Message::References { items, chosen }) => {
+                *chosen = Some(index);
+                items.get(index).map(|item| item.trick.clone())
+            }
+            _ => None,
+        });
+        if let Ok(Some(trick)) = taken {
+            let text = format!("Берём приём «{trick}»");
+            let said = Message::User { text, marks: Vec::new(), version: None, files: Vec::new() };
+            if let Err(error) = hub.agents.send(id, said, &hub.settings) {
+                self.notice = Some(error.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn answer(&mut self, message: usize, is_accepted: bool, cx: &mut Context<Self>) {
+        let Place::Chat(id) = self.place else { return };
+        if let Err(error) = answer_proposal(&hub(cx).store, id, message, is_accepted) {
+            self.notice = Some(format!("Документ не сохранился: {error}"));
+        }
+        cx.notify();
+    }
+
+    pub fn take_topic(&mut self, title: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_topic(&title, false, cx);
+        self.composer.update(cx, |input, cx| input.set_value(title, window, cx));
+        self.send(window, cx);
+    }
+
+    pub fn drop_topic(&mut self, title: &str, is_rejected: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.client.as_ref().map(|client| client.id) else { return };
+        let _ = hub(cx).store.edit_client(id, |client| {
+            client.topics.retain(|topic| topic.title != title);
+            if is_rejected {
+                client.rejected_topics.push(title.into());
+            }
+        });
+    }
+
+    pub fn attach(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let store = hub(cx).store.clone();
+        let is_new = self.place == Place::NewClient || self.client.is_none();
+        let client = match (&self.client, self.adopted) {
+            (_, Some(id)) if is_new => Ok(id),
+            (Some(client), _) if !is_new => Ok(client.id),
+            _ => add_client(&store, "Новый клиент"),
+        };
+        let client = match client {
+            Ok(id) => {
+                if is_new {
+                    self.adopted = Some(id);
+                    self.place = Place::NewClient;
+                }
+                id
+            }
+            Err(error) => {
+                self.notice = Some(error.to_string());
+                return;
+            }
+        };
+        let (place, fresh) = (self.place, self.fresh_key());
+        cx.spawn_in(window, async move |view, cx| {
+            let copied = cx
+                .background_spawn(async move {
+                    paths
+                        .iter()
+                        .map(|path| {
+                            if render::open(path).is_ok() {
+                                return store.import_file(client, path);
+                            }
+                            let Ok(info) = media::probe(path) else {
+                                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                                anyhow::bail!("«{name}» не подойдёт: нужны снимки, видео или музыка");
+                            };
+                            let name = store.import_file(client, path)?;
+                            if info.width > 0
+                                && let Ok(frame) = media::still(path, info.duration_ms / 5, 640)
+                            {
+                                let small = frame.thumbnail(640, 640).into_rgb8();
+                                write_whole(&store.poster(client, &name), &render::jpeg(&small, 85)?)?;
+                            }
+                            Ok(name)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                let mut names = Vec::new();
+                view.notice = None;
+                for result in copied {
+                    match result {
+                        Ok(name) => names.push(name),
+                        Err(error) => view.notice = Some(error.to_string()),
+                    }
+                }
+                view.edit_draft_of(place, fresh, cx, |draft| draft.files.extend(names));
+            });
+        })
+        .detach();
+    }
+
+    pub fn ask_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let asked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Добавить".into()),
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let _ = match asked.await {
+                Ok(Ok(Some(paths))) => view.update_in(cx, |view, window, cx| view.attach(paths, window, cx)),
+                Ok(Err(error)) => view.update(cx, |view, cx| view.no_dialog(&error, cx)),
+                _ => Ok(()),
+            };
+        })
+        .detach();
+    }
+
+    pub fn no_dialog(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
+        self.notice = Some(format!("Окно выбора файла не открылось: {error}"));
+        cx.notify();
+    }
+
+    pub fn set_version(&mut self, n: u32, cx: &mut Context<Self>) {
+        self.save_field(cx);
+        self.keep_release(cx);
+        if let Place::Chat(id) = self.place {
+            let _ = hub(cx).store.open_version(id, n);
+        }
+        self.menu = None;
+        self.is_caption_open = false;
+        cx.notify();
+    }
+
+    pub fn remove_mark(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.field = None;
+        self.edit_draft(cx, |draft| {
+            if index < draft.marks.len() {
+                draft.marks.remove(index);
+            }
+        });
+    }
+
+    pub fn put_mark(&mut self, index: Option<usize>, mark: Mark, cx: &mut Context<Self>) {
+        self.edit_draft(cx, |draft| match index.and_then(|index| draft.marks.get_mut(index)) {
+            Some(old) => *old = mark,
+            None => draft.marks.push(mark),
+        });
+    }
+
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.take().is_none() && self.field.take().is_some() {
+            self.composer.update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn delete(&mut self, doomed: Doomed, window: &mut Window, cx: &mut Context<Self>) {
+        let hub = hub(cx).clone();
+        let is_here = |chat: &Chat| match doomed {
+            Doomed::Chat(id) => chat.id == id,
+            Doomed::Client(id) => chat.client_id == id,
+        };
+        self.deleting = None;
+        self.menu = None;
+        let doomed_chats: Vec<Chat> =
+            hub.store.chats().unwrap_or_default().into_iter().filter(|chat| is_here(chat)).collect();
+        if let Err(error) = Store::may_delete(&doomed_chats) {
+            self.notice = Some(format!("Не удалилось: {error}"));
+            cx.notify();
+            return;
+        }
+        if self.chat().is_some_and(is_here) {
+            self.go(Place::New, window, cx);
+        }
+        for chat in doomed_chats.iter().filter(|chat| chat.busy) {
+            hub.agents.stop(chat.id);
+        }
+        let deleted = match doomed {
+            Doomed::Chat(id) => hub.store.delete_chat(id),
+            Doomed::Client(id) => hub.store.delete_client(id),
+        };
+        match deleted {
+            Ok(()) => {
+                if let Doomed::Client(id) = doomed {
+                    self.fresh.remove(&id);
+                    self.schedule.only = self.schedule.only.filter(|only| *only != id);
+                }
+                if doomed == Doomed::Client(self.client.as_ref().map_or(0, |client| client.id)) {
+                    self.client = None;
+                    self.release = None;
+                    self.about_edit = None;
+                    self.arrive(Place::New, window, cx);
+                }
+            }
+            Err(error) => self.notice = Some(format!("Не удалилось: {error}")),
+        }
+        self.reload(window, cx);
+    }
+
+    fn bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let c = colors(cx);
+        let is_split = self.tab == Tab::Work && self.is_split();
+        let tab = |tab: Tab, id: &'static str, label: &'static str, cx: &mut Context<Self>| {
+            ui::segment(id, label, self.tab == tab, cx)
+                .on_click(cx.listener(move |view, _, window, cx| view.show_tab(tab, window, cx)))
+        };
+        let tabs = ui::segments(cx)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(tab(Tab::Work, "tab-work", "Работа", cx))
+            .child(tab(Tab::Schedule, "tab-schedule", "Расписание", cx).when(self.has_trouble(), |tab| {
+                let dot = div().absolute().top(px(5.0)).right(px(8.0)).size(px(6.0));
+                tab.child(dot.rounded_full().bg(c.bad))
+            }));
+        // Слева от вкладок; на Mac там ещё кнопки окна.
+        let taken = if cfg!(target_os = "macos") { 220.0 } else { 140.0 };
+        let room = (f32::from(window.viewport_size().width) / 2.0 - taken).max(120.0);
+        let head = self.client.as_ref().filter(|_| is_split).map(|client| {
+            let store = &hub(cx).store;
+            let avatar = ui::avatar(client, store, 22.0);
+            let title = self.chat().map(|chat| chat.title.clone()).unwrap_or_default();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .max_w(px(room))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    ui::icon_button("back", "chevron-left", "Назад", cx)
+                        .on_click(cx.listener(|view, _, window, cx| view.go(Place::New, window, cx))),
+                )
+                .child(avatar)
+                .child(
+                    div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(client.name.clone()),
+                )
+                .child(div().flex_1().min_w_0().truncate().text_color(c.dim).child(title))
+        });
+        let settings = (!is_split && self.welcome.is_none()).then(|| {
+            div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
+                ui::icon_button("settings", "settings", "Настройки", cx)
+                    .on_click(|_, _, cx| crate::settings::open(cx)),
+            )
+        });
+
+        div()
+            .relative()
+            .flex_none()
+            .child(
+                TitleBar::new()
+                    .h(px(BAR))
+                    .bg(c.bar)
+                    .border_color(c.line)
+                    .text_size(px(13.0))
+                    .text_color(c.ink)
+                    .child(div().min_w_0().flex().children(head).children(settings)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(BAR))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .children(self.welcome.is_none().then_some(tabs)),
+            )
+    }
+
+    pub fn is_split(&self) -> bool {
+        self.chat().is_some_and(|chat| chat.version.is_some() || chat.kind == ChatKind::About)
+    }
+
+    fn body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(welcome) = &self.welcome {
+            return div().flex_1().min_h_0().child(welcome.clone()).into_any_element();
+        }
+        if self.tab == Tab::Schedule {
+            return self.schedule_page(cx);
+        }
+        let row = div().flex_1().min_h_0().flex();
+        if self.is_split() {
+            let is_about = self.chat().is_some_and(|chat| chat.kind == ChatKind::About);
+            let right = if is_about {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(self.about_doc(cx))
+                    .into_any_element()
+            } else {
+                self.editor(window, cx)
+            };
+            return row.child(self.narrow_chat(cx)).child(right).into_any_element();
+        }
+        if self.clients.is_empty() || self.place == Place::NewClient {
+            return row.child(self.start_page(cx)).into_any_element();
+        }
+        row.child(self.sidebar(cx))
+            .child(match self.place {
+                Place::New | Place::NewClient => self.new_chat(cx),
+                Place::About => self.about_page(cx),
+                Place::Chat(_) => self.wide_chat(cx),
+            })
+            .into_any_element()
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        let hint = self.hint();
+        if std::mem::replace(&mut self.hint, hint) != hint {
+            self.composer.update(cx, |input, cx| input.set_placeholder(hint, window, cx));
+        }
+        let body = self.body(window, cx);
+        div()
+            .id("workspace")
+            .key_context("Workspace")
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(c.paper)
+            .text_color(c.ink)
+            .text_size(px(14.0))
+            .line_height(px(20.0))
+            .font_family(theme::FONT)
+            .when(self.welcome.is_none(), |page| {
+                page.on_action(cx.listener(|_, _: &OpenSettings, _, cx| crate::settings::open(cx)))
+                    .on_action(cx.listener(|view, _: &NewChat, window, cx| {
+                        view.go(Place::New, window, cx);
+                    }))
+                    .on_action(cx.listener(|view, _: &SendAll, window, cx| view.send(window, cx)))
+                    .on_action(cx.listener(|view, _: &Escape, window, cx| view.escape(window, cx)))
+                    .on_action(cx.listener(|view, _: &TogglePlay, window, cx| {
+                        if let Some(player) = &view.player {
+                            player.update(cx, |player, cx| player.toggle(window, cx));
+                        }
+                    }))
+                    .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
+                        view.attach(paths.paths().to_vec(), window, cx);
+                    }))
+            })
+            .child(self.bar(window, cx))
+            .child(body)
+    }
+}

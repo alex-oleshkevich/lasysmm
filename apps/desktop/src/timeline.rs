@@ -1,0 +1,376 @@
+use std::path::PathBuf;
+
+use gpui::{
+    AnyElement, Bounds, Context, Div, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Window,
+    canvas, deferred, div, fill, point, prelude::*, px, size,
+};
+use lasysmm_core::model::{Clip, Mark, Scene};
+use lasysmm_core::reel::THUMBS_PER_SECOND;
+
+use crate::app::Workspace;
+use crate::chat::clock;
+use crate::editor::FIELD;
+use crate::theme::{self, colors};
+use crate::ui;
+
+pub const PANEL: f32 = 188.0;
+const LEFT: f32 = 104.0;
+const RIGHT: f32 = 20.0;
+const THUMB: f32 = 46.0;
+const GAP: f32 = 3.0;
+const SNAP: f32 = 7.0;
+
+/// Верх и высота каждой дорожки внутри панели.
+const ROWS: [(&str, &str, f32, f32); 3] =
+    [("video", "Видео", 35.0, 52.0), ("subtitles", "Субтитры", 94.0, 32.0), ("music", "Музыка", 133.0, 36.0)];
+
+/// Открытый ролик: что в нём и где лежат кадры для ленты.
+pub struct Track {
+    pub dir: PathBuf,
+    pub scene: Scene,
+    thumbs: u64,
+    wave: Vec<f32>,
+}
+
+impl Track {
+    pub fn open(dir: PathBuf, scene: Scene) -> Self {
+        let thumbs = (1..).take_while(|i| dir.join(format!("t{i:03}.jpg")).is_file()).count() as u64;
+        let wave = std::fs::read(dir.join("wave.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self { dir, scene, thumbs, wave }
+    }
+
+    /// Ближайший кадр ленты, но только из своего куска.
+    fn thumb(&self, ms: u64, from: u64, to: u64) -> PathBuf {
+        let tick = |ms: u64| ms * THUMBS_PER_SECOND / 1000;
+        let first = (from * THUMBS_PER_SECOND).div_ceil(1000);
+        let n = tick(ms).max(first).min(tick(to.saturating_sub(1))) + 1;
+        let n = n.min(self.thumbs.max(1));
+        self.dir.join(format!("t{n:03}.jpg"))
+    }
+
+    fn cuts(&self) -> Vec<u64> {
+        self.scene
+            .clips
+            .iter()
+            .scan(0, |at, clip| {
+                *at += clip.length_ms();
+                Some(*at)
+            })
+            .collect()
+    }
+}
+
+/// Протягивание по дорожке. Пока сдвиг мал, это просто клик.
+#[derive(Clone, Copy)]
+pub struct Pull {
+    from: f32,
+    to: f32,
+    row: Option<&'static str>,
+}
+
+impl Workspace {
+    pub fn timeline(&self, room_w: f32, cx: &mut Context<Self>) -> Option<Div> {
+        let c = colors(cx);
+        let track = self.track.as_ref()?;
+        let total = track.scene.duration_ms().max(1);
+        let width = (room_w - LEFT - RIGHT).max(100.0);
+        let x = move |ms: u64| ms as f32 / total as f32 * width;
+        let at = self.player.as_ref().map_or(0, |player| player.read(cx).position_ms());
+        let bounds = self.track_bounds.clone();
+
+        let step = [1, 2, 5, 10, 15].into_iter().find(|s| x(s * 1000) >= 70.0).unwrap_or(30);
+        let ruler =
+            (0..=total / 1000 / step).map(|i| i * step * 1000).filter(|ms| x(*ms) < width - 20.0).map(|ms| {
+                div()
+                    .absolute()
+                    .top(px(10.0))
+                    .left(px(x(ms)))
+                    .text_size(px(11.0))
+                    .line_height(px(14.0))
+                    .text_color(c.dim)
+                    .child(clock(ms))
+            });
+        let row = |i: usize, left: f32, width: f32| {
+            let (_, _, top, height) = ROWS[i];
+            div()
+                .absolute()
+                .top(px(top))
+                .left(px(left))
+                .w(px(width.max(2.0)))
+                .h(px(height))
+                .rounded(px(5.0))
+                .overflow_hidden()
+        };
+        let mut start = 0;
+        let clips = track
+            .scene
+            .clips
+            .iter()
+            .map(|clip: &Clip| {
+                let from = start;
+                start += clip.length_ms();
+                let room = x(start) - x(from) - GAP;
+                let count = (room / THUMB).ceil().max(1.0) as u64;
+                let pictures = (0..count).map(|i| {
+                    let ms = from + ((i as f32 + 0.5) * THUMB / width * total as f32) as u64;
+                    ui::photo(track.thumb(ms, from, start)).flex_none().w(px(THUMB)).h_full()
+                });
+                row(0, x(from), room).flex().bg(c.track).children(pictures)
+            })
+            .collect::<Vec<_>>();
+        let subtitles = track.scene.subtitles.iter().map(|line| {
+            row(1, x(line.from_ms), x(line.to_ms) - x(line.from_ms) - GAP)
+                .border_1()
+                .border_color(c.border)
+                .bg(c.paper)
+                .px(px(9.0))
+                .flex()
+                .items_center()
+                .text_size(px(12.0))
+                .child(div().min_w_0().truncate().child(line.text.replace('\n', " ")))
+        });
+        let has_music = track.scene.music.is_some();
+        let music = row(2, 0.0, width)
+            .bg(c.track)
+            .when(has_music, |row| row.child(wave(track.wave.clone(), c.dim)))
+            .when(has_music, |row| {
+                let count = track.scene.clips.len().saturating_sub(1);
+                row.children(
+                    track
+                        .cuts()
+                        .into_iter()
+                        .take(count)
+                        .map(|ms| div().absolute().top_0().h_full().w(px(1.0)).left(px(x(ms))).bg(c.ink)),
+                )
+            });
+
+        let ranges = self
+            .draft()
+            .marks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, mark)| {
+                let is_open = self.field.as_ref().is_some_and(|field| field.index == Some(i));
+                if is_open { None } else { self.range(mark, i, x, cx) }
+            })
+            .collect::<Vec<_>>();
+        let open = self.field.as_ref().and_then(|field| {
+            let n = field.index.unwrap_or(self.draft().marks.len());
+            let range = self.range(&field.mark, n, x, cx)?;
+            let left = x(field.mark.at_ms?).min(width - FIELD).max(0.0);
+            let top = row_of(&field.mark).2 - 52.0;
+            let field = self.field_box(field, cx).absolute().top(px(top)).left(px(left));
+            Some(div().child(range).child(deferred(field).with_priority(2)))
+        });
+        let pulled = self.pull.filter(|pull| pull.is_range()).and_then(|pull| {
+            let i = ROWS.iter().position(|(id, ..)| Some(*id) == pull.row)?;
+            let (from, to) = (pull.from.min(pull.to), pull.from.max(pull.to));
+            Some(yellow(row(i, from, to - from)))
+        });
+
+        Some(
+            div()
+                .relative()
+                .flex_none()
+                .w_full()
+                .h(px(PANEL))
+                .border_t_1()
+                .border_color(c.line)
+                .children(ROWS.iter().map(|(_, label, top, height)| {
+                    div()
+                        .absolute()
+                        .left(px(20.0))
+                        .top(px(*top))
+                        .h(px(*height))
+                        .flex()
+                        .items_center()
+                        .text_size(px(13.0))
+                        .text_color(c.dim)
+                        .child(*label)
+                }))
+                .child(
+                    div()
+                        .id("tracks")
+                        .absolute()
+                        .top_0()
+                        .left(px(LEFT))
+                        .w(px(width))
+                        .h_full()
+                        .cursor_text()
+                        .child(
+                            canvas(move |found, _, _| bounds.set(found), |_, _, _, _| {})
+                                .absolute()
+                                .inset_0()
+                                .size_full(),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                                view.start_pull(event, window, cx);
+                            }),
+                        )
+                        .children(ruler)
+                        .children(clips)
+                        .children(subtitles)
+                        .child(music)
+                        .children(ranges)
+                        .children(pulled)
+                        .children(open)
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(26.0))
+                                .left(px(x(at) - 1.0))
+                                .w(px(2.0))
+                                .h(px(PANEL - 45.0))
+                                .bg(c.ink),
+                        ),
+                ),
+        )
+    }
+
+    fn range(
+        &self,
+        mark: &Mark,
+        i: usize,
+        x: impl Fn(u64) -> f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (from, to) = (mark.at_ms?, mark.to_ms?);
+        let (_, _, top, height) = row_of(mark);
+        let band = div()
+            .id(("range", i))
+            .absolute()
+            .top(px(top - 1.0))
+            .left(px(x(from)))
+            .w(px((x(to) - x(from) - GAP).max(6.0)))
+            .h(px(height + 2.0))
+            .rounded(px(5.0));
+        Some(
+            yellow(band)
+                .flex()
+                .items_center()
+                .pl(px(4.0))
+                .cursor_pointer()
+                .child(ui::pin(i + 1))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        if i < view.draft().marks.len() {
+                            view.reopen(i, window, cx);
+                        }
+                    }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn start_pull(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_field(cx);
+        window.focus(&self.focus, cx);
+        let bounds = self.track_bounds.get();
+        let from = f32::from(event.position.x - bounds.origin.x);
+        let y = f32::from(event.position.y - bounds.origin.y);
+        let row = ROWS.iter().find(|(_, _, top, height)| y >= *top && y < top + height).map(|row| row.0);
+        self.pull = Some(Pull { from, to: from, row });
+        if row.is_none() {
+            self.seek_to(from, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn move_pull(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let bounds = self.track_bounds.get();
+        let Some(pull) = &mut self.pull else { return };
+        pull.to = f32::from(event.position.x - bounds.origin.x).clamp(0.0, f32::from(bounds.size.width));
+        let (to, is_ruler) = (pull.to, pull.row.is_none());
+        if is_ruler {
+            self.seek_to(to, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn end_pull(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pull) = self.pull.take() else { return };
+        cx.notify();
+        let Some(row) = pull.row else { return };
+        if !pull.is_range() {
+            self.seek_to(pull.from, window, cx);
+            return;
+        }
+        let from = self.snapped(pull.from.min(pull.to));
+        let to = self.snapped(pull.from.max(pull.to));
+        if to <= from {
+            return;
+        }
+        if let Some(player) = self.player.clone() {
+            player.update(cx, |player, cx| player.seek(from, window, cx));
+        }
+        let mark = Mark { at_ms: Some(from), to_ms: Some(to), layer: Some(row.into()), ..Mark::default() };
+        self.open_field(mark, None, window, cx);
+    }
+
+    fn seek_to(&mut self, x: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let ms = self.ms_at(x);
+        if let Some(player) = self.player.clone() {
+            player.update(cx, |player, cx| player.seek(ms, window, cx));
+        }
+    }
+
+    fn ms_at(&self, x: f32) -> u64 {
+        let total = self.track.as_ref().map_or(0, |track| track.scene.duration_ms());
+        let width = f32::from(self.track_bounds.get().size.width).max(1.0);
+        ((x / width).clamp(0.0, 1.0) * total as f32) as u64
+    }
+
+    /// Рядом со склейкой или краем субтитра отрезок прилипает к ним.
+    fn snapped(&self, x: f32) -> u64 {
+        let ms = self.ms_at(x);
+        let near = self.ms_at(SNAP);
+        let Some(track) = &self.track else { return ms };
+        let edges = track.scene.subtitles.iter().flat_map(|line| [line.from_ms, line.to_ms]);
+        track
+            .cuts()
+            .into_iter()
+            .chain(edges)
+            .chain([0])
+            .min_by_key(|edge| edge.abs_diff(ms))
+            .filter(|edge| edge.abs_diff(ms) <= near)
+            .unwrap_or(ms / 100 * 100)
+    }
+}
+
+impl Pull {
+    fn is_range(self) -> bool {
+        self.row.is_some() && (self.to - self.from).abs() > 4.0
+    }
+}
+
+fn row_of(mark: &Mark) -> (&'static str, &'static str, f32, f32) {
+    ROWS.into_iter().find(|(id, ..)| Some(*id) == mark.layer.as_deref()).unwrap_or(ROWS[0])
+}
+
+fn yellow<T: Styled>(element: T) -> T {
+    element.bg(theme::mark().opacity(0.55)).border_1().border_color(theme::mark_line())
+}
+
+fn wave(peaks: Vec<f32>, color: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds: Bounds<Pixels>, _, window, _| {
+            let step = f32::from(bounds.size.width) / peaks.len().max(1) as f32;
+            let height = f32::from(bounds.size.height);
+            for (i, peak) in peaks.iter().enumerate() {
+                let bar = (peak * (height - 8.0)).max(1.0);
+                let corner = bounds.origin + point(px(i as f32 * step), px((height - bar) / 2.0));
+                window.paint_quad(fill(Bounds::new(corner, size(px((step * 0.6).max(1.0)), px(bar))), color));
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+}

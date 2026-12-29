@@ -1,0 +1,147 @@
+use std::net::IpAddr;
+use std::path::Path;
+
+use anyhow::{Result, bail};
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+
+use crate::store::write_whole;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub services: Vec<Service>,
+    pub agent: Option<Model>,
+    pub images: Option<Model>,
+    pub music: Option<Model>,
+    pub search: Search,
+    /// Выключено — в расписании напоминания, посты человек выкладывает сам.
+    pub publishes: bool,
+    /// Адрес своего сервера публикации.
+    pub server: Option<String>,
+    pub theme: Theme,
+    pub last_client: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Service {
+    pub name: String,
+    /// Он же имя ключа в хранилище: поменялся адрес — старый ключ на новый не уйдёт.
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Model {
+    pub service: String,
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Search {
+    /// Ищет сам сервис модели.
+    #[default]
+    Usual,
+    Brave,
+    Exa,
+}
+
+impl Search {
+    pub fn key_name(self) -> Option<&'static str> {
+        match self {
+            Self::Usual => None,
+            Self::Brave => Some("search:brave"),
+            Self::Exa => Some("search:exa"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Settings {
+    pub fn load(root: &Path) -> Self {
+        std::fs::read(root.join("settings.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, root: &Path) -> Result<()> {
+        write_whole(&root.join("settings.json"), &serde_json::to_vec_pretty(self)?)
+    }
+}
+
+/// Другой адрес нужен проверкам; в выпуске ключ уходит только самому сервису.
+pub(crate) fn address(name: &str, real: &str) -> String {
+    if cfg!(debug_assertions) { std::env::var(name).unwrap_or_else(|_| real.into()) } else { real.into() }
+}
+
+pub fn openrouter() -> String {
+    address("LASYSMM_OPENROUTER_URL", "https://openrouter.ai/api/v1")
+}
+
+impl Settings {
+    /// Обычный поиск умеет только OpenRouter: другой сервис может молча его не выполнить, и модель сочинит ответ.
+    pub fn has_usual_search(&self) -> bool {
+        self.agent.as_ref().is_some_and(|model| model.service == openrouter())
+    }
+}
+
+/// Ключ уходит только по https или внутри своей сети.
+pub fn service_url(text: &str) -> Result<String> {
+    let text = text.trim().trim_end_matches('/');
+    let with_scheme = if text.contains("://") {
+        text.to_owned()
+    } else if is_local(text.split(['/', ':']).next().unwrap_or_default()) {
+        format!("http://{text}")
+    } else {
+        format!("https://{text}")
+    };
+    let Ok(url) = Url::parse(&with_scheme) else {
+        bail!("Такого адреса не бывает");
+    };
+    let host = url.host_str().unwrap_or_default();
+    match url.scheme() {
+        "https" => {}
+        "http" if is_local(host) => {}
+        "http" => bail!("Нужен https: иначе ключ уйдёт открытым текстом"),
+        _ => bail!("Такого адреса не бывает"),
+    }
+    if host.is_empty() || !url.username().is_empty() || url.password().is_some() {
+        bail!("Такого адреса не бывает");
+    }
+    Ok(with_scheme)
+}
+
+fn is_local(host: &str) -> bool {
+    if host == "localhost" || host.ends_with(".local") {
+        return true;
+    }
+    match host.trim_matches(['[', ']']).parse() {
+        Ok(IpAddr::V4(ip)) => ip.is_private() || ip.is_loopback(),
+        Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::service_url;
+
+    #[test]
+    fn a_key_never_goes_over_open_http_outside_the_local_network() {
+        assert_eq!(service_url("openrouter.ai/api/v1/").unwrap(), "https://openrouter.ai/api/v1");
+        assert_eq!(service_url("192.168.1.20:8000/v1").unwrap(), "http://192.168.1.20:8000/v1");
+        for bad in ["http://example.com/v1", "http://8.8.8.8", "ftp://a.b", "https://u:p@a.b", ""] {
+            assert!(service_url(bad).is_err(), "{bad}");
+        }
+    }
+}

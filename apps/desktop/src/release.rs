@@ -1,0 +1,944 @@
+use std::time::Duration;
+
+use chrono::{Days, Local, Timelike};
+use gpui::{
+    AnyElement, App, Context, Div, Entity, Focusable, FontWeight, Subscription, Window, deferred, div,
+    prelude::*, px,
+};
+use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use lasysmm_core::RUNTIME;
+use lasysmm_core::dates;
+use lasysmm_core::model::{Account, Chat, CommentStatus, Kit, Message, Status};
+use lasysmm_core::release::{CHECKING, NO_ACCOUNT, Server, is_manual, local, on_server};
+
+use crate::app::{Menu, Place, Workspace};
+use crate::hub::hub;
+use crate::theme::colors;
+use crate::ui;
+
+pub struct ReleaseForm {
+    chat_id: i64,
+    caption: Entity<TextareaState>,
+    comment: Entity<TextareaState>,
+    /// Подпись и комментарий, с которых поля начались. Поле, которое не меняли, правку агента не затирает.
+    seen: [String; 2],
+    wants_comment: bool,
+    _listen: Vec<Subscription>,
+}
+
+pub struct Login {
+    client: i64,
+    /// Ответ отменённого входа приходит позже и уже ничего не меняет.
+    id: u64,
+    state: LoginState,
+}
+
+enum LoginState {
+    Waiting,
+    /// К одному входу привязано несколько аккаунтов.
+    Pick(Vec<Account>),
+    Failed(String),
+}
+
+fn server(cx: &App) -> anyhow::Result<Server> {
+    Server::of(hub(cx).settings.server.as_deref())
+}
+
+/// Сверка с сервером публикации. Он выкладывает и без нас, здесь только узнаём итог.
+pub fn sync(cx: &mut App) {
+    let hub = hub(cx).clone();
+    if let Ok(due) = hub.releases.due() {
+        for chat in due {
+            RUNTIME.spawn_blocking(move || {
+                notify_rust::Notification::new()
+                    .appname("lasysmm")
+                    .summary(&format!("Пора выложить «{}»", chat.title))
+                    .body("Файл и подпись готовы, откройте пост в приложении")
+                    .show()
+                    .map(|_| ())
+            });
+        }
+    }
+    // Посты, которые уже на сервере, выйдут и после выключения публикации: за ними следим дальше.
+    let is_needed =
+        hub.settings.publishes || hub.store.chats().is_ok_and(|chats| chats.iter().any(on_server));
+    if hub.settings.server.is_none() || !is_needed {
+        return;
+    }
+    let Ok(server) = server(cx) else { return };
+    RUNTIME.spawn(async move {
+        match hub.releases.sync(&server).await {
+            Ok(broken) => {
+                for chat in broken {
+                    let title = match &chat.trouble {
+                        _ if chat.status == Status::Published => {
+                            format!("«{}» вышел без комментария", chat.title)
+                        }
+                        Some(trouble) if trouble.is_lost => format!("«{}» не в расписании", chat.title),
+                        _ => format!("«{}» не вышел", chat.title),
+                    };
+                    let text = chat.trouble.map(|trouble| trouble.text).unwrap_or_default();
+                    let _ = RUNTIME
+                        .spawn_blocking(move || {
+                            notify_rust::Notification::new()
+                                .appname("lasysmm")
+                                .summary(&title)
+                                .body(&text)
+                                .show()
+                                .map(|_| ())
+                        })
+                        .await;
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, "сервер публикации недоступен");
+                let _ = hub.releases.lost_touch();
+            }
+        }
+    });
+}
+
+pub fn keep_syncing(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        loop {
+            let is_soon = cx.update(|cx| {
+                sync(cx);
+                let now = Local::now().timestamp();
+                let chats = hub(cx).store.chats().unwrap_or_default();
+                chats.iter().any(|chat| {
+                    chat.release_error.as_deref() == Some(CHECKING)
+                        || chat.status == Status::Scheduled
+                            && on_server(chat)
+                            && chat.kit.as_ref().is_some_and(|kit| kit.at <= now)
+                })
+            });
+            // Пост выходит прямо сейчас: ответ сервера ждут на экране.
+            let pause = if is_soon { 4 } else { 30 };
+            cx.background_executor().timer(Duration::from_secs(pause)).await;
+        }
+    })
+    .detach();
+}
+
+impl Workspace {
+    /// Поля карточки заводятся вместе с ней и подхватывают правки агента.
+    pub fn refresh_release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat().filter(|chat| chat.messages.contains(&Message::Release)).cloned() else {
+            self.release = None;
+            return;
+        };
+        if let Some(form) = self.release.as_mut().filter(|form| form.chat_id == chat.id) {
+            let fields = [(&form.caption, chat.caption), (&form.comment, chat.comment)];
+            for ((input, text), seen) in fields.into_iter().zip(&mut form.seen) {
+                let is_focused = input.read(cx).focus_handle(cx).is_focused(window);
+                let value = input.read(cx).value();
+                if value != text {
+                    if is_focused && value != *seen {
+                        continue;
+                    }
+                    input.update(cx, |input, cx| input.set_value(text.clone(), window, cx));
+                }
+                *seen = text;
+            }
+            return;
+        }
+        let input = |text: &str, hint: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+            let text = text.to_owned();
+            cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 14).placeholder(hint).default_value(text))
+        };
+        let caption = input(&chat.caption, "Подпись", window, cx);
+        let comment = input(&chat.comment, "Первый комментарий", window, cx);
+        let listen = [&caption, &comment]
+            .map(|input| {
+                cx.subscribe(input, |view, _, event, cx| {
+                    if matches!(event, InputEvent::Blur) {
+                        view.keep_release(cx);
+                    }
+                })
+            })
+            .into();
+        self.release = Some(ReleaseForm {
+            chat_id: chat.id,
+            caption,
+            comment,
+            wants_comment: !chat.comment.is_empty(),
+            seen: [chat.caption, chat.comment],
+            _listen: listen,
+        });
+    }
+
+    pub fn keep_release(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.release else { return };
+        let now = [&form.caption, &form.comment].map(|input| input.read(cx).value().to_string());
+        if now == form.seen {
+            return;
+        }
+        let old = std::mem::replace(&mut form.seen, now.clone());
+        let _ = hub(cx).store.edit_chat(form.chat_id, |chat| {
+            for ((text, now), old) in [&mut chat.caption, &mut chat.comment].into_iter().zip(now).zip(old) {
+                if now != old {
+                    *text = now;
+                }
+            }
+        });
+    }
+
+    pub fn open_release(&mut self, cx: &mut Context<Self>) {
+        let Place::Chat(id) = self.place else { return };
+        let tomorrow = Local::now().date_naive().checked_add_days(Days::new(1)).unwrap_or_default();
+        let at = dates::moment(&tomorrow.to_string(), "19:00");
+        let _ = hub(cx).store.edit_chat(id, |chat| {
+            chat.release_at = chat.release_at.or(at);
+            chat.release_error = None;
+            chat.messages.retain(|message| *message != Message::Release);
+            chat.messages
+                .push(Message::Agent { text: "Проверьте и подтвердите.".into() });
+            chat.messages.push(Message::Release);
+        });
+    }
+
+    pub fn approve(&mut self, cx: &mut Context<Self>) {
+        self.keep_release(cx);
+        if let Place::Chat(id) = self.place {
+            hub(cx).releases.approve(server(cx), hub(cx).settings.publishes, id);
+        }
+        cx.notify();
+    }
+
+    fn set_release_at(&mut self, at: i64, cx: &mut Context<Self>) {
+        self.menu = None;
+        if let Place::Chat(id) = self.place {
+            let _ = hub(cx).store.edit_chat(id, |chat| {
+                chat.release_at = Some(at);
+                chat.release_error = None;
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn login(&mut self, can_publish: bool, then_retry: Option<i64>, cx: &mut Context<Self>) {
+        self.start_login(can_publish, then_retry, false, cx);
+    }
+
+    /// Вход в браузере. `then_retry` — чат, чей пост ждёт этого входа.
+    fn start_login(
+        &mut self,
+        can_publish: bool,
+        then_retry: Option<i64>,
+        is_change: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let client = match then_retry.and_then(|id| self.chats.iter().find(|chat| chat.id == id)) {
+            Some(chat) => Some(chat.client_id),
+            None => self.client.as_ref().map(|client| client.id),
+        };
+        let Some(client) = client else { return };
+        let server = match server(cx) {
+            Ok(server) => server,
+            Err(_) => {
+                crate::settings::open(cx);
+                return;
+            }
+        };
+        let known = self.clients.iter().find(|c| c.id == client);
+        let handle = known.map(|c| c.handle.clone()).unwrap_or_default();
+        // Новый вход заменяет ключ аккаунта на сервере: права публиковать не должны пропасть.
+        let asks_publishing = can_publish || known.is_some_and(|c| c.account.is_some());
+        self.logins += 1;
+        let id = self.logins;
+        self.login = Some(Login { client, id, state: LoginState::Waiting });
+        cx.notify();
+        let (link, opened) = futures::channel::oneshot::channel();
+        let asked = RUNTIME.spawn(async move {
+            // Аккаунт могли подключить раньше: тогда второй вход не нужен.
+            if can_publish && !is_change && then_retry.is_none() && !handle.is_empty() {
+                let known = server.accounts().await?;
+                if let Some(found) = known.into_iter().find(|a| a.can_publish && a.username == handle) {
+                    return Ok(vec![found]);
+                }
+            }
+            let login = server.start_login(asks_publishing).await?;
+            let _ = link.send(login.url);
+            server.wait_login(&login.state).await
+        });
+        cx.spawn(async move |view, cx| {
+            if let Ok(url) = opened.await {
+                cx.update(|cx| cx.open_url(&url));
+            }
+            let answer = asked.await.unwrap_or_else(|_| Err(anyhow::anyhow!("Вход прервался")));
+            let _ = view.update(cx, |view: &mut Self, cx| {
+                if view.login.as_ref().is_none_or(|login| login.id != id) {
+                    return;
+                }
+                let failed = |state| Some(Login { client, id, state });
+                match answer {
+                    // Вход заново обновил ключи на сервере, аккаунт у клиента прежний.
+                    Ok(_) if then_retry.is_some() => view.login = None,
+                    Ok(accounts) if accounts.len() == 1 || !can_publish => {
+                        let mut account = accounts[0].clone();
+                        if accounts.len() > 1 {
+                            account.username.clear();
+                        }
+                        view.connect(client, account, can_publish, cx);
+                    }
+                    Ok(accounts) => view.login = failed(LoginState::Pick(accounts)),
+                    Err(error) => view.login = failed(LoginState::Failed(error.to_string())),
+                }
+                if let Some(chat) = then_retry.filter(|_| view.login.is_none()) {
+                    view.retry_release(chat, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn connect(&mut self, client: i64, account: Account, can_publish: bool, cx: &mut Context<Self>) {
+        self.login = None;
+        let hub = hub(cx).clone();
+        let _ = hub.store.edit_client(client, |client| {
+            let is_own = client.account.as_ref().is_some_and(|old| old.username == client.handle);
+            if client.handle.is_empty() || can_publish && is_own {
+                client.handle = account.username.clone();
+            }
+            if can_publish {
+                client.account = Some(account);
+            }
+        });
+        for chat in self.chats.iter().filter(|chat| chat.client_id == client && needs_account(chat)) {
+            let _ = hub.store.edit_chat(chat.id, |chat| chat.release_error = None);
+        }
+        // Вошли ради разведки: пусть сразу дочитает посты.
+        if !can_publish && let Ok(chat) = hub.store.about_chat(client) {
+            let message = Message::User {
+                text: "Вошёл в Инстаграм, посмотри посты".into(),
+                marks: Vec::new(),
+                version: None,
+                files: Vec::new(),
+            };
+            let _ = hub.agents.send(chat, message, &hub.settings);
+        }
+        cx.notify();
+    }
+
+    fn login_of(&self, client: i64) -> Option<&LoginState> {
+        self.login.as_ref().filter(|login| login.client == client).map(|login| &login.state)
+    }
+
+    fn change_account(&mut self, client: i64, cx: &mut Context<Self>) {
+        self.pick_client(client, cx);
+        self.start_login(true, None, true, cx);
+    }
+
+    pub fn retry_release(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        self.on_server(cx, move |hub, server| async move { hub.releases.retry(&server, chat_id).await });
+    }
+
+    /// Действие на сервере публикации; ошибка появляется над полем ввода.
+    pub fn on_server<F>(
+        &mut self,
+        cx: &mut Context<Self>,
+        act: impl FnOnce(crate::hub::Hub, anyhow::Result<Server>) -> F + Send + 'static,
+    ) where
+        F: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        let hub = hub(cx).clone();
+        let server = server(cx);
+        self.notice = None;
+        let asked = RUNTIME.spawn(async move { act(hub, server).await });
+        cx.spawn(async move |view, cx| {
+            let outcome = asked.await.unwrap_or_else(|_| Err(anyhow::anyhow!("Прервалось")));
+            let _ = view.update(cx, |view: &mut Self, cx| {
+                if let Err(error) = outcome {
+                    view.notice = Some(error.to_string());
+                    view.schedule.reply = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn release_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let (Some(chat), Some(form), Some(client)) = (self.chat(), &self.release, &self.client) else {
+            return div().into_any_element();
+        };
+        let format = self.versions.iter().find(|v| Some(v.n) == chat.version).map(|v| v.scene.format);
+        let has_caption = format.is_none_or(|format| format.has_caption());
+        let line = || div().border_b_1().border_color(c.line).px(px(14.0));
+        let part = |label: &'static str, input: &Entity<TextareaState>| {
+            line().py(px(9.0)).child(div().text_size(px(12.0)).text_color(c.dim).child(label)).child(
+                Textarea::new(input)
+                    .aria_label(label)
+                    .appearance(false)
+                    .mx(px(-10.0))
+                    .text_size(px(14.0))
+                    .line_height(px(20.0)),
+            )
+        };
+        let comment = if form.wants_comment || !chat.comment.is_empty() {
+            part("Первый комментарий", &form.comment).into_any_element()
+        } else {
+            line()
+                .id("add-comment")
+                .py(px(11.0))
+                .cursor_pointer()
+                .hover(|style| style.bg(c.stage))
+                .child("Добавить комментарий")
+                .on_click(cx.listener(|view, _, window, cx| {
+                    if let Some(form) = &mut view.release {
+                        form.wants_comment = true;
+                        form.comment.update(cx, |input, cx| input.focus(window, cx));
+                    }
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
+
+        div()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(c.border)
+            .when(has_caption, |card| card.child(part("Подпись", &form.caption)).child(comment))
+            .child(self.when_line(chat, cx))
+            .child(self.account_line(chat, client.account.as_ref(), cx))
+            .children(
+                chat.release_error
+                    .clone()
+                    .map(|error| div().px(px(14.0)).pb(px(12.0)).text_color(c.bad).child(error)),
+            )
+            .children(self.trouble_bar(chat, cx).map(|bar| bar.flex_wrap().m(px(8.0))))
+            .into_any_element()
+    }
+
+    fn when_line(&self, chat: &Chat, cx: &mut Context<Self>) -> Div {
+        let c = colors(cx);
+        let at = local(chat.release_at.unwrap_or_else(|| Local::now().timestamp()));
+        let day = at.date_naive();
+        let time = format!("{:02}:{:02}", at.hour(), at.minute());
+        // Меню открывается на выбранном, время в нём начинается с семи утра.
+        let day_index = (day - Local::now().date_naive()).num_days().max(0) as usize;
+        let time_index = (at.hour() * 2 + at.minute() / 30).saturating_sub(14) as usize;
+        let day_text = |day| {
+            let short = dates::SHORT_DAYS[chrono::Datelike::weekday(&day).num_days_from_monday() as usize];
+            format!("{short}, {}", dates::day_month(day))
+        };
+        let picker = |id: &'static str, text: String, menu: Menu, chosen: usize, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .h(px(44.0))
+                .px(px(14.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .cursor_pointer()
+                .hover(|style| style.bg(c.stage))
+                .font_weight(FontWeight::MEDIUM)
+                .child(text)
+                .child(ui::icon("chevron-down", 16.0, c.ink))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.menu = if view.menu == Some(menu) { None } else { Some(menu) };
+                    view.when_scroll.scroll_to_item(chosen);
+                    cx.notify();
+                }))
+        };
+        let list = |items: Vec<(String, i64, bool)>, cx: &mut Context<Self>| {
+            deferred(
+                ui::menu(cx)
+                    .id("when-menu")
+                    .absolute()
+                    .bottom(px(46.0))
+                    .left(px(6.0))
+                    .right(px(6.0))
+                    .max_h(px(280.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.when_scroll)
+                    .children(items.into_iter().enumerate().map(|(i, (text, at, is_on))| {
+                        ui::menu_item(("when", i), text.clone(), cx)
+                            .flex_none()
+                            .when(is_on, |item| item.bg(c.stage).font_weight(FontWeight::SEMIBOLD))
+                            .child(text)
+                            .on_click(cx.listener(move |view, _, _, cx| view.set_release_at(at, cx)))
+                    }))
+                    .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                        view.menu = None;
+                        cx.notify();
+                    })),
+            )
+            .with_priority(1)
+        };
+        let days = (self.menu == Some(Menu::Day)).then(|| {
+            let today = Local::now().date_naive();
+            let items = (0..60)
+                .filter_map(|i| today.checked_add_days(Days::new(i)))
+                .filter_map(|date| {
+                    let mut text = day_text(date);
+                    if let Some(name) = dates::holiday(date) {
+                        text += &format!(" · {name}");
+                    }
+                    Some((text, dates::moment(&date.to_string(), &time)?, date == day))
+                })
+                .collect();
+            list(items, cx)
+        });
+        let times = (self.menu == Some(Menu::Time)).then(|| {
+            let items = (14..48)
+                .map(|half| format!("{:02}:{:02}", half / 2, half % 2 * 30))
+                .filter_map(|text| {
+                    let at = dates::moment(&day.to_string(), &text)?;
+                    let is_on = text == time;
+                    Some((text, at, is_on))
+                })
+                .collect();
+            list(items, cx)
+        });
+        div()
+            .flex()
+            .border_b_1()
+            .border_color(c.line)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .border_r_1()
+                    .border_color(c.line)
+                    .child(picker("day", day_text(day), Menu::Day, day_index, cx))
+                    .children(days),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w(px(92.0))
+                    .child(picker("time", time.clone(), Menu::Time, time_index, cx))
+                    .children(times),
+            )
+    }
+
+    fn account_line(&self, chat: &Chat, account: Option<&Account>, cx: &mut Context<Self>) -> Div {
+        let c = colors(cx);
+        let row = div()
+            .min_h(px(54.0))
+            .px(px(10.0))
+            .pl(px(14.0))
+            .py(px(8.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0));
+        if self.is_manual(chat, cx) {
+            return self.manual_line(chat, row, cx);
+        }
+        let is_choosing = self.login_of(chat.client_id).is_some();
+        let old = account.filter(|_| is_choosing && !needs_account(chat));
+        let keep = old.map(|old| {
+            ui::quiet("keep-account", format!("Оставить @{}", old.username), cx).on_click(cx.listener(
+                |view, _, _, cx| {
+                    view.login = None;
+                    cx.notify();
+                },
+            ))
+        });
+        let Some(account) = account.filter(|_| !needs_account(chat) && !is_choosing) else {
+            return match self.login_of(chat.client_id) {
+                Some(LoginState::Waiting) => row
+                    .child(
+                        div().flex().gap(px(9.0)).child(ui::spinner(16.0, cx)).child("Жду вход в браузере"),
+                    )
+                    .child(ui::quiet("cancel-login", "Отменить", cx).on_click(cx.listener(
+                        |view, _, _, cx| {
+                            view.login = None;
+                            cx.notify();
+                        },
+                    ))),
+                Some(LoginState::Pick(accounts)) => {
+                    let client = chat.client_id;
+                    row.flex_col()
+                        .items_start()
+                        .child("Какой аккаунт?")
+                        .children(accounts.iter().cloned().enumerate().map(|(i, account)| {
+                            ui::outlined(("account", i), format!("@{}", account.username), cx).on_click(
+                                cx.listener(move |view, _, _, cx| {
+                                    view.connect(client, account.clone(), true, cx);
+                                }),
+                            )
+                        }))
+                        .children(keep)
+                }
+                failed => {
+                    let error = match failed {
+                        Some(LoginState::Failed(error)) => error.clone(),
+                        _ => String::new(),
+                    };
+                    row.child(div().flex_1().text_color(c.bad).child(error)).children(keep).child(
+                        ui::primary("login", "Войти в Инстаграм", cx)
+                            .on_click(cx.listener(|view, _, _, cx| view.login(true, None, cx))),
+                    )
+                }
+            };
+        };
+        let client = chat.client_id;
+        let can_change = chat.kit.is_none() && chat.sent.is_none();
+        let name = div()
+            .group("account")
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .children(self.client.as_ref().map(|client| ui::avatar(client, &hub(cx).store, 24.0)))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(can_change, |name| name.group_hover("account", |style| style.invisible()))
+                    .child(format!("@{}", account.username)),
+            )
+            .when(can_change, |name| {
+                name.child(
+                    ui::quiet("change-account", "Сменить", cx)
+                        .absolute()
+                        .left(px(24.0))
+                        .invisible()
+                        .group_hover("account", |style| style.visible())
+                        .on_click(cx.listener(move |view, _, _, cx| view.change_account(client, cx))),
+                )
+            });
+        let row = row.child(name);
+        if hub(cx).releases.is_sending(chat.id) {
+            let id = chat.id;
+            if chat.release_error.as_deref() == Some(CHECKING) {
+                return row.child(
+                    div().flex().items_center().gap(px(6.0)).child(ui::spinner(16.0, cx)).child("Отменяю…"),
+                );
+            }
+            return row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(ui::spinner(16.0, cx))
+                    .child("Отправляю…")
+                    .child(ui::quiet("cancel-sending", "Отменить", cx).on_click(cx.listener(
+                        move |_, _, _, cx| {
+                            hub(cx).releases.cancel(server(cx), id);
+                            sync(cx);
+                            cx.notify();
+                        },
+                    ))),
+            );
+        }
+        match chat.status {
+            Status::Published if chat.link.is_empty() => row.child(div().text_color(c.ok).child("Вышел")),
+            Status::Published => {
+                let link = chat.link.clone();
+                row.child(
+                    ui::quiet("open-post", "Открыть в Инстаграме", cx)
+                        .on_click(move |_, _, cx| cx.open_url(&link)),
+                )
+            }
+            Status::Scheduled
+                if chat.trouble.is_none()
+                    && chat.kit.as_ref().is_some_and(|kit| !kit.is_manual && is_same(chat, kit)) =>
+            {
+                row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .pr(px(8.0))
+                        .text_color(c.ok)
+                        .child(ui::icon("check", 18.0, c.ok))
+                        .child("В расписании"),
+                )
+            }
+            _ if chat.trouble.is_some() && chat.kit.as_ref().is_some_and(|kit| is_same(chat, kit)) => row,
+            status => {
+                let label = if chat.kit.as_ref().is_some_and(|kit| kit.is_manual) {
+                    "Передать на сервер"
+                } else if status == Status::Scheduled {
+                    "Заменить в расписании"
+                } else if chat.release_error.is_some() {
+                    "Повторить"
+                } else {
+                    "Поставить в расписание"
+                };
+                row.child(
+                    ui::primary("approve", label, cx)
+                        .on_click(cx.listener(|view, _, _, cx| view.approve(cx))),
+                )
+            }
+        }
+    }
+
+    fn is_manual(&self, chat: &Chat, cx: &Context<Self>) -> bool {
+        match &chat.kit {
+            Some(kit) if chat.status == Status::Published => kit.is_manual,
+            _ => is_manual(chat, hub(cx).settings.publishes),
+        }
+    }
+
+    fn manual_line(&self, chat: &Chat, row: Div, cx: &mut Context<Self>) -> Div {
+        let c = colors(cx);
+        let note = |text: &'static str| div().flex_1().min_w(px(120.0)).text_color(c.dim).child(text);
+        let done = |text: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_color(c.ok)
+                .child(ui::icon("check", 18.0, c.ok))
+                .child(text)
+        };
+        let is_same = chat.kit.as_ref().is_some_and(|kit| is_same(chat, kit));
+        match chat.status {
+            Status::Published => row.child(done("Вышел")),
+            _ if chat.trouble.is_some() && is_same => row.hidden(),
+            Status::Scheduled if is_same => row.child(note("Напомню в срок")).child(done("В расписании")),
+            status => {
+                let label = if status == Status::Scheduled {
+                    "Заменить в расписании"
+                } else {
+                    "Поставить в расписание"
+                };
+                row.child(note("Напомню в срок")).child(
+                    ui::primary("approve", label, cx)
+                        .on_click(cx.listener(|view, _, _, cx| view.approve(cx))),
+                )
+            }
+        }
+    }
+
+    /// Правый низ редактора: запланировать, заменить или ссылка на вышедший пост.
+    pub fn release_corner(&self, is_story: bool, cx: &mut Context<Self>) -> Option<Div> {
+        let chat = self.chat()?;
+        let c = colors(cx);
+        if chat.busy || !chat.draft.marks.is_empty() || self.field.is_some() {
+            return None;
+        }
+        let corner =
+            div().absolute().right(px(20.0)).flex().items_center().gap(px(14.0)).when(is_story, |corner| {
+                corner.child(
+                    ui::outlined("save-file", "Сохранить файл", cx)
+                        .on_click(cx.listener(|view, _, _, cx| view.save_files(cx))),
+                )
+            });
+        let has_card = chat.messages.contains(&Message::Release);
+        match (chat.status, &chat.kit) {
+            (Status::Scheduled, Some(kit)) if Some(kit.version) != chat.version => Some(
+                corner
+                    .child(div().text_color(c.dim).child(format!("В расписании версия {}", kit.version)))
+                    .child(
+                        ui::primary("replace", "Заменить в расписании", cx)
+                            .on_click(cx.listener(|view, _, _, cx| view.approve(cx))),
+                    ),
+            ),
+            (Status::Draft, _) if !has_card => Some(
+                corner.child(
+                    ui::primary("schedule", "Запланировать", cx)
+                        .on_click(cx.listener(|view, _, _, cx| view.open_release(cx))),
+                ),
+            ),
+            _ if is_story => Some(corner),
+            _ => None,
+        }
+    }
+
+    /// У карусели спрашиваем имя первого кадра, остальные ложатся рядом по номерам.
+    fn save_files(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat() else { return };
+        let n = chat.kit.as_ref().map(|kit| kit.version).or(chat.version).unwrap_or(1);
+        let Some(scene) = self.versions.iter().find(|version| version.n == n).map(|v| v.scene.clone()) else {
+            return;
+        };
+        let dir = hub(cx).store.version_dir(chat.id, n);
+        let files: Vec<_> = scene.files().into_iter().map(|name| dir.join(name)).collect();
+        let ext = if scene.is_video() { "mp4" } else { "jpg" };
+        let number = if files.len() > 1 { " 1" } else { "" };
+        let name = format!("{}{number}.{ext}", chat.title.replace(['/', '\\'], "-"));
+        let home = std::env::home_dir().unwrap_or_default();
+        let asked = cx.prompt_for_new_path(&home, Some(&name));
+        cx.spawn(async move |view, cx| {
+            let asked = asked.await;
+            let _ = view.update(cx, |view: &mut Self, cx| match asked {
+                Ok(Ok(Some(path))) => {
+                    if let Err(error) = copy_as(&files, &path) {
+                        view.notice = Some(format!("Файл не сохранился: {error}"));
+                        cx.notify();
+                    }
+                }
+                Ok(Err(error)) => view.no_dialog(&error, cx),
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    fn due_bar(&self, chat: &Chat, cx: &mut Context<Self>) -> Div {
+        let c = colors(cx);
+        let id = chat.id;
+        let bar = div()
+            .min_h(px(52.0))
+            .p(px(9.0))
+            .pl(px(14.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .rounded(px(10.0))
+            .bg(c.stage);
+        if self.place != Place::Chat(id) || self.tab != crate::app::Tab::Work {
+            return bar
+                .child(div().flex_1().min_w(px(150.0)).child(format!("Пора выложить «{}»", chat.title)))
+                .child(
+                    ui::primary("open-due", "Открыть", cx).on_click(
+                        cx.listener(move |view, _, window, cx| view.go(Place::Chat(id), window, cx)),
+                    ),
+                );
+        }
+        let bar = bar.child(div().w_full().font_weight(FontWeight::MEDIUM).child("Пора выложить"));
+        let kit = chat.kit.clone().unwrap_or_default();
+        let copy = |id: &'static str, label: &'static str, text: String| {
+            let label = if self.copied == Some(id) { "Скопировано" } else { label };
+            ui::outlined(id, label, cx).on_click(cx.listener(move |view, _, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                view.copied = Some(id);
+                cx.notify();
+            }))
+        };
+        // Пост поправили после постановки: сначала его надо заменить, иначе скопируется прежний.
+        let is_same = is_same(chat, &kit);
+        bar.when(is_same, |bar| {
+            bar.child(
+                ui::outlined("due-file", "Сохранить файл", cx)
+                    .on_click(cx.listener(|view, _, _, cx| view.save_files(cx))),
+            )
+        })
+        .when(is_same && !kit.caption.is_empty(), |bar| {
+            bar.child(copy("due-caption", "Скопировать подпись", kit.caption.clone()))
+        })
+        .when(is_same && !kit.comment.is_empty(), |bar| {
+            bar.child(copy("due-comment", "Скопировать комментарий", kit.comment.clone()))
+        })
+        .child(ui::primary("due-done", "Пост вышел", cx).on_click(cx.listener(
+            move |_, _, _, cx| {
+                let _ = hub(cx).releases.done(id);
+                cx.notify();
+            },
+        )))
+    }
+
+    /// Одна кнопка, которая чинит сбой.
+    pub fn trouble_bar(&self, chat: &Chat, cx: &mut Context<Self>) -> Option<Div> {
+        let c = colors(cx);
+        let trouble = chat.trouble.as_ref()?;
+        if trouble.is_due {
+            return Some(self.due_bar(chat, cx));
+        }
+        let id = chat.id;
+        let is_comment = chat.comment_status == CommentStatus::Failed && chat.status == Status::Published;
+        let is_past = chat.kit.as_ref().is_some_and(|kit| kit.at <= Local::now().timestamp());
+        let is_silent = trouble.is_silent;
+        let label = match (trouble.needs_login, is_comment, trouble.is_late) {
+            _ if is_silent => "Проверить снова",
+            (false, ..) if trouble.is_lost && !is_past => "Поставить снова",
+            (false, ..) if trouble.is_lost => "Выложить сейчас",
+            (true, false, _) => "Войти и выложить",
+            (true, true, _) => "Войти и повторить",
+            (_, true, _) => "Повторить комментарий",
+            (.., true) => "Выложить сейчас",
+            _ => "Повторить",
+        };
+        let needs_login = trouble.needs_login;
+        let login = self.login_of(chat.client_id);
+        let is_waiting = needs_login && matches!(login, Some(LoginState::Waiting));
+        let error = match login {
+            Some(LoginState::Failed(error)) if needs_login => format!(" {error}"),
+            _ => String::new(),
+        };
+        Some(
+            div()
+                .min_h(px(52.0))
+                .pl(px(14.0))
+                .pr(px(9.0))
+                .py(px(9.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .rounded(px(10.0))
+                .bg(c.bad_soft)
+                .child(ui::icon("warning", 18.0, c.bad))
+                .child(div().flex_1().min_w_0().child(format!(
+                    "«{}»: {}.{error}",
+                    chat.title,
+                    trouble.text.trim_end_matches('.')
+                )))
+                .when(is_silent, |bar| {
+                    bar.child(ui::quiet("forget", "Убрать из плана", cx).on_click(cx.listener(
+                        move |view, _, _, cx| {
+                            view.notice = Some(match hub(cx).releases.forget(id) {
+                                Ok(()) => "Убрал из плана. Если сервер заработает, пост может выйти".into(),
+                                Err(error) => error.to_string(),
+                            });
+                            cx.notify();
+                        },
+                    )))
+                })
+                .child(
+                    ui::primary("repair", if is_waiting { "Жду вход в браузере" } else { label }, cx)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if is_silent {
+                                sync(cx);
+                            } else if needs_login {
+                                view.login(true, Some(id), cx);
+                            } else {
+                                view.retry_release(id, cx);
+                            }
+                        })),
+                ),
+        )
+    }
+}
+
+fn copy_as(files: &[std::path::PathBuf], first: &std::path::Path) -> std::io::Result<()> {
+    let stem = first.file_stem().unwrap_or_default().to_string_lossy();
+    let stem = stem.trim_end_matches(" 1").to_owned();
+    let ext = first.extension().unwrap_or_default().to_string_lossy().into_owned();
+    for (i, file) in files.iter().enumerate() {
+        let to = if i == 0 { first.into() } else { first.with_file_name(format!("{stem} {}.{ext}", i + 1)) };
+        // Про замену первого файла человека спросило системное окно, про остальные — некому.
+        if i > 0 && to.exists() {
+            return Err(std::io::Error::other(format!("«{}» уже есть", to.display())));
+        }
+        std::fs::copy(file, to)?;
+    }
+    Ok(())
+}
+
+fn needs_account(chat: &Chat) -> bool {
+    chat.release_error.as_deref() == Some(NO_ACCOUNT)
+}
+
+fn is_same(chat: &Chat, kit: &Kit) -> bool {
+    chat.version == Some(kit.version)
+        && chat.release_at.is_none_or(|at| at == kit.at)
+        && chat.caption.trim() == kit.caption
+        && chat.comment.trim() == kit.comment
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copy_as;
+
+    #[test]
+    fn carousel_frames_are_numbered_and_never_replace_a_file() {
+        let dir = std::env::temp_dir().join(format!("lasysmm-frames-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<_> = ["a.jpg", "b.jpg"].map(|name| dir.join(name)).to_vec();
+        files.iter().for_each(|file| std::fs::write(file, file.to_string_lossy().as_bytes()).unwrap());
+        copy_as(&files, &dir.join("Шарф 1.jpg")).unwrap();
+        assert_eq!(std::fs::read(dir.join("Шарф 2.jpg")).unwrap(), std::fs::read(&files[1]).unwrap());
+        assert!(copy_as(&files, &dir.join("Шарф 1.jpg")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

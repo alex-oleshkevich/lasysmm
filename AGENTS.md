@@ -1,0 +1,70 @@
+# lasysmm
+
+A desktop app for a social media manager who runs several Instagram clients: a chat with an agent on the left, the post as
+Instagram shows it on the right. Rust on GPUI, for Linux and Mac.
+
+`crates/core` has no window: the agent, storage, search, rendering, releases. `apps/desktop` is the window. `apps/server` is the
+optional publishing server that the user hosts.
+
+| Before you touch | Read |
+|---|---|
+| any feature | `docs/product.md`: what the app promises, and what was cut on purpose |
+| a screen or words a person reads | the `interface` skill, `docs/mockups` |
+| releases, the schedule, `apps/server` | the `publishing` skill |
+| GPUI code | the `gpui-kit` skill; this app imports `gpui` and `gpui_component` directly |
+
+## Skills
+
+Load `karpathy-guidelines` before any change to the code, and `live-testing` before you call something done. `adversarial-review`
+and `dogfood` are for reviews; for `dogfood`, drive the window with `live-testing` in place of `agent-browser`.
+
+Install them once in each checkout, and again when `apm.yml` or `.apm/` changed:
+
+```sh
+uvx --from apm-cli==0.40.2 apm install
+```
+
+Edit own skills in `.apm/skills/`. `.claude/skills` and `.agents/skills` are generated.
+
+## Builds
+
+`cargo` on this computer is a queue for all projects: three builds at once, a wait can last over an hour. Each command takes its own
+place and frees it when it ends. Run them in the background with a long timeout and go on editing: a build takes the files as they are
+when it starts.
+
+```sh
+sh dev/box.sh cargo clippy --workspace --all-targets --locked
+sh dev/box.sh cargo test --workspace --locked
+sh dev/box.sh cargo build --workspace --locked
+```
+
+- `dev/box.sh` runs a command in the `lasysmm-dev` container, which has the libraries this computer lacks. Build its image first with
+  `docker build -t lasysmm-dev dev`. When docker sees the home folder under another path, give that path in `HOST_HOME`.
+- The queue is the only way to a compiler: no `rustc` beside it and no `XPS_CARGO_SLOT` by hand. Never hold a place between commands
+  or queue for one with nothing to build.
+- `cargo fmt --all` does not wait in the queue.
+- `docker build -f dev/AppImage.Dockerfile` runs cargo past the queue. Here build `--target tools`, run `cargo build --release` in that image
+  with `~/.cargo` and `~/.rustup` mounted, then `sh dev/appimage.sh target/release/lasysmm target/dist/lasysmm-x86_64.AppImage`.
+
+## What the user decided
+
+- **Keep it simple.** The smallest thing that does the job. Three entities only: client, chat, version.
+- **Everything goes through the chat.** The user marks a place on the post and writes what to change there.
+- **Publishing is optional** and off by default. The schedule works the same without it.
+- **Search needs no key of its own** by default. Brave and Exa are a choice.
+- **Models are the user's choice**: OpenRouter or any compatible service.
+- **Few tests**: only for logic that can lose data, money or a post. The rest is checked on the screen, after every epic.
+- **The user writes Russian and gets Russian answers**, short and plain. The interface, `docs/`, the README and code comments are in
+  Russian; this file and the skills are in English.
+
+## Hard rules
+
+- **Commit and push only when the user asks.**
+- **Live runs happen in the sandbox**, with its own data folder, key file and scripted services. The user's screen, keyring, keys and
+  accounts stay out of it.
+- **Keys** live in the system keyring only: never in a file, a log, an error text or a `Debug` output.
+- **Paid requests** (models, pictures, music) are never repeated without the person asking. A finished result is kept across a restart.
+- **What comes from the model, web pages and the server is hostile**: check file names, addresses and sizes before use.
+- **A comment** is one line in Russian for a fact the code cannot show. No module headers, no comments that restate a name.
+- **Tasks are in beads**: `bd ready`, `bd show ID`. Close a task after its live check.
+- **Say what was not checked.** Mac, real OpenRouter search and real Instagram have not been tried yet.

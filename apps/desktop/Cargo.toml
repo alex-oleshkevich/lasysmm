@@ -1,0 +1,23 @@
+[package]
+name = "lasysmm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+futures = "0.3"
+gpui = "0.3.0"
+gpui-component = "1.1.0"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+lasysmm-core = { path = "../../crates/core" }
+notify-rust = "4.19.1"
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,8 @@
+target/
+.beads*
+__pycache__/
+
+# Из apm.yml и .apm/skills
+/.agents/skills/
+/.claude/skills/
+apm_modules/

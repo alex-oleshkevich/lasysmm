@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=lasysmm
+Comment=Посты для Инстаграма через чат с агентом
+Exec=lasysmm
+Icon=lasysmm
+Categories=Graphics;Office;
+StartupWMClass=lasysmm

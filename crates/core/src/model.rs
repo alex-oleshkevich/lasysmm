@@ -1,0 +1,493 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Client {
+    pub id: i64,
+    pub name: String,
+    pub color: u32,
+    pub avatar: Option<String>,
+    /// Имя в Инстаграме без «@», только для показа.
+    pub handle: String,
+    /// Аккаунт, куда выходят посты.
+    pub account: Option<Account>,
+    pub topics: Vec<Topic>,
+    pub topics_day: Option<chrono::NaiveDate>,
+    pub rejected_topics: Vec<String>,
+    /// Имя уже выбрано: дальше его меняет только человек.
+    pub is_named: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Account {
+    pub id: String,
+    pub username: String,
+    pub can_publish: bool,
+}
+
+/// Утверждённый комплект: выйдет именно он, что бы ни меняли в чате потом.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Kit {
+    pub post_id: String,
+    /// Метка отправки: по ней видно, какой из комплектов дошёл до сервера.
+    pub rev: String,
+    pub version: u32,
+    pub caption: String,
+    pub comment: String,
+    pub account: Account,
+    pub at: i64,
+    /// Выложит сам человек: в это время придёт напоминание.
+    pub is_manual: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Trouble {
+    pub text: String,
+    pub needs_login: bool,
+    pub is_late: bool,
+    /// Сервер отвечает, но такого поста у него нет.
+    pub is_lost: bool,
+    /// Срок прошёл, а сервер молчит.
+    pub is_silent: bool,
+    /// Пора выкладывать самому.
+    pub is_due: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommentStatus {
+    #[default]
+    None,
+    Waiting,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Topic {
+    pub title: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Format {
+    #[default]
+    Post,
+    Carousel,
+    Story,
+    Reel,
+}
+
+impl Format {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Post => "Пост",
+            Self::Carousel => "Карусель",
+            Self::Story => "Сторис",
+            Self::Reel => "Reels",
+        }
+    }
+
+    pub fn size(self) -> (u32, u32) {
+        match self {
+            Self::Post | Self::Carousel => (1080, 1350),
+            Self::Story | Self::Reel => (1080, 1920),
+        }
+    }
+
+    pub fn has_caption(self) -> bool {
+        self != Self::Story
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    #[default]
+    Draft,
+    Scheduled,
+    Published,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatKind {
+    #[default]
+    Post,
+    /// Разведка клиента. Один на клиента, в списке чатов не виден.
+    About,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Chat {
+    pub id: i64,
+    pub client_id: i64,
+    pub kind: ChatKind,
+    pub title: String,
+    pub messages: Vec<Message>,
+    pub caption: String,
+    pub comment: String,
+    pub version: Option<u32>,
+    pub draft: Draft,
+    pub busy: bool,
+    pub status: Status,
+    /// Время в карточке выпуска, пока её не подтвердили.
+    pub release_at: Option<i64>,
+    pub release_error: Option<String>,
+    pub post_id: String,
+    pub kit: Option<Kit>,
+    /// Записан до отправки: ответ сервера мог потеряться, а пост уже принят.
+    pub sent: Option<Kit>,
+    /// Платная работа, после которой ответа ещё не было. При повторе она не заказывается заново.
+    pub made: Vec<String>,
+    pub comment_status: CommentStatus,
+    pub link: String,
+    pub trouble: Option<Trouble>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Draft {
+    pub text: String,
+    pub marks: Vec<Mark>,
+    pub files: Vec<String>,
+    /// Метки других версий: ждут, пока человек к ним вернётся.
+    pub parked: Vec<(u32, Vec<Mark>)>,
+}
+
+impl Chat {
+    pub fn park_marks(&mut self) {
+        let marks = std::mem::take(&mut self.draft.marks);
+        if let Some(n) = self.version.filter(|_| !marks.is_empty()) {
+            self.draft.parked.push((n, marks));
+        }
+    }
+
+    pub fn show_version(&mut self, n: u32) {
+        if self.version == Some(n) {
+            return;
+        }
+        self.park_marks();
+        self.version = Some(n);
+        if let Some(i) = self.draft.parked.iter().position(|(version, _)| *version == n) {
+            self.draft.marks = self.draft.parked.remove(i).1;
+        }
+    }
+}
+
+impl Draft {
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.marks.is_empty() && self.files.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mark {
+    pub x: Option<f32>,
+    pub y: Option<f32>,
+    pub at_ms: Option<u64>,
+    pub to_ms: Option<u64>,
+    pub slide: Option<u32>,
+    pub layer: Option<String>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Message {
+    User {
+        text: String,
+        #[serde(default)]
+        marks: Vec<Mark>,
+        #[serde(default)]
+        version: Option<u32>,
+        #[serde(default)]
+        files: Vec<String>,
+    },
+    Agent {
+        text: String,
+    },
+    Steps {
+        lines: Vec<String>,
+    },
+    Ideas {
+        ideas: Vec<Idea>,
+        chosen: Option<usize>,
+    },
+    References {
+        items: Vec<Reference>,
+        chosen: Option<usize>,
+    },
+    Version {
+        n: u32,
+        note: String,
+    },
+    /// Агент хочет поменять то, что уже написано в документе о клиенте.
+    Proposal {
+        section: String,
+        text: String,
+        accepted: Option<bool>,
+    },
+    Offer {
+        text: String,
+        fix: Fix,
+    },
+    /// Карточка выпуска. Всё, что в ней, живёт в самом чате.
+    Release,
+    Failure {
+        text: String,
+        fix: Fix,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fix {
+    Retry,
+    Settings,
+    Resume,
+    Login,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Idea {
+    pub title: String,
+    pub scene: Scene,
+    pub caption: String,
+    pub comment: String,
+    /// Папка с готовым превью внутри папки чата.
+    pub dir: String,
+}
+
+/// Чужой снимок лежит отдельно от материалов клиента: берём приём, а не картинку.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Reference {
+    /// Имя файла в папке `references` чата.
+    pub file: String,
+    pub trick: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Version {
+    pub n: u32,
+    pub parent: Option<u32>,
+    pub note: String,
+    pub scene: Scene,
+    /// Подпись и первый комментарий, с которыми версию оставили.
+    #[serde(default)]
+    pub texts: Option<(String, String)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scene {
+    pub format: Format,
+    pub slides: Vec<Slide>,
+    /// Куски ролика по порядку. Есть хотя бы один — это видео, а не кадры.
+    pub clips: Vec<Clip>,
+    pub subtitles: Vec<Subtitle>,
+    pub subtitle_style: SubtitleStyle,
+    pub music: Option<Music>,
+}
+
+impl Scene {
+    pub fn is_video(&self) -> bool {
+        !self.clips.is_empty()
+    }
+
+    /// Инстаграм откажет такой сборке уже после «Поставить в расписание», поэтому проверяем до неё.
+    pub fn misfit(&self) -> Option<&'static str> {
+        match (self.format, self.is_video(), self.slides.len()) {
+            (Format::Reel, false, _) => Some("ролику нужны куски clips, снимок тоже может быть куском"),
+            (Format::Post | Format::Carousel, true, _) => Some("видео бывает только в reel и story"),
+            (Format::Carousel, _, 0 | 1) => Some("в карусели нужно хотя бы два кадра, для одного есть post"),
+            (Format::Post | Format::Story, false, 2..) => {
+                Some("здесь один кадр, для нескольких есть carousel")
+            }
+            _ => None,
+        }
+    }
+
+    /// Что уходит в Инстаграм, по порядку.
+    pub fn files(&self) -> Vec<String> {
+        if self.is_video() {
+            return vec!["video.mp4".into()];
+        }
+        (1..=self.slides.len()).map(|i| format!("{i}.jpg")).collect()
+    }
+
+    pub fn duration_ms(&self) -> u64 {
+        self.clips.iter().map(Clip::length_ms).sum()
+    }
+}
+
+/// Кусок снятого ролика или неподвижный снимок. Время — внутри исходного файла.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Clip {
+    pub file: String,
+    pub from_ms: u64,
+    pub to_ms: u64,
+    pub volume: f32,
+    pub focus_x: f32,
+    pub focus_y: f32,
+    pub zoom: f32,
+}
+
+impl Default for Clip {
+    fn default() -> Self {
+        Self { file: String::new(), from_ms: 0, to_ms: 0, volume: 1.0, focus_x: 0.5, focus_y: 0.5, zoom: 1.0 }
+    }
+}
+
+impl Clip {
+    pub fn length_ms(&self) -> u64 {
+        self.to_ms.saturating_sub(self.from_ms)
+    }
+}
+
+/// Время — внутри готового ролика.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Subtitle {
+    pub from_ms: u64,
+    pub to_ms: u64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubtitleStyle {
+    pub y: f32,
+    pub size: f32,
+    pub font: String,
+    pub color: String,
+    pub box_color: Option<String>,
+    /// Фраза коротко «выпрыгивает» при появлении.
+    pub pop: bool,
+}
+
+impl Default for SubtitleStyle {
+    fn default() -> Self {
+        Self {
+            y: 0.66,
+            size: 0.065,
+            font: "Montserrat".into(),
+            color: "#ffffff".into(),
+            box_color: None,
+            pop: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Music {
+    pub file: String,
+    pub from_ms: u64,
+    pub volume: f32,
+    /// Известный темп двигает склейки на долю такта.
+    pub bpm: Option<f32>,
+}
+
+impl Default for Music {
+    fn default() -> Self {
+        Self { file: String::new(), from_ms: 0, volume: 0.6, bpm: None }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Slide {
+    /// Имя файла в материалах клиента.
+    pub image: Option<String>,
+    pub focus_x: f32,
+    pub focus_y: f32,
+    pub zoom: f32,
+    pub background: String,
+    pub shade: f32,
+    pub texts: Vec<Text>,
+}
+
+impl Default for Slide {
+    fn default() -> Self {
+        Self {
+            image: None,
+            focus_x: 0.5,
+            focus_y: 0.5,
+            zoom: 1.0,
+            background: "#f1f3f4".into(),
+            shade: 0.0,
+            texts: Vec::new(),
+        }
+    }
+}
+
+/// Место и размеры в долях ширины и высоты кадра, `x` и `y` — середина блока.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Text {
+    pub id: String,
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub size: f32,
+    pub font: String,
+    pub color: String,
+    pub align: Align,
+    pub box_color: Option<String>,
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            text: String::new(),
+            x: 0.5,
+            y: 0.12,
+            width: 0.86,
+            size: 0.07,
+            font: "Inter".into(),
+            color: "#ffffff".into(),
+            align: Align::Center,
+            box_color: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+/// Рамка нашего слоя на готовом кадре, в долях.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Layer {
+    pub id: String,
+    pub slide: u32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// У субтитров в ролике: когда слой на экране.
+    pub from_ms: Option<u64>,
+    pub to_ms: Option<u64>,
+}

@@ -1,0 +1,610 @@
+use gpui::{AnyElement, Context, Div, FontWeight, SharedString, div, prelude::*, px};
+use gpui_component::input::Textarea;
+use gpui_component::text::TextView;
+use lasysmm_core::agent::Live;
+use lasysmm_core::model::{Fix, Idea, Mark, Message, Reference, Topic};
+
+use crate::app::{Place, Workspace};
+use crate::hub::hub;
+use crate::theme::colors;
+use crate::ui;
+
+const WIDE: f32 = 852.0;
+
+impl Workspace {
+    pub fn hint(&self) -> &'static str {
+        match self.chat() {
+            None if self.clients.is_empty() || self.place == Place::NewClient => {
+                "Аккаунт, сайт или пара слов"
+            }
+            None => "Тема, идея или просто фото",
+            Some(chat) if !chat.draft.marks.is_empty() => "Добавить словами",
+            Some(chat) => match chat.messages.last() {
+                Some(Message::Release) => "Например: подпись короче",
+                Some(Message::References { .. }) => "Например: второй, но в помещении",
+                Some(Message::Ideas { .. }) => "Например: первый, но с текстом из третьего",
+                _ => "Сообщение",
+            },
+        }
+    }
+
+    pub fn new_chat(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(client) = &self.client else { return div().into_any_element() };
+        let title = format!("Что делаем для клиента «{}»?", client.name);
+        let topics: Vec<_> =
+            client.topics.iter().enumerate().map(|(i, topic)| self.topic(i, topic, cx)).collect();
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .pb(px(40.0))
+            .child(
+                div()
+                    .w(px(600.0))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .mb(px(24.0))
+                            .text_center()
+                            .text_size(px(28.0))
+                            .line_height(px(36.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child(title),
+                    )
+                    .child(self.composer(56.0, cx))
+                    .child(div().mt(px(18.0)).children(topics)),
+            )
+            .into_any_element()
+    }
+
+    fn topic(&self, i: usize, topic: &Topic, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let (taken, dropped) = (topic.title.clone(), topic.title.clone());
+        div()
+            .id(("topic", i))
+            .group("topic")
+            .relative()
+            .h(px(47.0))
+            .px(px(14.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(20.0))
+            .border_b_1()
+            .border_color(c.line)
+            .cursor_pointer()
+            .hover(|style| style.bg(c.stage))
+            .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(topic.title.clone()))
+            .child(
+                div().min_w_0().truncate().text_size(px(13.0)).text_color(c.dim).child(topic.reason.clone()),
+            )
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.take_topic(taken.clone(), window, cx);
+            }))
+            .child(div().absolute().right(px(-32.0)).invisible().group_hover("topic", |s| s.visible()).child(
+                ui::icon_button(("drop-topic", i), "close", "Больше не предлагать", cx).on_click(
+                    cx.listener(move |view, _, _, cx| {
+                        cx.stop_propagation();
+                        view.drop_topic(&dropped, true, cx);
+                    }),
+                ),
+            ))
+            .into_any_element()
+    }
+
+    pub fn wide_chat(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(self.messages(true, cx))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(WIDE + 48.0))
+                    .px(px(24.0))
+                    .pb(px(20.0))
+                    .child(self.composer(48.0, cx)),
+            )
+            .into_any_element()
+    }
+
+    pub fn narrow_chat(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        div()
+            .w(px(440.0))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(c.line)
+            .child(self.messages(false, cx))
+            .child(div().px(px(16.0)).pb(px(16.0)).child(self.composer(48.0, cx)))
+            .into_any_element()
+    }
+
+    fn messages(&self, is_wide: bool, cx: &mut Context<Self>) -> AnyElement {
+        let chat = self.chat();
+        let mut items: Vec<AnyElement> = Vec::new();
+        for (i, message) in chat.into_iter().flat_map(|chat| &chat.messages).enumerate() {
+            items.extend(self.message(i, message, is_wide, cx));
+        }
+        if let Some(live) = self.live(cx) {
+            items.push(self.live_lines(&live, cx));
+        }
+        div()
+            .id("messages")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .w_full()
+                    .when(is_wide, |list| list.max_w(px(WIDE + 48.0)))
+                    .min_h_full()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .gap(px(16.0))
+                    .px(px(24.0))
+                    .py(px(20.0))
+                    .children(items),
+            )
+            .into_any_element()
+    }
+
+    fn message(
+        &self,
+        i: usize,
+        message: &Message,
+        is_wide: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let c = colors(cx);
+        Some(match message {
+            Message::User { text, marks, files, .. } => {
+                let bubble = div()
+                    .max_w(px(if is_wide { 560.0 } else { 348.0 }))
+                    .px(px(13.0))
+                    .py(px(9.0))
+                    .rounded(px(13.0))
+                    .rounded_br(px(4.0))
+                    .bg(c.bubble)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(marks.iter().enumerate().map(|(n, mark)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(ui::pin(n + 1))
+                            .child(div().min_w_0().child(mark.text.clone()))
+                    }))
+                    .when(!text.is_empty(), |bubble| bubble.child(text.clone()));
+                let has_words = !text.is_empty() || !marks.is_empty();
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(8.0))
+                    .when(has_words, |side| side.child(bubble))
+                    .when(!files.is_empty(), |side| side.child(self.thumbs(files, 64.0, cx)))
+                    .into_any_element()
+            }
+            Message::Agent { text } => self.words(i, text).into_any_element(),
+            Message::Steps { lines } => {
+                let is_open = self.open_steps.contains(&i);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .text_color(c.dim)
+                    .child(
+                        div()
+                            .id(("steps", i))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(c.ink))
+                            .child("Что сделал")
+                            .child(ui::icon(
+                                if is_open { "chevron-down" } else { "chevron-right" },
+                                16.0,
+                                c.dim,
+                            ))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if !view.open_steps.remove(&i) {
+                                    view.open_steps.insert(i);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .when(is_open, |steps| steps.children(lines.iter().map(|line| div().child(line.clone()))))
+                    .into_any_element()
+            }
+            Message::Ideas { ideas, chosen } => self.ideas(i, ideas, *chosen, is_wide, cx).into_any_element(),
+            Message::References { items, chosen } => {
+                self.references(i, items, *chosen, is_wide, cx).into_any_element()
+            }
+            Message::Version { .. } => return None,
+            Message::Proposal { section, text, accepted } => {
+                self.proposal(i, section, text, *accepted, cx).into_any_element()
+            }
+            Message::Release => self.release_card(cx),
+            Message::Offer { text, fix } => div()
+                .p(px(14.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(c.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(div().min_w_0().child(text.clone()))
+                .child(match fix {
+                    Fix::Login => ui::outlined(("offer", i), "Войти", cx)
+                        .on_click(cx.listener(|view, _, _, cx| view.login(false, None, cx))),
+                    _ => ui::outlined(("offer", i), "Открыть настройки", cx)
+                        .on_click(|_, _, cx| crate::settings::open(cx)),
+                })
+                .into_any_element(),
+            Message::Failure { text, fix } => {
+                let label = match fix {
+                    Fix::Retry => "Повторить",
+                    Fix::Settings => "Открыть настройки",
+                    Fix::Resume => "Продолжить",
+                    Fix::Login => "Войти",
+                };
+                let fix = *fix;
+                div()
+                    .p(px(14.0))
+                    .rounded(px(12.0))
+                    .bg(c.bad_soft)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(div().min_w_0().text_color(c.bad).child(text.clone()))
+                    .child(ui::outlined(("fix", i), label, cx).on_click(cx.listener(
+                        move |view, _, _, cx| match fix {
+                            Fix::Settings => crate::settings::open(cx),
+                            Fix::Login => view.login(false, None, cx),
+                            Fix::Retry | Fix::Resume => view.retry(cx),
+                        },
+                    )))
+                    .when(fix == Fix::Settings, |card| card.flex_wrap())
+                    .into_any_element()
+            }
+        })
+    }
+
+    fn proposal(
+        &self,
+        i: usize,
+        section: &str,
+        text: &str,
+        accepted: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let c = colors(cx);
+        let answer = match accepted {
+            None => div()
+                .flex()
+                .gap(px(8.0))
+                .child(
+                    ui::outlined(("accept", i), "Принять", cx)
+                        .on_click(cx.listener(move |view, _, _, cx| view.answer(i, true, cx))),
+                )
+                .child(
+                    ui::quiet(("refuse", i), "Оставить как было", cx)
+                        .h(px(34.0))
+                        .on_click(cx.listener(move |view, _, _, cx| view.answer(i, false, cx))),
+                ),
+            Some(true) => div().text_color(c.dim).child("Записано в документ"),
+            Some(false) => div().text_color(c.dim).child("Осталось как было"),
+        };
+        div()
+            .p(px(14.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(c.border)
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Раздел «{section}»")))
+            .child(
+                TextView::markdown(
+                    SharedString::from(format!("proposal-{:?}-{i}", self.place)),
+                    text.to_owned(),
+                )
+                .selectable(true),
+            )
+            .child(answer)
+    }
+
+    fn words(&self, i: usize, text: &str) -> TextView {
+        let id = match self.place {
+            Place::Chat(id) => id,
+            _ => 0,
+        };
+        TextView::markdown(SharedString::from(format!("words-{id}-{i}")), text.to_owned()).selectable(true)
+    }
+
+    fn ideas(
+        &self,
+        i: usize,
+        ideas: &[Idea],
+        chosen: Option<usize>,
+        is_wide: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let c = colors(cx);
+        let Place::Chat(chat_id) = self.place else { return div() };
+        let dir = hub(cx).store.chat_dir(chat_id);
+        let (width, gap) = if is_wide { (270.0, 20.0) } else { (112.0, 14.0) };
+        div().w_full().flex().gap(px(gap)).children(ideas.iter().enumerate().map(|(n, idea)| {
+            let is_chosen = chosen == Some(n);
+            div()
+                .id(("idea", i * 10 + n))
+                .flex_1()
+                .min_w_0()
+                .max_w(px(width))
+                .flex()
+                .flex_col()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .aspect_ratio(0.8)
+                        .child(
+                            ui::photo(ui::cover(&dir.join(&idea.dir)).unwrap_or_default())
+                                .size_full()
+                                .rounded(px(7.0)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .inset(px(-4.0))
+                                .rounded(px(10.0))
+                                .border_2()
+                                .border_color(if is_chosen { c.ink } else { gpui::transparent_black() })
+                                .hover(|style| style.border_color(if is_chosen { c.ink } else { c.border })),
+                        ),
+                )
+                .when(is_wide, |card| {
+                    card.child(
+                        div()
+                            .mt(px(10.0))
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(idea.title.clone()),
+                    )
+                    .child(div().text_color(c.dim).child(idea.scene.format.title()))
+                })
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if !is_chosen {
+                        view.choose(i, n, window, cx);
+                    }
+                }))
+        }))
+    }
+
+    fn references(
+        &self,
+        i: usize,
+        items: &[Reference],
+        chosen: Option<usize>,
+        is_wide: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let c = colors(cx);
+        let Place::Chat(chat_id) = self.place else { return div() };
+        let dir = hub(cx).store.references_dir(chat_id);
+        let (width, height, gap) = if is_wide { (271.0, 196.0, 19.0) } else { (112.0, 84.0, 14.0) };
+        div().flex().flex_wrap().gap(px(gap)).children(items.iter().enumerate().map(|(n, item)| {
+            let is_chosen = chosen == Some(n);
+            div()
+                .id(("reference", i * 10 + n))
+                .w(px(width))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .cursor_pointer()
+                .child(
+                    ui::photo(dir.join(&item.file))
+                        .w(px(width))
+                        .h(px(height))
+                        .rounded(px(7.0))
+                        .border_2()
+                        .border_color(if is_chosen { c.ink } else { gpui::transparent_black() })
+                        .hover(|style| style.opacity(0.92)),
+                )
+                .child(div().text_size(px(13.0)).text_color(c.dim).child(item.trick.clone()))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.take_reference(i, n, window, cx);
+                }))
+        }))
+    }
+
+    fn live_lines(&self, live: &Live, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let seconds = live.since.elapsed().as_secs();
+        let now = if seconds < 20 { live.now.clone() } else { format!("{} · {seconds} с", live.now) };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(9.0))
+            .children(
+                live.lines.iter().map(|line| div().max_w(px(340.0)).text_color(c.dim).child(line.clone())),
+            )
+            .child(
+                div()
+                    .h(px(30.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .child(ui::spinner(16.0, cx))
+                    .child(div().flex_1().child(now))
+                    .child(
+                        ui::quiet("stop", "Остановить", cx)
+                            .on_click(cx.listener(|view, _, _, cx| view.stop(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn thumbs(&self, files: &[String], size: f32, cx: &Context<Self>) -> Div {
+        let client_id = self.client.as_ref().map_or(0, |client| client.id);
+        let store = &hub(cx).store;
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.0))
+            .children(files.iter().filter_map(|name| ui::tile(client_id, name, size, store, cx)))
+    }
+
+    pub fn composer(&self, height: f32, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let draft = self.draft();
+        let has_marks = !draft.marks.is_empty();
+        let rows =
+            draft.marks.iter().enumerate().map(|(i, mark)| self.mark_row(i, mark, cx)).collect::<Vec<_>>();
+        let files = (!draft.files.is_empty()).then(|| {
+            let client_id = self.client.as_ref().map_or(0, |client| client.id);
+            let store = hub(cx).store.clone();
+            let thumbs = draft.files.iter().enumerate().filter_map(|(i, name)| {
+                let tile = ui::tile(client_id, name, 56.0, &store, cx)?;
+                Some(
+                    div().relative().child(tile).child(
+                        ui::round_button(("drop-file", i), "close", "Убрать файл", cx)
+                            .absolute()
+                            .top(px(-6.0))
+                            .right(px(-6.0))
+                            .size(px(20.0))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.edit_draft(cx, |draft| {
+                                    if i < draft.files.len() {
+                                        draft.files.remove(i);
+                                    }
+                                });
+                            })),
+                    ),
+                )
+            });
+            div().flex().flex_wrap().gap(px(8.0)).px(px(12.0)).pt(px(12.0)).children(thumbs)
+        });
+        let button = if has_marks {
+            ui::primary("send-marks", "Исправить всё", cx)
+        } else {
+            ui::round_button("send", "arrow-up", "Отправить", cx)
+        };
+        let button = button.on_click(cx.listener(|view, _, window, cx| view.send(window, cx)));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .children(self.notice.clone().map(|notice| div().px(px(8.0)).text_color(c.bad).child(notice)))
+            .child(
+                div()
+                    .rounded(px(if height > 50.0 { 16.0 } else { 12.0 }))
+                    .border_1()
+                    .border_color(c.border)
+                    .bg(c.paper)
+                    .when(has_marks, |card| {
+                        card.child(
+                            div()
+                                .id("marks")
+                                .mx(px(6.0))
+                                .py(px(8.0))
+                                .max_h(px(300.0))
+                                .overflow_y_scroll()
+                                .border_b_1()
+                                .border_color(c.line)
+                                .children(rows),
+                        )
+                    })
+                    .children(files)
+                    .child(
+                        div()
+                            .min_h(px(height - 2.0))
+                            .px(px(if height > 50.0 { 12.0 } else { 8.0 }))
+                            .when(has_marks, |line| line.pr(px(6.0)))
+                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                ui::icon_button("add-files", "plus", "Добавить файлы", cx)
+                                    .on_click(cx.listener(|view, _, window, cx| view.ask_files(window, cx))),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Textarea::new(&self.composer)
+                                        .aria_label("Сообщение")
+                                        .appearance(false)
+                                        .ml(px(-6.0))
+                                        .text_size(px(14.0))
+                                        .line_height(px(20.0)),
+                                ),
+                            )
+                            .child(button),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn mark_row(&self, i: usize, mark: &Mark, cx: &mut Context<Self>) -> Div {
+        let c = colors(cx);
+        div()
+            .h(px(38.0))
+            .px(px(6.0))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(ui::pin(i + 1))
+            .child(
+                div()
+                    .id(("mark-text", i))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .cursor_text()
+                    .child(mark.text.clone())
+                    .on_click(cx.listener(move |view, _, window, cx| view.reopen(i, window, cx))),
+            )
+            .child(div().text_size(px(13.0)).text_color(c.dim).child(place_of(mark)))
+            .child(
+                ui::icon_button(("mark-remove", i), "close", "Удалить метку", cx)
+                    .on_click(cx.listener(move |view, _, _, cx| view.remove_mark(i, cx))),
+            )
+    }
+}
+
+pub fn clock(ms: u64) -> String {
+    format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)
+}
+
+fn place_of(mark: &Mark) -> String {
+    match (mark.at_ms, mark.to_ms) {
+        (Some(from), Some(to)) => format!("{}–{}", clock(from), clock(to)),
+        _ if mark.layer.as_deref() == Some("subtitles") => "субтитры".into(),
+        (Some(at), None) => clock(at),
+        _ => mark.slide.map_or(String::new(), |slide| format!("кадр {}", slide + 1)),
+    }
+}

@@ -1,0 +1,20 @@
+name: lasysmm
+version: 0.1.0
+targets:
+  - claude
+  - agent-skills
+# `uvx --from apm-cli==0.40.2 apm install` puts these and .apm/skills into .claude/skills and .agents/skills.
+dependencies:
+  apm:
+    # The window. The tag is the version of gpui-component in apps/desktop/Cargo.toml.
+    - longbridge/gpui-kit/skills/gpui-kit#v1.1.0
+    - longbridge/gpui-kit/skills/gpui-kit-design-guides#v1.1.0
+
+    # Rust
+    - multica-ai/andrej-karpathy-skills/skills/karpathy-guidelines#2c606141936f1eeef17fa3043a72095b4765b9c2
+    - apollographql/skills/skills/rust-best-practices#7bb6475737811c4e20d6cee177d582b091ad44e0
+    - geoffjay/claude-plugins/plugins/rust-tokio-expert/skills/tokio-patterns#0ab5ae1b22bf5b9f9c1a1c458304cb7b1bb1034a
+
+    # Review
+    - alex-oleshkevich/skills/adversarial-review#c39c467babfd8a6555f38a8d538396c759506dd5
+    - vercel-labs/agent-browser/skill-data/dogfood#e461e8e92fc8b90d1952259f52b0351045ee6594

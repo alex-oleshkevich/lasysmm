@@ -1,0 +1,128 @@
+mod about;
+mod app;
+mod assets;
+mod chat;
+mod editor;
+mod hub;
+mod player;
+mod release;
+mod schedule;
+mod settings;
+mod sidebar;
+mod theme;
+mod timeline;
+mod ui;
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use gpui::{App, AppContext, Bounds, KeyBinding, WindowBounds, WindowDecorations, WindowOptions, px, size};
+use gpui_component::{Root, TitleBar};
+use lasysmm_core::agent::Agents;
+use lasysmm_core::planner::Planner;
+use lasysmm_core::release::Releases;
+use lasysmm_core::settings::Settings;
+use lasysmm_core::store::Store;
+use tracing_subscriber::EnvFilter;
+
+use crate::app::Workspace;
+use crate::hub::{Hub, hub};
+
+macro_rules! chord {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") { concat!("cmd-", $key) } else { concat!("ctrl-", $key) }
+    };
+}
+
+fn main() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    gpui_platform::application().with_assets(assets::Assets).run(|cx| {
+        if let Err(error) = start(cx) {
+            tracing::error!(error = format!("{error:#}"), "приложение не запустилось");
+            let _ = notify_rust::Notification::new().appname("lasysmm").summary(&error.to_string()).show();
+            cx.quit();
+        }
+    });
+
+    // libEGL падает в своём обработчике выхода, когда окна уже нет.
+    #[cfg(target_os = "linux")]
+    _exit(0);
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    safe fn _exit(status: i32) -> !;
+}
+
+fn start(cx: &mut App) -> Result<()> {
+    let store = Arc::new(Store::open(Store::default_root())?);
+    let settings = Settings::load(store.root());
+    let choice = settings.theme;
+    let releases = Releases::new(store.clone());
+    cx.set_global(Hub {
+        agents: Agents::new(store.clone()),
+        planner: Planner::new(store.clone(), releases.clone()),
+        releases,
+        store,
+        settings,
+    });
+    assets::load_fonts(cx)?;
+    gpui_component::init(cx);
+    theme::apply(choice, cx.window_appearance(), cx);
+    cx.bind_keys([
+        KeyBinding::new(chord!(","), app::OpenSettings, None),
+        KeyBinding::new(chord!("n"), app::NewChat, None),
+        KeyBinding::new(chord!("enter"), app::SendAll, None),
+        KeyBinding::new("escape", app::Escape, None),
+        KeyBinding::new(chord!("w"), app::CloseSettings, None),
+        KeyBinding::new("space", app::TogglePlay, Some("Workspace && !Input")),
+    ]);
+
+    let bounds = Bounds::centered(None, size(px(1376.0), px(840.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(1040.0), px(640.0))),
+        app_id: Some("lasysmm".into()),
+        window_decorations: Some(WindowDecorations::Client),
+        ..TitleBar::window_options()
+    };
+    let opening = cx.open_window(options, |window, cx| {
+        window.set_window_title("lasysmm");
+        let workspace = cx.new(|cx| Workspace::new(window, cx));
+        cx.new(|cx| Root::new(workspace, window, cx))
+    });
+    cx.spawn(async move |cx| {
+        if let Err(error) = opening.await {
+            tracing::error!(error = format!("{error:#}"), "окно не открылось");
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
+    cx.on_window_closed(|cx, _| {
+        if cx.windows().is_empty() {
+            cx.quit();
+        }
+    })
+    .detach();
+    let shared = hub(cx).clone();
+    shared.agents.prepare_topics(&shared.settings);
+    // Приложение могут не закрывать неделями, а темы меняются каждый день.
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(1800)).await;
+            cx.update(|cx| {
+                let hub = hub(cx).clone();
+                hub.agents.prepare_topics(&hub.settings);
+            });
+        }
+    })
+    .detach();
+    release::keep_syncing(cx);
+    if shared.settings.agent.is_none() && !shared.store.clients()?.is_empty() {
+        settings::open(cx);
+    }
+    cx.activate(true);
+    Ok(())
+}
