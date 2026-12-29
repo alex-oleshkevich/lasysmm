@@ -1,0 +1,164 @@
+use std::collections::HashMap;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, bail, ensure};
+use base64::Engine;
+use base64::prelude::BASE64_URL_SAFE_NO_PAD;
+use reqwest::Url;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+
+use crate::keys;
+use crate::llm::{http, read_json};
+use crate::settings::openrouter;
+
+// Код OpenRouter живёт десять минут.
+const LIMIT: Duration = Duration::from_secs(600);
+const MAX_REQUEST_BYTES: usize = 16 << 10;
+
+/// Вход через браузер вместо ключа: OpenRouter возвращает код на адрес этого компьютера.
+pub struct Login {
+    listener: TcpListener,
+    verifier: String,
+    state: String,
+    pub url: String,
+}
+
+impl Login {
+    pub async fn start() -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let (verifier, state) = (secret()?, secret()?);
+        let service = openrouter();
+        let site = service.trim_end_matches("/v1").trim_end_matches("/api");
+        let url = Url::parse_with_params(
+            &format!("{site}/auth"),
+            [
+                ("callback_url", format!("http://localhost:{port}/callback").as_str()),
+                ("code_challenge", &BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier))),
+                ("code_challenge_method", "S256"),
+                ("key_label", "lasysmm"),
+                ("state", &state),
+            ],
+        )?;
+        Ok(Self { listener, verifier, state, url: url.into() })
+    }
+
+    pub async fn finish(self) -> Result<String> {
+        let code = timeout(LIMIT, self.code()).await.map_err(|_| anyhow!("Вход не завершён"))??;
+        let answer = http()
+            .post(format!("{}/auth/keys", openrouter()))
+            .timeout(Duration::from_secs(40))
+            .json(&json!({
+                "code": code,
+                "code_verifier": self.verifier,
+                "code_challenge_method": "S256",
+            }))
+            .send()
+            .await
+            .map_err(|_| anyhow!("Нет связи с OpenRouter"))?;
+        ensure!(answer.status().is_success(), "OpenRouter не подтвердил вход");
+        let answer: Value = read_json(answer, 64 << 10).await?;
+        answer["key"].as_str().and_then(keys::clean).ok_or_else(|| anyhow!("OpenRouter не прислал ключ"))
+    }
+
+    async fn code(&self) -> Result<String> {
+        loop {
+            let (mut stream, _) = self.listener.accept().await?;
+            // Браузер открывает и пустые соединения про запас.
+            let Ok(Some(request)) = timeout(Duration::from_secs(2), read_request(&mut stream)).await else {
+                continue;
+            };
+            let came = came(&request, &self.state);
+            let text = match &came {
+                Came::Code(_) => "Готово. Вернитесь в lasysmm, это окно можно закрыть.",
+                Came::Refusal => "Вход отменён. Вернитесь в lasysmm.",
+                Came::Other => "",
+            };
+            answer(&mut stream, text).await;
+            match came {
+                Came::Code(code) => return Ok(code),
+                Came::Refusal => bail!("Вход отменён в браузере"),
+                Came::Other => {}
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Came {
+    Code(String),
+    Refusal,
+    Other,
+}
+
+fn came(request: &str, state: &str) -> Came {
+    let mut words = request.split(' ');
+    let (Some("GET"), Some(path)) = (words.next(), words.next()) else { return Came::Other };
+    let Ok(url) = Url::parse("http://localhost").and_then(|base| base.join(path)) else { return Came::Other };
+    if url.path() != "/callback" {
+        return Came::Other;
+    }
+    let mut given: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    // При отказе OpenRouter не возвращает state.
+    if given.contains_key("error") {
+        return Came::Refusal;
+    }
+    match given.remove("code") {
+        Some(code) if given.get("state").is_some_and(|got| got == state) => Came::Code(code),
+        _ => Came::Other,
+    }
+}
+
+async fn read_request(stream: &mut TcpStream) -> Option<String> {
+    let mut request = Vec::new();
+    while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+        let read = stream.read_buf(&mut request).await.ok()?;
+        if read == 0 || request.len() > MAX_REQUEST_BYTES {
+            return None;
+        }
+    }
+    String::from_utf8(request).ok()
+}
+
+async fn answer(stream: &mut TcpStream, text: &str) {
+    let status = if text.is_empty() { "404 Not Found" } else { "200 OK" };
+    let page = format!(
+        "<!doctype html><html lang=ru><meta charset=utf-8><title>lasysmm</title>\
+         <body style=\"font:18px system-ui;margin:20vh auto;text-align:center\">{text}"
+    );
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+         Referrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        page.len()
+    );
+    let _ = stream.write_all((head + &page).as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+fn secret() -> Result<String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|_| anyhow!("Система не дала случайных чисел"))?;
+    Ok(BASE64_URL_SAFE_NO_PAD.encode(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Came, came};
+
+    #[test]
+    fn a_code_counts_only_with_the_state_of_this_login() {
+        let ask = |path: &str| came(&format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"), "mine");
+        assert_eq!(ask("/callback?code=a%2Bb&state=mine"), Came::Code("a+b".into()));
+        for other in
+            ["/callback?code=a&state=theirs", "/callback?code=a", "/favicon.ico", "/x?code=a&state=mine"]
+        {
+            assert_eq!(ask(other), Came::Other, "{other}");
+        }
+        assert_eq!(ask("/callback?error=access_denied"), Came::Refusal);
+        assert_eq!(came("POST /callback?code=a&state=mine HTTP/1.1\r\n\r\n", "mine"), Came::Other);
+    }
+}

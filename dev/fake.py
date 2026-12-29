@@ -4,6 +4,7 @@
 Сценарий модели выбирается по последним словам человека. FAKE_PHOTOS — папка со снимками.
 """
 import base64
+import hashlib
 import json
 import os
 import re
@@ -14,7 +15,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 KEY = "test-key"
 DELAY = float(os.getenv("FAKE_DELAY", "2"))
@@ -327,6 +328,12 @@ def recolor(png):
         return open(made, "rb").read()
 
 
+class Login:
+    """Вход OpenRouter. POST /auth/break {"way": "refuse"} — человек отказал, "code" — код не подошёл, "" — всё хорошо."""
+    way = ""
+    challenge = ""
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -412,6 +419,15 @@ class Handler(BaseHTTPRequestHandler):
             self.graph("GET", {})
         elif path == "/orders":
             self.send_json(200, ORDERS)
+        elif path == "/auth":
+            asked = {name: values[0] for name, values in parse_qs(urlparse(self.path).query).items()}
+            Login.challenge = asked["code_challenge"]
+            time.sleep(DELAY)
+            given = {"error": "access_denied"} if Login.way == "refuse" else {"code": "c0de", "state": asked["state"]}
+            self.send_response(302)
+            self.send_header("Location", f"{asked['callback_url']}?{urlencode(given)}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         elif path == "/insta":
             self.send_json(200, {"posts": Insta.posts, "comments": Insta.comments, "containers": Insta.containers})
         elif path.endswith("/images/search"):
@@ -450,6 +466,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/insta/break":
             Insta.broken, Insta.lost, Insta.mute = body["code"], body.get("lost", False), body.get("mute", False)
             self.send_json(200, {})
+            return
+        if self.path == "/auth/break":
+            Login.way = body["way"]
+            self.send_json(200, {})
+            return
+        if self.path == "/v1/auth/keys":
+            made = base64.urlsafe_b64encode(hashlib.sha256(body["code_verifier"].encode()).digest()).decode().rstrip("=")
+            is_right = body["code"] == "c0de" and made == Login.challenge and Login.way != "code"
+            self.send_json(200 if is_right else 403, {"key": KEY} if is_right else {"error": {"message": "Invalid code"}})
             return
         if not self.allowed():
             return

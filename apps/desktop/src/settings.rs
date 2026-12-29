@@ -132,6 +132,9 @@ fn still_waits(n: usize) -> String {
 pub struct SettingsView {
     step: Option<welcome::Step>,
     is_other: bool,
+    has_models_step: bool,
+    has_key_form: bool,
+    signing: Option<welcome::Signing>,
     is_memory: bool,
     adding: Option<Adding>,
     known: Vec<Known>,
@@ -224,6 +227,9 @@ impl SettingsView {
         let mut view = Self {
             step: None,
             is_other: false,
+            has_models_step: false,
+            has_key_form: false,
+            signing: None,
             is_memory: false,
             adding: None,
             known: Vec::new(),
@@ -322,8 +328,14 @@ impl SettingsView {
                 return;
             }
         };
-        adding.is_checking = true;
-        adding.error = None;
+        self.connect(url, key, cx);
+    }
+
+    fn connect(&mut self, url: String, key: String, cx: &mut Context<Self>) {
+        if let Some(adding) = &mut self.adding {
+            adding.is_checking = true;
+            adding.error = None;
+        }
         let (asked_url, asked_key) = (url.clone(), key.clone());
         let asked = RUNTIME.spawn(async move { llm::models(&asked_url, &asked_key).await });
         cx.spawn(async move |view, cx| {

@@ -93,7 +93,7 @@ pub struct ModelInfo {
     pub takes_images: bool,
 }
 
-fn http() -> Client {
+pub(crate) fn http() -> Client {
     Client::builder()
         .connect_timeout(Duration::from_secs(20))
         // Перенаправление увело бы ключ на чужой адрес.
@@ -464,7 +464,7 @@ async fn read_bytes(mut response: Response, max_bytes: usize) -> Result<Vec<u8>,
     Ok(body)
 }
 
-async fn read_json<T: serde::de::DeserializeOwned>(
+pub(crate) async fn read_json<T: serde::de::DeserializeOwned>(
     response: Response,
     max_bytes: usize,
 ) -> Result<T, LlmError> {

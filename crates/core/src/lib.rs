@@ -3,6 +3,7 @@ pub mod agent;
 pub mod dates;
 pub mod keys;
 pub mod llm;
+pub mod login;
 pub mod media;
 pub mod model;
 pub mod planner;

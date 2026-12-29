@@ -219,6 +219,8 @@ impl Workspace {
             })
             .detach();
             view.welcome = Some(welcome);
+            // Поле ключа ещё не на экране: с фокусом в нём молчит Tab.
+            view.focus.focus(window, cx);
         } else {
             view.composer.update(cx, |input, cx| input.focus(window, cx));
         }

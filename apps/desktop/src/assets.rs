@@ -6,6 +6,8 @@ use lasysmm_core::render::FONT_FILES;
 
 pub struct Assets;
 
+pub const KNIT: &str = "welcome/knit.svg";
+
 macro_rules! icons {
     ($($name:literal),+ $(,)?) => {
         const ICONS: &[(&str, &[u8])] = &[$((
@@ -47,6 +49,9 @@ icons!(
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == KNIT {
+            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/welcome/knit.svg"))));
+        }
         let icon = ICONS.iter().find(|(name, _)| *name == path);
         Ok(icon.map(|(_, bytes)| Cow::Borrowed(*bytes)))
     }

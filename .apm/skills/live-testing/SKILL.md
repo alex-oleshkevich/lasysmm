@@ -11,7 +11,7 @@ models, the search, a client's site and Instagram. Build first (see `AGENTS.md`)
 ```sh
 live() { sh dev/box.sh python3 dev/live.py "$@"; }
 live up fresh                  # everything from zero; "fresh" is a data folder in target/live
-live do 'click 688 445' 'type test-key' 'key Return' 'wait 3000' 'shot key'
+live do 'click 254 415' 'wait 7000' 'shot key'   # signs in to the fake OpenRouter
 live restart fresh             # the same data again
 live size 1040 640             # the smallest window; back with 1376 840
 live log                       # what the app printed
@@ -28,6 +28,8 @@ live down
 - **Models**: OpenRouter is replaced, the key is `test-key`. The words of the message choose the answer; read `answer()` in `dev/fake.py`.
   «карусель», «сторис», «ролик», «опубликуй сейчас», «поставь», «запомни», «нет денег» and «упади» are the useful ones. Strange texts
   and colours come from the script, not from the app.
+- **OpenRouter sign-in** passes by itself. `curl -d '{"way": "refuse"}' http://127.0.0.1:9100/auth/break` in the container: the person
+  refused; `code`: the code did not fit; an empty `way`: works again.
 - **Publishing**: turn it on in Settings with the server `http://127.0.0.1:8090` and the key `server-key-1234567890`. The login passes
   by itself.
 - **Instagram breaks** on request: `curl -d '{"code": 190}' http://127.0.0.1:9100/insta/break` in the container. The other cases are in
