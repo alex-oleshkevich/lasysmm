@@ -206,9 +206,13 @@ fn targets(text: &str) -> impl Iterator<Item = (String, Option<u16>, String, Opt
     words(text).filter_map(target)
 }
 
-/// Встречался ли в прочитанном именно этот адрес, без добавок.
+pub fn addresses(text: &str) -> impl Iterator<Item = &str> {
+    words(text).filter(|word| word.contains("://") && target(word).is_some())
+}
+
+/// Встречался ли в прочитанном именно этот адрес, без добавок. Сайт без «https://» назвать может только человек.
 pub fn is_seen(known: &str, address: &str) -> bool {
-    target(address).is_some_and(|asked| targets(known).any(|seen| seen == asked))
+    target(address).is_some_and(|asked| addresses(known).filter_map(target).any(|seen| seen == asked))
 }
 
 /// Назвал ли человек этот сайт: по нему агент ходит свободно.
@@ -476,6 +480,7 @@ mod tests {
         assert!(is_seen(known, "http://petlya.example/shop"));
         assert!(!is_seen(known, "https://evil.example/a?said=secret"));
         assert!(!is_seen(known, "https://evil.example/a/secret"));
+        assert!(!is_seen("secret.evil.example", "https://secret.evil.example/"));
         assert!(!is_seen(known, "https:evil.example/secret?x=://petlya.example/shop"));
         let found =
             without_echo("Шарфы\nhttps://shop.example/a\nhttps://evil.example/b.", "evil.example/secret");
