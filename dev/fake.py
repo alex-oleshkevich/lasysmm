@@ -34,6 +34,7 @@ MODELS = [
 ]
 
 # Платные заказы: что и в какую модель. Файл lost в папке снимков теряет заказ видео.
+# Файл deaf там же: модель не принимает звук.
 ORDERS = []
 
 
@@ -189,13 +190,24 @@ def answer(messages):
         return "Готово.", []
     if "опрос" in words:
         return "Опрос через сервер Инстаграма не поставить. Нажмите «Сохранить файл» и добавьте его с телефона.", []
+    if "субтитр" in words and current(said):
+        scene = current(said)
+        if not results:
+            return "Слушаю запись.", [("listen", {"file": scene["clips"][0]["file"]})]
+        heard = text_of(results[0])
+        if len(results) > 1 or "Не вышло" in heard:
+            return text_of(results[-1]), []
+        scene["subtitles"] = [{"from_ms": int(a), "to_ms": int(b), "text": line}
+                              for a, b, line in re.findall(r"^(\d+)-(\d+) (.+)$", heard, re.M)]
+        return "Ставлю фразы.", [("build", {"note": "субтитры", "scene": scene, "comment": "",
+                                           "caption": "Зима бывает мягкой\n\n#шарф #меринос #вяжемсами"})]
     if "ролик" in words:
         if not results:
             return "Смотрю, что в видео.", [("look", {"files": files[:4]})]
         if len(results) == 1:
             lengths = {n: int(ms) for n, ms in re.findall(r"«([^»]+)» — видео (\d+) мс", "\n".join(text_of(m) for m in after))}
-            clips = [{"file": n, "from_ms": 0, "to_ms": min(ms, 4100)} for n, ms in sorted(lengths.items())]
-            if stills:
+            clips = [{"file": n, "from_ms": 0, "to_ms": ms if "целиком" in words else min(ms, 4100)} for n, ms in sorted(lengths.items())]
+            if stills and "целиком" not in words:
                 clips.append({"file": stills[0], "from_ms": 0, "to_ms": 3900})
             starts = [sum(c["to_ms"] for c in clips[:i]) for i in range(len(clips) + 1)]
             lines = ["Зима бывает мягкой", "Меринос\nне колется", "", "Вяжем сами"]
@@ -503,6 +515,10 @@ class Handler(BaseHTTPRequestHandler):
                 log.write(re.sub(r"base64,[A-Za-z0-9+/=]+", "base64,…", json.dumps(messages[1:], ensure_ascii=False)) + "\n")
         said = next(text_of(m) for m in reversed(messages) if is_said(m))
         time.sleep(DELAY)
+        is_sound = any(part["type"] == "input_audio" for m in messages if isinstance(m.get("content"), list) for part in m["content"])
+        if is_sound and os.path.exists(os.path.join(PHOTOS, "deaf")):
+            self.send_json(404, {"error": {"message": "No endpoints found that support input audio", "code": 404}})
+            return
         for word, status in (("нет денег", 402), ("упади", 500)):
             if word in said:
                 self.send_json(status, {"error": {"message": word, "code": status}})
