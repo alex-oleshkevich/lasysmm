@@ -683,6 +683,7 @@ fn has_links(dir: &Path) -> Result<bool> {
 fn distrust(chat: &mut Chat, known: &[String]) -> Result<()> {
     chat.foreign = chat.messages.len();
     chat.made.clear();
+    chat.seen.clear();
     let is_name = |name: &str| is_open(Path::new(name)) && Path::new(name).components().count() == 1;
     let is_whole = chat.messages.iter().all(|message| match message {
         Message::Ideas { ideas, .. } => ideas.iter().all(|idea| is_name(&idea.dir)),
