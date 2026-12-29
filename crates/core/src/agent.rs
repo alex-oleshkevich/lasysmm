@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -124,7 +124,7 @@ impl Agents {
             written: Mutex::default(),
             text_fixes: Mutex::default(),
             read: AtomicUsize::default(),
-            videos: AtomicUsize::default(),
+            has_video: AtomicBool::default(),
             known: Mutex::default(),
         };
         let task = RUNTIME.spawn(async move {
@@ -368,7 +368,7 @@ struct Work {
     text_fixes: Mutex<u32>,
     /// Сколько сообщений человека модель уже видела.
     read: AtomicUsize,
-    videos: AtomicUsize,
+    has_video: AtomicBool,
     /// Всё, что модель прочла: открывать можно только адреса отсюда.
     known: Mutex<String>,
 }
@@ -443,6 +443,11 @@ impl Work {
                     is_user && seen > read
                 });
             }
+            let has_late = !late.is_empty();
+            // «Да», написанное до вопроса, не должно встать после него и сойти за согласие.
+            if matches!(&outcome, Outcome::Answer(text) if text == texts::VIDEO_QUESTION) {
+                chat.messages.append(&mut late);
+            }
             push_steps(chat, live.map(|live| live.lines).unwrap_or_default());
             if let Outcome::Answer(text) = &outcome
                 && !text.is_empty()
@@ -464,7 +469,6 @@ impl Work {
                         });
                 }
             }
-            let has_late = !late.is_empty();
             chat.messages.extend(late);
             (chat.kind, has_late)
         });
@@ -1265,16 +1269,16 @@ impl Work {
         Ok(Done::Look(format!("Готово, файл «{name}». Он ниже, проверь."), seen))
     }
 
-    fn videos_allowed(&self) -> Result<usize> {
+    fn agrees_to_video(&self) -> Result<bool> {
         let messages = self.store.chat(self.chat_id)?.messages;
         let mut before = messages.iter().rev().skip_while(|message| !matches!(message, Message::User { .. }));
-        let Some(Message::User { text: said, .. }) = before.next() else { return Ok(0) };
+        let Some(Message::User { text: said, .. }) = before.next() else { return Ok(false) };
         let question = before.find_map(|message| match message {
             Message::Agent { text } => Some(text.as_str()),
             Message::User { .. } => Some(""),
             _ => None,
         });
-        Ok(texts::videos_allowed(said, question.unwrap_or_default()))
+        Ok(texts::agrees_to_video(said, question.unwrap_or_default()))
     }
 
     /// Номер ложится в чат сразу: оплаченное заберём и после перезапуска.
@@ -1316,16 +1320,25 @@ impl Work {
                 {
                     Some(id) => id,
                     None => {
-                        let allowed = self.videos_allowed()?;
-                        if allowed == 0 {
+                        let made = self.store.chat(self.chat_id)?.made;
+                        if let Some(open) = made.iter().find(|made| made.starts_with("заказ видео"))
+                        {
+                            return Err(anyhow!(
+                                "сначала забери оплаченное, повтори make_video с теми же аргументами: {open}"
+                            )
+                            .into());
+                        }
+                        // Одно «да» — одно видео, даже после перезапуска.
+                        if made.iter().any(|made| made.starts_with("видео")) || !self.agrees_to_video()?
+                        {
                             return Ok(Done::Over(texts::VIDEO_QUESTION.into()));
                         }
-                        if self.videos.fetch_add(1, Ordering::Relaxed) >= allowed {
-                            return Err(anyhow!("больше видео за раз не заказать: покажи готовое").into());
+                        if self.has_video.swap(true, Ordering::Relaxed) {
+                            return Err(anyhow!("видео снимаются по одному: дождись первого").into());
                         }
                         let ordered = self.order_video(&llm, &asked, &order).await;
-                        // Отклонённый заказ бесплатный, разрешение на него не тратим.
-                        ordered.inspect_err(|_| _ = self.videos.fetch_sub(1, Ordering::Relaxed))?
+                        // Отклонённый заказ бесплатный, согласие на него не тратим.
+                        ordered.inspect_err(|_| self.has_video.store(false, Ordering::Relaxed))?
                     }
                 };
                 let ordered = format!("заказ видео «{id}»{order}");
