@@ -5,8 +5,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Bounds, Context, Div, Entity, ExternalPaths, FocusHandle, FontWeight, MouseButton, Pixels,
-    ScrollHandle, Subscription, Task, Window, actions, div, prelude::*, px,
+    AnimationExt, AnyElement, App, Bounds, Context, Div, Entity, ExternalPaths, FocusHandle, FontWeight,
+    Hsla, MouseButton, Pixels, ScrollHandle, SpringAnimation, SpringConfig, Subscription, Task, Window,
+    actions, div, prelude::*, px,
 };
 use gpui_component::TitleBar;
 use gpui_component::input::{InputEvent, TextareaState};
@@ -35,6 +36,13 @@ static EMPTY: Draft = Draft { text: String::new(), marks: Vec::new(), files: Vec
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Work,
+    Schedule,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    List,
+    Split,
     Schedule,
 }
 
@@ -94,6 +102,14 @@ pub struct Workspace {
     pub deleting: Option<Doomed>,
     pub is_caption_open: bool,
     pub schedule: Schedule,
+    /// Кадр поста на экране и прежняя версия под ним, из которой он проявляется.
+    pub shown: Option<PathBuf>,
+    pub under: Option<PathBuf>,
+    /// Сколько сообщений и строк работы было, когда чат открыли: появляются только следующие.
+    pub seen: (usize, usize),
+    pub page: Page,
+    turns: usize,
+    pub shift: f32,
     pub focus: FocusHandle,
     welcome: Option<Entity<SettingsView>>,
     said: usize,
@@ -123,6 +139,7 @@ impl Workspace {
             // Документ могли поправить в другом редакторе.
             cx.observe_window_activation(window, |view, window, cx| {
                 if window.is_window_active() {
+                    crate::motion::follow_system(cx);
                     view.reload(window, cx);
                     crate::release::sync(cx);
                 } else {
@@ -203,6 +220,12 @@ impl Workspace {
             deleting: None,
             is_caption_open: false,
             schedule: Schedule::new(window, cx),
+            shown: None,
+            under: None,
+            seen: (0, 0),
+            page: Page::List,
+            turns: 0,
+            shift: 0.0,
             focus: cx.focus_handle(),
             welcome: None,
             said: 0,
@@ -240,8 +263,13 @@ impl Workspace {
         };
         self.refresh_stage(window, cx);
         self.refresh_release(window, cx);
-        let said = self.chat().map_or(0, |chat| chat.messages.len())
-            + self.live(cx).map_or(0, |live| live.lines.len());
+        let messages = self.chat().map_or(0, |chat| chat.messages.len());
+        let lines = self.live(cx).map_or(0, |live| live.lines.len());
+        if self.said == usize::MAX {
+            self.seen = (messages, lines);
+        }
+        self.seen.1 = self.seen.1.min(lines);
+        let said = messages + lines;
         if said != self.said {
             self.said = said;
             self.scroll.scroll_to_bottom();
@@ -260,10 +288,12 @@ impl Workspace {
         if self.track.as_ref().map(|track| &track.dir) == dir.as_ref() {
             return;
         }
-        let at = self.player.take().map_or(0, |player| player.read(cx).position_ms());
+        let before = self.player.take();
+        let at = before.as_ref().map_or(0, |player| player.read(cx).position_ms());
+        let picture = before.and_then(|player| player.read(cx).picture());
         self.track = None;
         let Some(dir) = dir else { return };
-        match PlayerView::open(&dir.join("video.mp4"), window, cx) {
+        match PlayerView::open(&dir.join("video.mp4"), picture, window, cx) {
             Ok(player) => {
                 if at > 0 {
                     player.update(cx, |player, cx| player.seek(at, window, cx));
@@ -371,6 +401,8 @@ impl Workspace {
         self.track = None;
         self.pull = None;
         self.slide = 0;
+        self.shown = None;
+        self.under = None;
         self.open_steps.clear();
         self.said = usize::MAX;
         if let Some(client_id) = self.chat().map(|chat| chat.client_id) {
@@ -764,10 +796,16 @@ impl Workspace {
         let is_split = self.tab == Tab::Work && self.is_split();
         let tab = |tab: Tab, id: &'static str, label: &'static str, cx: &mut Context<Self>| {
             ui::segment(id, label, self.tab == tab, cx)
+                .w(px(if tab == Tab::Work { WORK } else { SCHEDULE }))
+                .px_0()
+                .bg(gpui::transparent_black())
+                .shadow_none()
                 .on_click(cx.listener(move |view, _, window, cx| view.show_tab(tab, window, cx)))
         };
         let tabs = ui::segments(cx)
+            .relative()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(plate(self.tab == Tab::Schedule, cx))
             .child(tab(Tab::Work, "tab-work", "Работа", cx))
             .child(tab(Tab::Schedule, "tab-schedule", "Расписание", cx).when(self.has_trouble(), |tab| {
                 let dot = div().absolute().top(px(5.0)).right(px(8.0)).size(px(6.0));
@@ -838,11 +876,58 @@ impl Workspace {
         self.chat().is_some_and(|chat| chat.version.is_some() || chat.kind == ChatKind::About)
     }
 
+    pub fn page(&self) -> Page {
+        if self.tab == Tab::Schedule {
+            Page::Schedule
+        } else if self.is_split() {
+            Page::Split
+        } else {
+            Page::List
+        }
+    }
+
+    /// Следующая страница проявится, приходя со сдвига `shift`.
+    pub fn turn(&mut self, shift: f32) {
+        self.page = self.page();
+        self.turns += 1;
+        self.shift = shift;
+        self.under = None;
+        self.schedule.moved.clear();
+    }
+
+    /// Узкая часть страницы проявляется на месте, фон под ней стоит.
+    pub fn steady(&self, id: &'static str, back: Hsla, part: impl IntoElement) -> Div {
+        let back = div().flex_none().h_full().bg(back);
+        if self.turns == 0 {
+            return back.child(part);
+        }
+        back.child(ui::appear((id, self.turns), 180, (0.0, 0.0), div().h_full().child(part)))
+    }
+
+    /// Широкая часть проявляется, приходя со сдвига.
+    pub fn arriving(&self, id: &'static str, shift: f32, back: Hsla, part: impl IntoElement) -> Div {
+        let back = div().flex_1().min_w_0().h_full().flex().overflow_hidden().bg(back);
+        if self.turns == 0 {
+            return back.child(part);
+        }
+        let part = div().flex_1().min_w_0().h_full().flex().child(part);
+        back.child(ui::appear((id, self.turns), 180, (shift, 0.0), part))
+    }
+
     fn body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
         if let Some(welcome) = &self.welcome {
             return div().flex_1().min_h_0().child(welcome.clone()).into_any_element();
         }
-        if self.tab == Tab::Schedule {
+        let page = self.page();
+        if page != self.page {
+            self.turn(match (self.page, page) {
+                (_, Page::Split) => 24.0,
+                (Page::Split, _) => -24.0,
+                _ => 0.0,
+            });
+        }
+        if page == Page::Schedule {
             return self.schedule_page(cx);
         }
         let row = div().flex_1().min_h_0().flex();
@@ -860,19 +945,39 @@ impl Workspace {
             } else {
                 self.editor(window, cx)
             };
-            return row.child(self.narrow_chat(cx)).child(right).into_any_element();
+            let chat = self.narrow_chat(cx);
+            return row
+                .child(self.steady("chat", c.paper, chat))
+                .child(self.arriving("right", self.shift, if is_about { c.paper } else { c.stage }, right))
+                .into_any_element();
         }
         if self.clients.is_empty() || self.place == Place::NewClient {
-            return row.child(self.start_page(cx)).into_any_element();
+            let start = self.start_page(cx);
+            return row.child(self.arriving("start", self.shift, c.paper, start)).into_any_element();
         }
-        row.child(self.sidebar(cx))
-            .child(match self.place {
-                Place::New | Place::NewClient => self.new_chat(cx),
-                Place::About => self.about_page(cx),
-                Place::Chat(_) => self.wide_chat(cx),
-            })
+        let side = self.sidebar(cx);
+        let main = match self.place {
+            Place::New | Place::NewClient => self.new_chat(cx),
+            Place::About => self.about_page(cx),
+            Place::Chat(_) => self.wide_chat(cx),
+        };
+        row.child(self.steady("side", c.side, side))
+            .child(self.arriving("main", self.shift, c.paper, main))
             .into_any_element()
     }
+}
+
+const WORK: f32 = 82.0;
+const SCHEDULE: f32 = 114.0;
+
+/// Белая плашка под выбранной вкладкой. Пружина без отскока: с полпути поворачивает плавно.
+fn plate(is_schedule: bool, cx: &App) -> impl IntoElement {
+    let glide = SpringAnimation::new(SpringConfig::new(2200.0, 94.0, 1.0)).to(is_schedule);
+    div().absolute().top(px(2.0)).h(px(26.0)).rounded(px(6.0)).bg(colors(cx).segment).shadow_xs().with_spring(
+        "plate",
+        glide,
+        |plate, at| plate.left(px(at.interpolate(2.0, 2.0 + WORK))).w(px(at.interpolate(WORK, SCHEDULE))),
+    )
 }
 
 impl Render for Workspace {

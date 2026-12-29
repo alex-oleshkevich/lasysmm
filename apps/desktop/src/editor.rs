@@ -1,8 +1,10 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, Div, Entity, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
-    Render, Stateful, Subscription, Window, canvas, deferred, div, prelude::*, px,
+    Animation, AnimationExt, AnyElement, Context, Div, ElementId, Entity, FontWeight, ImgResourceLoader,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, Stateful, Subscription, Window,
+    canvas, deferred, div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::window_paddings;
@@ -38,6 +40,11 @@ impl Workspace {
         let room_h = f32::from(room.height - shadow.top - shadow.bottom) - BAR;
         let Some(scene) = self.scene().cloned() else { return div().into_any_element() };
         let is_tall = matches!(scene.format, Format::Story | Format::Reel);
+        if !scene.is_video() {
+            self.show_picture(self.dir(cx).join(format!("{}.jpg", self.slide + 1)), window, cx);
+        } else if self.player.is_none() {
+            self.show_picture(self.dir(cx).join("cover.jpg"), window, cx);
+        }
         let is_carousel = scene.format == Format::Carousel;
 
         // Лента карусели стоит между кнопками, а если не помещается — над ними.
@@ -99,6 +106,31 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// Прежний кадр держится, пока новый не прочитан. Проявляется только другая версия.
+    fn show_picture(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shown.as_ref() == Some(&path) {
+            return;
+        }
+        let read = window.use_asset::<ImgResourceLoader>(&path.clone().into(), cx);
+        if read.is_none() && self.shown.is_some() {
+            return;
+        }
+        let old = self.shown.replace(path.clone());
+        self.under = old.filter(|old| matches!(read, Some(Ok(_))) && old.parent() != path.parent());
+    }
+
+    fn still(&self) -> Div {
+        let still = div().relative().size_full();
+        let Some(shown) = self.shown.clone() else { return still };
+        let photo = ui::photo(shown.clone()).size_full();
+        let Some(under) = self.under.clone() else { return still.child(photo) };
+        still.child(ui::photo(under).absolute().inset_0().size_full()).child(photo.with_animation(
+            ElementId::Path(shown.into()),
+            Animation::new(Duration::from_millis(250)),
+            |photo, done| photo.opacity(done),
+        ))
+    }
+
     pub fn scene(&self) -> Option<&Scene> {
         let n = self.chat()?.version?;
         self.versions.iter().find(|version| version.n == n).map(|version| &version.scene)
@@ -129,7 +161,7 @@ impl Workspace {
         let Some(client) = &self.client else { return div() };
         let store = hub(cx).store.clone();
         let name = if client.handle.is_empty() { client.name.clone() } else { client.handle.clone() };
-        let picture = ui::photo(self.dir(cx).join(format!("{}.jpg", self.slide + 1))).size_full();
+        let picture = self.still();
         let count = scene.slides.len();
         let icons = |names: &[&str]| {
             div()
@@ -277,9 +309,7 @@ impl Workspace {
         };
         let picture = match &self.player {
             Some(player) if scene.is_video() => player.clone().into_any_element(),
-            _ => ui::photo(self.dir(cx).join(if scene.is_video() { "cover.jpg" } else { "1.jpg" }))
-                .size_full()
-                .into_any_element(),
+            _ => self.still().into_any_element(),
         };
         let picture = div().relative().size_full().child(picture).child(over);
         div()
@@ -437,14 +467,21 @@ impl Workspace {
             let fits = edge + left + PIN + 8.0 + FIELD < room_w;
             let shift = if fits { PIN + 8.0 } else { -FIELD - 8.0 };
             let n = field.index.unwrap_or(marks.len()) + 1;
+            let drop = if field.index.is_none() { -10.0 } else { 0.0 };
+            let id = field.input.entity_id();
             Some(
                 deferred(
                     div()
                         .absolute()
                         .left(px(left))
                         .top(px(top))
-                        .child(ui::pin(n))
-                        .child(self.field_box(field, cx).absolute().top(px(-8.0)).left(px(shift))),
+                        .child(ui::appear(("new-pin", id), 160, (0.0, drop), ui::pin(n)))
+                        .child(div().absolute().top(px(-8.0)).left(px(shift)).child(ui::appear(
+                            ("field", id),
+                            160,
+                            (0.0, 0.0),
+                            self.field_box(field, cx),
+                        ))),
                 )
                 .with_priority(2),
             )
