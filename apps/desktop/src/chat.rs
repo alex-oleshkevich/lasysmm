@@ -485,7 +485,10 @@ impl Workspace {
         let rows =
             draft.marks.iter().enumerate().map(|(i, mark)| self.mark_row(i, mark, cx)).collect::<Vec<_>>();
         let files = (!draft.files.is_empty()).then(|| {
-            let client_id = self.client.as_ref().map_or(0, |client| client.id);
+            let client_id = match &self.client {
+                Some(client) if self.place != Place::NewClient => client.id,
+                _ => self.adopted.unwrap_or(0),
+            };
             let store = hub(cx).store.clone();
             let thumbs = draft.files.iter().enumerate().filter_map(|(i, name)| {
                 let tile = ui::tile(client_id, name, 56.0, &store, cx)?;
