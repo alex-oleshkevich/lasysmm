@@ -26,6 +26,9 @@ use crate::{about, dates, media, prompt, reel, render, search, texts};
 const MAX_STEPS: usize = 40;
 const MAX_TITLE: usize = 40;
 const MAX_TEXT_FIXES: u32 = 2;
+/// Больше заказов видео за одну работу — только после нового сообщения человека.
+const MAX_VIDEOS: usize = 3;
+const MAX_VIDEO_SECONDS: u32 = 15;
 /// Столько файлов модель видит сразу: каждый стоит денег.
 const SEEN: usize = 6;
 const LISTED: usize = 300;
@@ -135,6 +138,7 @@ impl Agents {
             written: Mutex::default(),
             text_fixes: Mutex::default(),
             read: AtomicUsize::default(),
+            videos: AtomicUsize::default(),
             known: Mutex::default(),
         };
         let task = RUNTIME.spawn(async move {
@@ -378,6 +382,7 @@ struct Work {
     text_fixes: Mutex<u32>,
     /// Сколько сообщений человека модель уже видела.
     read: AtomicUsize,
+    videos: AtomicUsize,
     /// Всё, что модель прочла: открывать можно только адреса отсюда.
     known: Mutex<String>,
 }
@@ -1291,6 +1296,17 @@ impl Work {
 
     /// Номер ложится в чат сразу: оплаченное заберём и после перезапуска.
     async fn order_video(&self, llm: &Llm, asked: &AskedVideo, order: &str) -> Result<String, Failed> {
+        // Уговорить модель на трату могла чужая страница, поэтому согласие проверяет код.
+        let asks = ["оживи", "анимируй", "сгенерируй видео", "сними видео", "снять видео", "сделай видео"];
+        if !self.asked_for(&asks)? {
+            return Err(anyhow!(
+                "человек не просил снимать видео, а оно платное: заверши ответ вопросом «Снять видео? Это платно» и дождись согласия"
+            )
+            .into());
+        }
+        if !(1..=MAX_VIDEO_SECONDS).contains(&asked.seconds) {
+            return Err(anyhow!("длина видео — от 1 до {MAX_VIDEO_SECONDS} секунд").into());
+        }
         let first_frame = match &asked.image {
             Some(name) => {
                 let path = self.store.file(self.client_id()?, name)?;
@@ -1299,6 +1315,12 @@ impl Work {
             }
             None => None,
         };
+        if self.videos.fetch_add(1, Ordering::Relaxed) >= MAX_VIDEOS {
+            return Err(anyhow!(
+                "за раз можно заказать {MAX_VIDEOS} видео: покажи готовое и спроси, снимать ли ещё"
+            )
+            .into());
+        }
         let id =
             llm.order_video(&asked.prompt, first_frame.as_deref(), asked.seconds).await.map_err(refused)?;
         self.remember_made(format!("заказ видео «{id}»{order}"))?;
