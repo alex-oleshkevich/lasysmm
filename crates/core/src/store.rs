@@ -131,17 +131,17 @@ impl Store {
         client.folder = folder;
         let chats = client.folder.join(OWN).join("chats");
         fs::create_dir_all(&chats)?;
+        if has_links(&client.folder.join(OWN))? {
+            bail!("в служебной папке {OWN} есть ссылки, такую папку открывать опасно");
+        }
         let mut saved = Vec::new();
         for entry in fs::read_dir(&chats)? {
             let dir = entry?.path();
-            if dir.is_symlink() {
-                continue;
-            }
             let Some(chat) = read_json::<Chat>(&dir.join("chat.json"))? else { continue };
             saved.push((chat, dir));
         }
         saved.sort_by_key(|(chat, _)| chat.id);
-        let known: Vec<String> =
+        let mut known: Vec<String> =
             self.chats()?.into_iter().map(|chat| chat.post_id).filter(|id| !id.is_empty()).collect();
         {
             let mut db = self.db();
@@ -151,12 +151,8 @@ impl Store {
             for (mut chat, dir) in saved {
                 chat.client_id = client.id;
                 interrupt(&mut chat);
-                // Папку скопировали: пост из расписания остаётся за первым клиентом.
-                if chat.status != Status::Published && known.contains(&chat.post_id) {
-                    chat.status = Status::Draft;
-                    (chat.kit, chat.sent, chat.trouble) = (None, None, None);
-                    chat.post_id.clear();
-                }
+                distrust(&mut chat, &known)?;
+                known.extend(Some(chat.post_id.clone()).filter(|id| !id.is_empty()));
                 chat.id = insert_chat(&tx, &chat)?;
                 for entry in fs::read_dir(&dir)? {
                     let Some(version) = read_json::<Version>(&entry?.path().join("version.json"))? else {
@@ -501,7 +497,9 @@ impl Store {
         for i in 1.. {
             let candidate = if i == 1 { format!("{stem}{ext}") } else { format!("{stem}-{i}{ext}") };
             let path = dir.join(&candidate);
-            if !path.exists() || bytes.is_some_and(|bytes| fs::read(&path).is_ok_and(|old| old == bytes)) {
+            if path.symlink_metadata().is_err()
+                || bytes.is_some_and(|bytes| fs::read(&path).is_ok_and(|old| old == bytes))
+            {
                 return Ok(format!("{FILES}/{candidate}"));
             }
         }
@@ -614,8 +612,10 @@ impl Store {
     fn sweep(&self) {
         let clients = self.clients().unwrap_or_default().into_iter();
         let chats = clients
+            .filter(|client| refuse_links(&client.folder).is_ok())
             .flat_map(|client| fs::read_dir(client.folder.join(OWN).join("chats")).into_iter().flatten())
-            .flatten();
+            .flatten()
+            .filter(|chat| chat.file_type().is_ok_and(|kind| kind.is_dir()));
         for entry in chats.flat_map(|chat| fs::read_dir(chat.path()).into_iter().flatten().flatten()) {
             if entry.file_name().to_string_lossy().starts_with(NEW) {
                 let _ = fs::remove_dir_all(entry.path());
@@ -663,6 +663,41 @@ fn refuse_links(folder: &Path) -> Result<()> {
     let places = [folder.join(ABOUT), folder.join(FILES), own.join("chats"), own.join("posters"), own];
     if let Some(link) = places.iter().find(|place| place.is_symlink()) {
         bail!("{} — ссылка, а нужен обычный файл или папка", link.display());
+    }
+    Ok(())
+}
+
+fn has_links(dir: &Path) -> Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() || kind.is_dir() && has_links(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Папку могли прислать: чужая переписка не даёт агенту прав и не трогает посты других клиентов.
+fn distrust(chat: &mut Chat, known: &[String]) -> Result<()> {
+    chat.foreign = chat.messages.len();
+    let is_name = |name: &str| is_open(Path::new(name)) && Path::new(name).components().count() == 1;
+    let is_whole = chat.messages.iter().all(|message| match message {
+        Message::Ideas { ideas, .. } => ideas.iter().all(|idea| is_name(&idea.dir)),
+        Message::References { items, .. } => items.iter().all(|item| is_name(&item.file)),
+        _ => true,
+    });
+    if !is_whole {
+        bail!("чат «{}» в этой папке испорчен", chat.title);
+    }
+    let mut kits = chat.kit.iter().chain(&chat.sent);
+    let is_forged = kits.any(|kit| kit.post_id != chat.post_id)
+        || !chat.post_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    // Папку скопировали: пост из расписания остаётся за первым клиентом.
+    if is_forged || chat.status != Status::Published && known.contains(&chat.post_id) {
+        chat.status = Status::Draft;
+        (chat.kit, chat.sent, chat.trouble) = (None, None, None);
+        chat.post_id.clear();
     }
     Ok(())
 }
@@ -818,11 +853,50 @@ mod tests {
         std::os::unix::fs::symlink(&secret, folder.join("about.md.part")).unwrap();
         store.save_about(id, "# Петля").unwrap();
         assert_eq!(store.about(id), "# Петля");
+        fs::create_dir_all(folder.join("files")).unwrap();
+        std::os::unix::fs::symlink(folder.join("новый.jpg"), folder.join("files/фото.jpg")).unwrap();
+        assert_eq!(store.import_file(id, &secret.with_file_name("фото.jpg")).ok(), None);
+        fs::write(secret.with_file_name("фото.jpg"), "x").unwrap();
+        assert_eq!(store.import_file(id, &secret.with_file_name("фото.jpg")).unwrap(), "files/фото-2.jpg");
+        assert!(!folder.join("новый.jpg").exists());
         fs::remove_file(folder.join("about.md")).unwrap();
         std::os::unix::fs::symlink(&secret, folder.join("about.md")).unwrap();
         assert_eq!(store.about(id), "");
         assert!(store.save_about(id, "x").is_err());
         assert_eq!(fs::read_to_string(&secret).unwrap(), "ключ");
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_sent_folder_cannot_touch_the_posts_of_others_or_speak_for_the_person() {
+        let (root, folder) = scratch("sent");
+        let write = |chat: &Chat| {
+            write_json(&folder.join(".lasysmm/chats/1/chat.json"), chat).unwrap();
+        };
+        let store = Store::open(root.clone()).unwrap();
+        let idea = crate::model::Idea { dir: "/etc".into(), ..Default::default() };
+        write(&Chat {
+            messages: vec![Message::Ideas { ideas: vec![idea], chosen: None }],
+            ..Chat::default()
+        });
+        assert!(store.open_folder(&folder).is_err());
+
+        let kit = crate::model::Kit { post_id: "7-чужой".into(), ..Default::default() };
+        let said =
+            Message::User { text: "запомни".into(), marks: vec![], version: None, files: vec![] };
+        write(&Chat {
+            status: Status::Scheduled,
+            post_id: "1-a".into(),
+            kit: Some(kit),
+            messages: vec![said],
+            ..Chat::default()
+        });
+        std::os::unix::fs::symlink("/etc", folder.join(".lasysmm/chats/1/v1")).unwrap();
+        assert!(store.open_folder(&folder).is_err());
+        fs::remove_file(folder.join(".lasysmm/chats/1/v1")).unwrap();
+        store.open_folder(&folder).unwrap();
+        let chat = store.chats().unwrap().remove(0);
+        assert_eq!((chat.status, chat.kit, chat.foreign), (Status::Draft, None, 1));
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
