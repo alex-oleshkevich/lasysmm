@@ -225,15 +225,15 @@ impl Llm {
             body["frame_images"] = json!([frame]);
         }
         let job: Value = read_json(self.post("videos", &body).await?, MAX_TEXT_BYTES).await?;
-        // Номер уходит в адрес запроса с ключом.
-        let is_plain = |id: &&str| {
-            !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        };
-        job["id"].as_str().filter(is_plain).map(str::to_owned).ok_or(LlmError::Unreadable)
+        job["id"].as_str().filter(|id| is_order(id)).map(str::to_owned).ok_or(LlmError::Unreadable)
     }
 
     /// Заказ уже оплачен, поэтому обрыв связи ожидание не прерывает.
     pub async fn video(&self, id: &str) -> Result<Vec<u8>, LlmError> {
+        // Номер мог прийти из чужой папки клиента.
+        if !is_order(id) {
+            return Err(LlmError::Refused("номер заказа испорчен".into()));
+        }
         let path = format!("videos/{id}");
         let started = Instant::now();
         while started.elapsed() < VIDEO_LIMIT {
@@ -282,6 +282,11 @@ impl Llm {
         .await?;
         if sound.is_empty() || is_broken { Err(LlmError::Unreadable) } else { Ok(sound) }
     }
+}
+
+/// Номер встаёт в адрес запроса, который уходит с ключом.
+fn is_order(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
 pub fn audio_part(wav: &[u8]) -> Value {
@@ -472,7 +477,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{Llm, LlmError, http};
+    use super::{Llm, LlmError, http, is_order};
 
     async fn video(answers: &[(u16, &str)]) -> (Result<Vec<u8>, LlmError>, Vec<String>) {
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -514,6 +519,14 @@ mod tests {
         assert_eq!(made.unwrap(), b"mp4");
         assert_eq!(asked.iter().filter(|line| line.starts_with("POST")).count(), 1);
         assert_eq!(asked.last().unwrap(), "GET /videos/job/content");
+    }
+
+    #[test]
+    fn an_order_number_cannot_leave_its_address() {
+        assert!(is_order("gen-vid_01A"));
+        for bad in ["", "..", "../key", "job/../../key", "job?x=1", "job%2F.."] {
+            assert!(!is_order(bad), "{bad}");
+        }
     }
 
     #[tokio::test]
