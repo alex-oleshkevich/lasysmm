@@ -210,12 +210,9 @@ pub fn addresses(text: &str) -> impl Iterator<Item = &str> {
     words(text).filter(|word| word.contains("://") && target(word).is_some())
 }
 
-/// Встречался ли в прочитанном именно этот адрес, без добавок. Без «https://» в счёт идёт только сам сайт.
+/// Встречался ли в прочитанном именно этот адрес, без добавок. Сайт без «https://» назвать может только человек.
 pub fn is_seen(known: &str, address: &str) -> bool {
-    let is_site =
-        |word: &&str| target(word).is_some_and(|(_, _, path, query)| path.is_empty() && query.is_none());
-    let mut known = addresses(known).chain(words(known).filter(is_site)).filter_map(target);
-    target(address).is_some_and(|asked| known.any(|seen| seen == asked))
+    target(address).is_some_and(|asked| addresses(known).filter_map(target).any(|seen| seen == asked))
 }
 
 /// Назвал ли человек этот сайт: по нему агент ходит свободно.
@@ -483,8 +480,7 @@ mod tests {
         assert!(is_seen(known, "http://petlya.example/shop"));
         assert!(!is_seen(known, "https://evil.example/a?said=secret"));
         assert!(!is_seen(known, "https://evil.example/a/secret"));
-        assert!(is_seen("сайт petlya.example", "https://petlya.example/"));
-        assert!(!is_seen("evil.example/secret", "https://evil.example/secret"));
+        assert!(!is_seen("secret.evil.example", "https://secret.evil.example/"));
         assert!(!is_seen(known, "https:evil.example/secret?x=://petlya.example/shop"));
         let found =
             without_echo("Шарфы\nhttps://shop.example/a\nhttps://evil.example/b.", "evil.example/secret");
