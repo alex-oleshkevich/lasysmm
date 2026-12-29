@@ -20,9 +20,8 @@ jobs=$(sysctl -n hw.ncpu)
 (cd x264 && ./configure --prefix="$work/lib" --enable-static --enable-pic --disable-cli && make -j"$jobs" install)
 cd "ffmpeg-$version"
 # Без --disable-autodetect подцепятся библиотеки Homebrew, которых у других нет.
-./configure --disable-autodetect --enable-zlib --enable-gpl --enable-libx264 \
-    --disable-doc --disable-ffplay --disable-network \
-    --extra-cflags="-I$work/lib/include" --extra-ldflags="-L$work/lib/lib"
+PKG_CONFIG_PATH="$work/lib/lib/pkgconfig" ./configure --disable-autodetect --enable-zlib --enable-gpl --enable-libx264 \
+    --disable-doc --disable-ffplay --disable-network
 make -j"$jobs" ffmpeg ffprobe
 cp ffmpeg ffprobe "$out/"
 cp COPYING.GPLv2 "$out/LICENSE.txt"
