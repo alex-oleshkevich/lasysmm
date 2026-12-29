@@ -44,9 +44,12 @@ impl Workspace {
             let items = self.clients.iter().map(|other| {
                 let id = other.id;
                 if self.deleting == Some(Doomed::Client(id)) {
-                    return self
-                        .ask_delete(Doomed::Client(id), format!("Удалить «{}» и все посты?", other.name), cx)
-                        .into_any_element();
+                    let question = if store.is_own_folder(other) {
+                        format!("Удалить «{}» и все посты?", other.name)
+                    } else {
+                        format!("Убрать «{}»? Папка останется", other.name)
+                    };
+                    return self.ask_delete(Doomed::Client(id), question, cx).into_any_element();
                 }
                 ui::menu_item(("client", id as u64), other.name.clone(), cx)
                     .group("line")
@@ -73,6 +76,15 @@ impl Workspace {
                         .child("Новый клиент")
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.go(Place::NewClient, window, cx);
+                        })),
+                )
+                .child(
+                    ui::menu_item("open-folder", "Открыть папку", cx)
+                        .child(div().w(px(24.0)).flex().justify_center().child(ui::icon("file", 18.0, c.ink)))
+                        .child("Открыть папку")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.menu = None;
+                            view.ask_folder(window, cx);
                         })),
                 )
                 .on_mouse_down_out(cx.listener(|view, _, _, cx| {

@@ -21,6 +21,7 @@ pub struct AboutEdit {
 
 impl Workspace {
     pub fn about_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let is_studied = self.about_chat().is_some();
         div()
             .relative()
             .flex_1()
@@ -29,6 +30,9 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(self.about_doc(cx))
+            .children(self.notice.clone().map(|notice| {
+                div().flex_none().px(px(24.0)).py(px(12.0)).text_color(colors(cx).bad).child(notice)
+            }))
             .child(
                 div()
                     .absolute()
@@ -42,12 +46,21 @@ impl Workspace {
                         )
                     }))
                     .children(self.client.as_ref().map(|client| {
-                        let file = hub(cx).store.client_dir(client.id).join("about.md");
+                        let file = client.folder.join("about.md");
                         ui::quiet("about-file", "Открыть файл", cx)
                             .on_click(move |_, _, cx| cx.open_with_system(&file))
                     }))
+                    .children(self.client.as_ref().map(|client| {
+                        let (id, folder) = (client.id, client.folder.clone());
+                        if folder.is_dir() {
+                            return ui::quiet("folder", "Открыть папку", cx)
+                                .on_click(move |_, _, cx| cx.open_with_system(&folder));
+                        }
+                        ui::quiet("folder", "Указать папку", cx)
+                            .on_click(cx.listener(move |view, _, window, cx| view.ask_moved(id, window, cx)))
+                    }))
                     .child(
-                        ui::quiet("again", "Изучить заново", cx)
+                        ui::quiet("again", if is_studied { "Изучить заново" } else { "Изучить" }, cx)
                             .on_click(cx.listener(|view, _, window, cx| view.study_again(window, cx))),
                     ),
             )
@@ -60,6 +73,18 @@ impl Workspace {
         let store = hub(cx).store.clone();
         let id = client.id;
         let column = div().w_full().max_w(px(728.0)).px(px(24.0)).text_size(px(15.0)).line_height(px(25.0));
+        if !client.folder.is_dir() {
+            let place = client.folder.display();
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .child(format!("Папки клиента нет на месте: {place}"))
+                .into_any_element();
+        }
         let content = match &self.about_edit {
             Some(edit) => column.child(
                 Textarea::new(&edit.input)
@@ -147,12 +172,13 @@ impl Workspace {
         let Some(client_id) = self.client.as_ref().map(|client| client.id) else { return };
         self.save_about(cx);
         let hub = hub(cx).clone();
-        let message = Message::User {
-            text: "Изучи клиента заново: что изменилось?".into(),
-            marks: Vec::new(),
-            version: None,
-            files: Vec::new(),
+        let text = if self.about_chat().is_some() {
+            "Изучи клиента заново: что изменилось?"
+        } else {
+            "Изучи клиента по его папке"
         };
+        let message =
+            Message::User { text: text.into(), marks: Vec::new(), version: None, files: Vec::new() };
         let started = hub.store.about_chat(client_id).and_then(|chat| {
             hub.agents.send(chat, message, &hub.settings)?;
             Ok(chat)
@@ -197,7 +223,13 @@ impl Workspace {
                             .font_weight(FontWeight::BOLD)
                             .child("Кого ведём?"),
                     )
-                    .child(self.composer(56.0, cx)),
+                    .child(self.composer(56.0, cx))
+                    .child(
+                        div().mt(px(12.0)).flex().justify_center().child(
+                            ui::quiet("open-folder", "Открыть папку клиента", cx)
+                                .on_click(cx.listener(|view, _, window, cx| view.ask_folder(window, cx))),
+                        ),
+                    ),
             )
             .text_color(colors(cx).ink)
             .into_any_element()

@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct Client {
     pub id: i64,
+    /// Вся работа по клиенту: файлы человека, about.md, а в `.lasysmm` — чаты и версии.
+    pub folder: std::path::PathBuf,
     pub name: String,
     pub color: u32,
     pub avatar: Option<String>,

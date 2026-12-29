@@ -10,7 +10,7 @@ use gpui::{
 };
 use gpui_component::TitleBar;
 use gpui_component::input::{InputEvent, TextareaState};
-use lasysmm_core::agent::{add_client, answer_proposal, choose_idea};
+use lasysmm_core::agent::{add_client, answer_proposal, choose_idea, open_folder};
 use lasysmm_core::model::{Chat, ChatKind, Client, Draft, Mark, Message, Version};
 use lasysmm_core::store::{Store, write_whole};
 use lasysmm_core::{media, render};
@@ -529,7 +529,72 @@ impl Workspace {
         });
     }
 
+    /// Загружает из папки документ, чаты и версии. Сам агент ничего не начинает.
+    pub fn open_folder(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        match open_folder(&hub(cx).store, &folder) {
+            Ok((id, is_new)) => {
+                self.reload(window, cx);
+                self.open_client(id, window, cx);
+                if is_new {
+                    self.go(Place::About, window, cx);
+                }
+            }
+            Err(error) => {
+                self.menu = None;
+                self.notice = Some(format!("Папка не открылась: {error:#}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn ask_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_folder(window, cx, Self::open_folder);
+    }
+
+    /// Папку клиента перенесли: человек показывает новое место.
+    pub fn ask_moved(&mut self, client_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_folder(window, cx, move |view, folder, _, cx| {
+            view.notice = hub(cx)
+                .store
+                .move_folder(client_id, &folder)
+                .err()
+                .map(|error| format!("Папка не подошла: {error:#}"));
+            cx.notify();
+        });
+    }
+
+    fn pick_folder(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, PathBuf, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let asked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Открыть".into()),
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let _ = match asked.await {
+                Ok(Ok(Some(mut paths))) => view.update_in(cx, |view, window, cx| {
+                    if let Some(folder) = paths.pop() {
+                        then(view, folder, window, cx);
+                    }
+                }),
+                Ok(Err(error)) => view.update(cx, |view, cx| view.no_dialog(&error, cx)),
+                _ => Ok(()),
+            };
+        })
+        .detach();
+    }
+
     pub fn attach(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if let [folder] = &paths[..]
+            && folder.is_dir()
+        {
+            return self.open_folder(folder.clone(), window, cx);
+        }
         let store = hub(cx).store.clone();
         let is_new = self.place == Place::NewClient || self.client.is_none();
         let client = match (&self.client, self.adopted) {

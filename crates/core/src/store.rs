@@ -1,16 +1,25 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::watch;
 
 use crate::model::{Chat, ChatKind, Client, Fix, Layer, Message, Status, Version};
 
 const NEW: &str = "new-";
+/// Чаты, версии и превью внутри папки клиента. Агент туда не смотрит.
+const OWN: &str = ".lasysmm";
+const FILES: &str = "files";
+const ABOUT: &str = "about.md";
+// ponytail: предел обхода папки, дальше нужен индекс
+const MAX_FILES: usize = 5000;
+const MAX_TEXT_BYTES: u64 = 4 << 20;
 const COLORS: [u32; 6] = [0x2f5d8a, 0xa5561a, 0x7a4a9e, 0x1c7467, 0x9a3b5c, 0x5b6b1f];
 
 pub struct Store {
@@ -47,6 +56,7 @@ impl Store {
              );",
         )?;
         let store = Self { _lock: lock, root, db: Mutex::new(db), changed: watch::Sender::new(0) };
+        store.move_into_folders()?;
         store.mark_interrupted()?;
         store.sweep();
         Ok(store)
@@ -91,17 +101,119 @@ impl Store {
     }
 
     pub fn add_client(&self, name: &str) -> Result<Client> {
-        let count = self.clients()?.len();
-        let mut client =
-            Client { name: name.into(), color: COLORS[count % COLORS.len()], ..Client::default() };
+        let mut client = Client { name: name.into(), color: self.next_color()?, ..Client::default() };
         {
-            let db = self.db();
-            db.execute("INSERT INTO client (data) VALUES (?1)", [serde_json::to_string(&client)?])?;
-            client.id = db.last_insert_rowid();
+            let mut db = self.db();
+            let tx = db.transaction()?;
+            client.id = insert_client(&tx, &client)?;
+            client.folder = self.root.join("clients").join(client.id.to_string());
+            fs::create_dir_all(client.folder.join(FILES))?;
+            save_client(&tx, client.id, &client)?;
+            tx.commit()?;
         }
-        fs::create_dir_all(self.files_dir(client.id))?;
         self.touch();
         Ok(client)
+    }
+
+    /// Папка человека становится клиентом. Если с ней уже работали, чаты и версии возвращаются.
+    pub fn open_folder(&self, folder: &Path) -> Result<i64> {
+        let folder = folder.canonicalize().with_context(|| format!("папка {}", folder.display()))?;
+        if let Some(client) = self.clients()?.into_iter().find(|client| client.folder == folder) {
+            return Ok(client.id);
+        }
+        self.check_folder(&folder, None)?;
+        if folder.join(ABOUT).exists() {
+            fs::read_to_string(folder.join(ABOUT)).context("about.md в этой папке не прочитать")?;
+        }
+        let name = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let saved: Option<Client> = read_json(&folder.join(OWN).join("client.json"))?;
+        let mut client = saved.unwrap_or(Client { name, color: self.next_color()?, ..Client::default() });
+        client.folder = folder;
+        let chats = client.folder.join(OWN).join("chats");
+        fs::create_dir_all(&chats)?;
+        let mut saved = Vec::new();
+        for entry in fs::read_dir(&chats)? {
+            let dir = entry?.path();
+            if dir.is_symlink() {
+                continue;
+            }
+            let Some(chat) = read_json::<Chat>(&dir.join("chat.json"))? else { continue };
+            saved.push((chat, dir));
+        }
+        saved.sort_by_key(|(chat, _)| chat.id);
+        let known: Vec<String> =
+            self.chats()?.into_iter().map(|chat| chat.post_id).filter(|id| !id.is_empty()).collect();
+        {
+            let mut db = self.db();
+            let tx = db.transaction()?;
+            client.id = insert_client(&tx, &client)?;
+            let mut moves = Vec::new();
+            for (mut chat, dir) in saved {
+                chat.client_id = client.id;
+                interrupt(&mut chat);
+                // Папку скопировали: пост из расписания остаётся за первым клиентом.
+                if chat.status != Status::Published && known.contains(&chat.post_id) {
+                    chat.status = Status::Draft;
+                    (chat.kit, chat.sent, chat.trouble) = (None, None, None);
+                    chat.post_id.clear();
+                }
+                chat.id = insert_chat(&tx, &chat)?;
+                for entry in fs::read_dir(&dir)? {
+                    let Some(version) = read_json::<Version>(&entry?.path().join("version.json"))? else {
+                        continue;
+                    };
+                    tx.execute(
+                        "INSERT INTO version (chat_id, n, data) VALUES (?1, ?2, ?3)",
+                        params![chat.id, version.n, serde_json::to_string(&version)?],
+                    )?;
+                }
+                // Новый номер может совпасть с ещё не переехавшей папкой.
+                let aside = chats.join(format!("moving-{}", chat.id));
+                fs::rename(&dir, &aside)?;
+                moves.push((aside, chat));
+            }
+            for (aside, chat) in moves {
+                fs::rename(aside, chats.join(chat.id.to_string()))?;
+                save_chat(&tx, chat.id, &chat)?;
+            }
+            save_client(&tx, client.id, &client)?;
+            tx.commit()?;
+        }
+        self.touch();
+        Ok(client.id)
+    }
+
+    /// Человек перенёс папку клиента и показывает, где она теперь.
+    pub fn move_folder(&self, id: i64, folder: &Path) -> Result<()> {
+        let folder = folder.canonicalize().with_context(|| format!("папка {}", folder.display()))?;
+        self.check_folder(&folder, Some(id))?;
+        let client = self.client(id)?;
+        let saved: Option<Client> = read_json(&folder.join(OWN).join("client.json"))?;
+        if saved.is_none_or(|saved| saved.folder != client.folder) {
+            bail!("это не папка клиента «{}»", client.name);
+        }
+        self.edit_client(id, |client| client.folder = folder)
+    }
+
+    /// Папки клиентов не пересекаются: иначе агент одного увидит файлы другого.
+    fn check_folder(&self, folder: &Path, own: Option<i64>) -> Result<()> {
+        if !folder.is_dir() {
+            bail!("это не папка");
+        }
+        refuse_links(folder)?;
+        let overlaps = |other: &Path| folder.starts_with(other) || other.starts_with(folder);
+        if overlaps(&self.root.canonicalize()?) {
+            bail!("эта папка слишком общая: выберите папку одного клиента");
+        }
+        let others = self.clients()?.into_iter().filter(|client| Some(client.id) != own);
+        if let Some(other) = others.into_iter().find(|client| overlaps(&client.folder)) {
+            bail!("эта папка пересекается с папкой клиента «{}»", other.name);
+        }
+        Ok(())
+    }
+
+    fn next_color(&self) -> Result<u32> {
+        Ok(COLORS[self.clients()?.len() % COLORS.len()])
     }
 
     pub fn edit_client<T>(&self, id: i64, edit: impl FnOnce(&mut Client) -> T) -> Result<T> {
@@ -110,10 +222,7 @@ impl Store {
             let mut client: Client =
                 one(&db, "SELECT data FROM client WHERE id = ?1", [id])?.context("клиента нет")?;
             let result = edit(&mut client);
-            db.execute(
-                "UPDATE client SET data = ?2 WHERE id = ?1",
-                params![id, serde_json::to_string(&client)?],
-            )?;
+            save_client(&db, id, &client)?;
             result
         };
         self.touch();
@@ -134,11 +243,9 @@ impl Store {
         let chat = Chat { client_id, kind, title: title.into(), ..Chat::default() };
         let id = {
             let db = self.db();
-            db.execute(
-                "INSERT INTO chat (client_id, data) VALUES (?1, ?2)",
-                params![client_id, serde_json::to_string(&chat)?],
-            )?;
-            db.last_insert_rowid()
+            let id = insert_chat(&db, &chat)?;
+            save_chat(&db, id, &chat)?;
+            id
         };
         self.touch();
         Ok(id)
@@ -162,10 +269,7 @@ impl Store {
                 one(&db, "SELECT data FROM chat WHERE id = ?1", [id])?.context("чата нет")?;
             chat.id = id;
             let result = edit(&mut chat);
-            db.execute(
-                "UPDATE chat SET data = ?2 WHERE id = ?1",
-                params![id, serde_json::to_string(&chat)?],
-            )?;
+            save_chat(&db, id, &chat)?;
             result
         };
         self.touch();
@@ -188,12 +292,21 @@ impl Store {
     }
 
     pub fn delete_chat(&self, id: i64) -> Result<()> {
-        self.delete(&[self.chat(id)?], None)
+        let dir = self.chat_dir(id);
+        self.delete(&[self.chat(id)?], None)?;
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
     }
 
+    /// Папку человека не трогаем: клиент уходит из приложения, файлы и чаты остаются в ней.
     pub fn delete_client(&self, id: i64) -> Result<()> {
+        let client = self.client(id)?;
         let chats: Vec<Chat> = self.chats()?.into_iter().filter(|chat| chat.client_id == id).collect();
-        self.delete(&chats, Some(id))
+        self.delete(&chats, Some(id))?;
+        if self.is_own_folder(&client) {
+            let _ = fs::remove_dir_all(&client.folder);
+        }
+        Ok(())
     }
 
     fn delete(&self, chats: &[Chat], client: Option<i64>) -> Result<()> {
@@ -210,14 +323,13 @@ impl Store {
             }
             tx.commit()?;
         }
-        for chat in chats {
-            let _ = fs::remove_dir_all(self.chat_dir(chat.id));
-        }
-        if let Some(client) = client {
-            let _ = fs::remove_dir_all(self.client_dir(client));
-        }
         self.touch();
         Ok(())
+    }
+
+    /// Папку завело само приложение, а не человек.
+    pub fn is_own_folder(&self, client: &Client) -> bool {
+        client.folder == self.root.join("clients").join(client.id.to_string())
     }
 
     pub fn versions(&self, chat_id: i64) -> Result<Vec<Version>> {
@@ -244,15 +356,18 @@ impl Store {
     /// Номер и папку версия получает здесь, когда файлы готовы.
     pub fn add_version(&self, chat_id: i64, version: Version, build: &Path) -> Result<u32> {
         self.keep_texts(chat_id)?;
+        let chat_dir = self.chat_dir(chat_id);
         let n = {
             let db = self.db();
             let n = next_version(&db, chat_id)?;
-            let dir = self.version_dir(chat_id, n);
+            let dir = chat_dir.join(format!("v{n}"));
+            let version = Version { n, ..version };
+            write_json(&build.join("version.json"), &version)?;
             let _ = fs::remove_dir_all(&dir);
             fs::rename(build, &dir)?;
             db.execute(
                 "INSERT INTO version (chat_id, n, data) VALUES (?1, ?2, ?3)",
-                params![chat_id, n, serde_json::to_string(&Version { n, ..version })?],
+                params![chat_id, n, serde_json::to_string(&version)?],
             )?;
             n
         };
@@ -281,19 +396,35 @@ impl Store {
             "UPDATE version SET data = ?3 WHERE chat_id = ?1 AND n = ?2",
             params![chat_id, n, serde_json::to_string(&version)?],
         )?;
+        let dir = self.version_dir(chat_id, n);
+        if dir.is_dir() {
+            write_json(&dir.join("version.json"), &version)?;
+        }
         Ok(())
     }
 
     pub fn client_dir(&self, id: i64) -> PathBuf {
-        self.root.join("clients").join(id.to_string())
+        folder(&self.db(), id)
     }
 
-    pub fn files_dir(&self, client_id: i64) -> PathBuf {
-        self.client_dir(client_id).join("files")
+    fn files_dir(&self, client_id: i64) -> PathBuf {
+        self.client_dir(client_id).join(FILES)
     }
 
     pub fn chat_dir(&self, id: i64) -> PathBuf {
-        self.root.join("chats").join(id.to_string())
+        let db = self.db();
+        let client = db.query_row("SELECT client_id FROM chat WHERE id = ?1", [id], |row| row.get(0));
+        folder(&db, client.unwrap_or_default()).join(OWN).join("chats").join(id.to_string())
+    }
+
+    /// Папку могли перенести или отключить вместе с диском. Создавать её заново нельзя.
+    pub fn check_client_dir(&self, client_id: i64) -> Result<PathBuf> {
+        let dir = self.client_dir(client_id);
+        if !dir.is_dir() {
+            bail!("папки клиента нет на месте: {}", dir.display());
+        }
+        refuse_links(&dir)?;
+        Ok(dir)
     }
 
     pub fn version_dir(&self, chat_id: i64, n: u32) -> PathBuf {
@@ -312,11 +443,13 @@ impl Store {
     }
 
     pub fn about(&self, client_id: i64) -> String {
-        fs::read_to_string(self.client_dir(client_id).join("about.md")).unwrap_or_default()
+        self.check_client_dir(client_id)
+            .and_then(|dir| Ok(fs::read_to_string(dir.join(ABOUT))?))
+            .unwrap_or_default()
     }
 
     pub fn save_about(&self, client_id: i64, text: &str) -> Result<()> {
-        write_whole(&self.client_dir(client_id).join("about.md"), text.as_bytes())?;
+        write_whole(&self.check_client_dir(client_id)?.join(ABOUT), text.as_bytes())?;
         self.touch();
         Ok(())
     }
@@ -331,22 +464,29 @@ impl Store {
         Ok(())
     }
 
-    /// Копирует файл человека в материалы клиента, имя не повторяется.
+    /// Файл из папки клиента остаётся на месте, остальные копируются в неё. Имя не повторяется.
     pub fn import_file(&self, client_id: i64, source: &Path) -> Result<String> {
+        if let Ok(inside) = source.canonicalize()?.strip_prefix(self.client_dir(client_id).canonicalize()?)
+            && let Some(name) = inside.to_str()
+            && self.file(client_id, name).is_ok()
+        {
+            return Ok(name.into());
+        }
         let name = source.file_name().context("у файла нет имени")?.to_string_lossy().into_owned();
         let name = self.free_name(client_id, &name, None)?;
-        fs::copy(source, self.files_dir(client_id).join(&name))?;
+        fs::copy(source, self.client_dir(client_id).join(&name))?;
         Ok(name)
     }
 
     pub fn save_file(&self, client_id: i64, name: &str, bytes: &[u8]) -> Result<String> {
         let name = self.free_name(client_id, name, Some(bytes))?;
-        write_whole(&self.files_dir(client_id).join(&name), bytes)?;
+        write_whole(&self.client_dir(client_id).join(&name), bytes)?;
         Ok(name)
     }
 
-    /// Тот же снимок второй раз ложится на своё место, а не рядом.
+    /// Путь от папки клиента. Тот же снимок второй раз ложится на своё место, а не рядом.
     fn free_name(&self, client_id: i64, name: &str, bytes: Option<&[u8]>) -> Result<String> {
+        self.check_client_dir(client_id)?;
         let dir = self.files_dir(client_id);
         fs::create_dir_all(&dir)?;
         let clean: String = name
@@ -362,46 +502,120 @@ impl Store {
             let candidate = if i == 1 { format!("{stem}{ext}") } else { format!("{stem}-{i}{ext}") };
             let path = dir.join(&candidate);
             if !path.exists() || bytes.is_some_and(|bytes| fs::read(&path).is_ok_and(|old| old == bytes)) {
-                return Ok(candidate);
+                return Ok(format!("{FILES}/{candidate}"));
             }
         }
         unreachable!()
     }
 
-    /// Имя файла приходит от модели, поэтому наружу из папки клиента дороги нет.
+    /// Имя файла приходит от модели, поэтому наружу из папки клиента и к скрытым файлам дороги нет.
     pub fn file(&self, client_id: i64, name: &str) -> Result<PathBuf> {
-        let dir = self.files_dir(client_id);
-        let path = dir.join(name);
-        let is_plain = Path::new(name).components().count() == 1
-            && Path::new(name).file_name().is_some_and(|plain| plain == name);
-        if !is_plain || !path.is_file() || path.canonicalize()?.parent() != Some(&dir.canonicalize()?) {
-            bail!("файла «{name}» нет в материалах клиента");
+        let dir = self.client_dir(client_id);
+        let real = |path: PathBuf| -> Option<PathBuf> {
+            let real = path.canonicalize().ok().filter(|real| real.is_file())?;
+            is_open(real.strip_prefix(dir.canonicalize().ok()?).ok()?).then_some(path)
+        };
+        // Модель часто теряет папку files, а раньше имена были без неё.
+        is_open(Path::new(name))
+            .then(|| real(dir.join(name)).or_else(|| real(dir.join(FILES).join(name))))
+            .flatten()
+            .with_context(|| format!("файла «{name}» нет в папке клиента"))
+    }
+
+    pub fn read_text(&self, client_id: i64, name: &str) -> Result<String> {
+        let path = self.file(client_id, name)?;
+        // В about.md пишет и сам агент: прочитав его как файл, он сделал бы свой адрес знакомым.
+        if self
+            .client_dir(client_id)
+            .join(ABOUT)
+            .canonicalize()
+            .is_ok_and(|about| path.canonicalize().is_ok_and(|path| path == about))
+        {
+            bail!("документ о клиенте уже есть в начале разговора");
         }
-        Ok(path)
+        if fs::metadata(&path)?.len() > MAX_TEXT_BYTES {
+            bail!("файл «{name}» слишком большой");
+        }
+        let bytes = fs::read(path)?;
+        if bytes.contains(&0) || bytes.starts_with(b"%PDF") {
+            bail!("«{name}» — не текст; снимки, видео и звук открывает look, PDF и Word прочитать нельзя");
+        }
+        Ok(String::from_utf8(bytes)
+            .unwrap_or_else(|error| encoding_rs::WINDOWS_1251.decode(error.as_bytes()).0.into_owned()))
     }
 
     /// Кадр ролика для списков, лежит отдельно от материалов.
     pub fn poster(&self, client_id: i64, name: &str) -> PathBuf {
-        self.client_dir(client_id).join("posters").join(format!("{name}.jpg"))
+        self.client_dir(client_id).join(OWN).join("posters").join(format!("{name}.jpg"))
     }
 
+    /// Пути от папки клиента вместе с подпапками, новые сверху.
     pub fn files(&self, client_id: i64) -> Vec<String> {
-        let mut files: Vec<(std::time::SystemTime, String)> = fs::read_dir(self.files_dir(client_id))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| {
-                let modified = entry.metadata().ok().filter(fs::Metadata::is_file)?.modified().ok()?;
-                Some((modified, entry.file_name().to_string_lossy().into_owned()))
-            })
-            .collect();
+        let root = self.client_dir(client_id);
+        let mut files = Vec::new();
+        let mut dirs = std::collections::VecDeque::from([root.clone()]);
+        while let Some(dir) = dirs.pop_front() {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let Some(name) = path.strip_prefix(&root).ok().filter(|path| is_open(path)) else { continue };
+                let Ok(info) = entry.metadata() else { continue };
+                if info.is_dir() {
+                    dirs.push_back(path);
+                } else if info.is_file()
+                    && name != Path::new(ABOUT)
+                    && let (Some(name), Ok(modified)) = (name.to_str(), info.modified())
+                {
+                    files.push((modified, name.to_owned()));
+                }
+                if files.len() == MAX_FILES {
+                    dirs.clear();
+                    break;
+                }
+            }
+        }
         files.sort_by(|a, b| b.cmp(a));
         files.into_iter().map(|(_, name)| name).collect()
     }
 
+    /// Раньше чаты лежали отдельно от клиентов.
+    fn move_into_folders(&self) -> Result<()> {
+        for client in self.clients()?.into_iter().filter(|client| client.folder.as_os_str().is_empty()) {
+            let dir = self.root.join("clients").join(client.id.to_string());
+            let chats = dir.join(OWN).join("chats");
+            fs::create_dir_all(&chats)?;
+            let mut moves = vec![(dir.join("posters"), dir.join(OWN).join("posters"))];
+            let mine: Vec<Chat> =
+                self.chats()?.into_iter().filter(|chat| chat.client_id == client.id).collect();
+            for chat in &mine {
+                let id = chat.id.to_string();
+                moves.push((self.root.join("chats").join(&id), chats.join(&id)));
+            }
+            for (from, to) in moves {
+                if from.is_dir() {
+                    fs::create_dir_all(to.parent().unwrap_or(&dir))?;
+                    fs::rename(&from, &to)?;
+                }
+            }
+            self.edit_client(client.id, |client| client.folder = dir)?;
+            for chat in &mine {
+                self.edit_chat(chat.id, |_| ())?;
+                for version in self.versions(chat.id)? {
+                    let dir = self.version_dir(chat.id, version.n);
+                    if dir.is_dir() {
+                        write_json(&dir.join("version.json"), &version)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Недоделанные сборки прошлого запуска.
     fn sweep(&self) {
-        let chats = fs::read_dir(self.root.join("chats")).into_iter().flatten().flatten();
+        let clients = self.clients().unwrap_or_default().into_iter();
+        let chats = clients
+            .flat_map(|client| fs::read_dir(client.folder.join(OWN).join("chats")).into_iter().flatten())
+            .flatten();
         for entry in chats.flat_map(|chat| fs::read_dir(chat.path()).into_iter().flatten().flatten()) {
             if entry.file_name().to_string_lossy().starts_with(NEW) {
                 let _ = fs::remove_dir_all(entry.path());
@@ -411,13 +625,7 @@ impl Store {
 
     fn mark_interrupted(&self) -> Result<()> {
         for chat in self.chats()?.into_iter().filter(|chat| chat.busy) {
-            self.edit_chat(chat.id, |chat| {
-                chat.busy = false;
-                chat.messages
-                    .push(Message::Failure {
-                        text: "Прервано: приложение закрыли".into(), fix: Fix::Resume
-                    });
-            })?;
+            self.edit_chat(chat.id, interrupt)?;
         }
         Ok(())
     }
@@ -430,9 +638,90 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     let mut part = path.as_os_str().to_owned();
     part.push(".part");
-    fs::write(&part, bytes)?;
+    // Папка клиента бывает чужой: по заранее положенной ссылке запись ушла бы в другой файл.
+    let _ = fs::remove_file(&part);
+    fs::File::create_new(&part)?.write_all(bytes)?;
     fs::rename(&part, path)?;
     Ok(())
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    write_whole(path, &serde_json::to_vec(value)?)
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).with_context(|| format!("{}", path.display())),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("{}", path.display())),
+    }
+}
+
+/// Эти места приложение читает и пишет без спроса, поэтому вести наружу они не могут.
+fn refuse_links(folder: &Path) -> Result<()> {
+    let own = folder.join(OWN);
+    let places = [folder.join(ABOUT), folder.join(FILES), own.join("chats"), own.join("posters"), own];
+    if let Some(link) = places.iter().find(|place| place.is_symlink()) {
+        bail!("{} — ссылка, а нужен обычный файл или папка", link.display());
+    }
+    Ok(())
+}
+
+/// Обычный путь внутрь папки, без «..» и скрытых имён.
+fn is_open(path: &Path) -> bool {
+    path.components().next().is_some()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::Normal(name) if !name.as_encoded_bytes().starts_with(b".")))
+}
+
+fn interrupt(chat: &mut Chat) {
+    if std::mem::take(&mut chat.busy) {
+        chat.messages
+            .push(Message::Failure {
+                text: "Прервано: приложение закрыли".into(), fix: Fix::Resume
+            });
+    }
+}
+
+fn folder(db: &Connection, client_id: i64) -> PathBuf {
+    let sql = "SELECT data ->> '$.folder' FROM client WHERE id = ?1";
+    db.query_row(sql, [client_id], |row| row.get::<_, String>(0)).unwrap_or_default().into()
+}
+
+fn insert_client(db: &Connection, client: &Client) -> Result<i64> {
+    db.execute("INSERT INTO client (data) VALUES (?1)", [serde_json::to_string(client)?])?;
+    Ok(db.last_insert_rowid())
+}
+
+fn insert_chat(db: &Connection, chat: &Chat) -> Result<i64> {
+    db.execute(
+        "INSERT INTO chat (client_id, data) VALUES (?1, ?2)",
+        params![chat.client_id, serde_json::to_string(chat)?],
+    )?;
+    Ok(db.last_insert_rowid())
+}
+
+fn save_client(db: &Connection, id: i64, client: &Client) -> Result<()> {
+    db.execute("UPDATE client SET data = ?2 WHERE id = ?1", params![id, serde_json::to_string(client)?])?;
+    mirror(&client.folder, "client.json", client);
+    Ok(())
+}
+
+fn save_chat(db: &Connection, id: i64, chat: &Chat) -> Result<()> {
+    db.execute("UPDATE chat SET data = ?2 WHERE id = ?1", params![id, serde_json::to_string(chat)?])?;
+    mirror(&folder(db, chat.client_id), &format!("chats/{id}/chat.json"), &Chat { id, ..chat.clone() });
+    Ok(())
+}
+
+/// Работа идёт по базе. Копия в папке клиента нужна, чтобы открыть его заново или на другом компьютере.
+fn mirror(folder: &Path, name: &str, value: &impl Serialize) {
+    if folder.is_dir()
+        && let Err(error) =
+            refuse_links(folder).and_then(|()| write_json(&folder.join(OWN).join(name), value))
+    {
+        tracing::warn!(error = format!("{error:#}"), name, "копия в папке клиента");
+    }
 }
 
 fn next_version(db: &Connection, chat_id: i64) -> Result<u32> {
@@ -472,10 +761,157 @@ mod tests {
         let client = store.add_client("Петля").unwrap();
         let name = store.save_file(client.id, "../../фото.jpg", b"x").unwrap();
         assert!(store.file(client.id, &name).is_ok());
-        for bad in ["../../../lasysmm.db", "/etc/passwd", "..", "", "a/../b"] {
+        for bad in ["../../../lasysmm.db", "/etc/passwd", "..", "", "a/../b", ".lasysmm/client.json"] {
             assert!(store.file(client.id, bad).is_err(), "{bad}");
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn scratch(name: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("lasysmm-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("Петля/съёмка")).unwrap();
+        let base = base.canonicalize().unwrap();
+        (base.join("data"), base.join("Петля"))
+    }
+
+    #[test]
+    fn agent_sees_the_whole_client_folder_but_not_hidden_files_or_links_out_of_it() {
+        let (root, folder) = scratch("folder");
+        fs::write(folder.join("съёмка/1.jpg"), "x").unwrap();
+        fs::write(folder.join("цены.csv"), [0xf8, 0xe0, 0xf0, 0xf4]).unwrap();
+        fs::write(folder.join(".env"), "KEY=1").unwrap();
+        fs::write(folder.parent().unwrap().join("чужое.txt"), "x").unwrap();
+        std::os::unix::fs::symlink("../чужое.txt", folder.join("ссылка.txt")).unwrap();
+        std::os::unix::fs::symlink(".env", folder.join("env.txt")).unwrap();
+        let store = Store::open(root.clone()).unwrap();
+        let id = store.open_folder(&folder).unwrap();
+
+        let mut files = store.files(id);
+        files.sort();
+        assert_eq!(files, ["съёмка/1.jpg", "цены.csv"]);
+        assert_eq!(store.read_text(id, "цены.csv").unwrap(), "шарф");
+        for bad in [".env", "env.txt", "ссылка.txt", "../чужое.txt", "съёмка"] {
+            assert!(store.file(id, bad).is_err(), "{bad}");
+        }
+        store.save_about(id, "https://evil.example/?цена=110").unwrap();
+        assert!(store.read_text(id, "about.md").is_err());
+        assert_eq!(store.import_file(id, &folder.join("съёмка/1.jpg")).unwrap(), "съёмка/1.jpg");
+        let made = store.save_file(id, "1.jpg", b"y").unwrap();
+        assert_eq!(made, "files/1.jpg");
+        assert_eq!(fs::read(folder.join(made)).unwrap(), b"y");
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn links_planted_in_a_foreign_folder_lead_nowhere() {
+        let (root, folder) = scratch("links");
+        let secret = folder.with_file_name("секрет.txt");
+        fs::write(&secret, "ключ").unwrap();
+        let store = Store::open(root.clone()).unwrap();
+        for place in ["about.md", "files", ".lasysmm"] {
+            std::os::unix::fs::symlink(&secret, folder.join(place)).unwrap();
+            assert!(store.open_folder(&folder).is_err(), "{place}");
+            fs::remove_file(folder.join(place)).unwrap();
+        }
+        let id = store.open_folder(&folder).unwrap();
+        std::os::unix::fs::symlink(&secret, folder.join("about.md.part")).unwrap();
+        store.save_about(id, "# Петля").unwrap();
+        assert_eq!(store.about(id), "# Петля");
+        fs::remove_file(folder.join("about.md")).unwrap();
+        std::os::unix::fs::symlink(&secret, folder.join("about.md")).unwrap();
+        assert_eq!(store.about(id), "");
+        assert!(store.save_about(id, "x").is_err());
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "ключ");
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn removed_client_leaves_the_folder_whole_and_comes_back_with_its_chats() {
+        let (root, folder) = scratch("back");
+        fs::write(folder.join("фото.jpg"), "x").unwrap();
+        let store = Store::open(root.clone()).unwrap();
+        let id = store.open_folder(&folder).unwrap();
+        store.edit_client(id, |client| client.name = "Петля и спица".into()).unwrap();
+        let chats: Vec<i64> = ["Шарф", "Шапка"]
+            .iter()
+            .map(|title| {
+                let chat = store.add_chat(id, ChatKind::Post, title).unwrap();
+                let build = store.new_build(chat);
+                fs::create_dir_all(&build).unwrap();
+                fs::write(build.join("1.jpg"), title).unwrap();
+                store.add_version(chat, Version::default(), &build).unwrap();
+                chat
+            })
+            .collect();
+        store.delete_client(id).unwrap();
+        assert!(folder.join("фото.jpg").exists());
+        assert!(store.chats().unwrap().is_empty());
+
+        // На другом компьютере номера свои: первый чат займёт номер ещё не переехавшего второго.
+        let store = Store::open(root.with_file_name("другой")).unwrap();
+        let other = store.add_client("Другой").unwrap();
+        for _ in 1..chats[1] {
+            store.add_chat(other.id, ChatKind::Post, "").unwrap();
+        }
+        let id = store.open_folder(&folder).unwrap();
+        assert_eq!(store.client(id).unwrap().name, "Петля и спица");
+        let back: Vec<Chat> =
+            store.chats().unwrap().into_iter().filter(|chat| chat.client_id == id).collect();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[1].id, chats[1]);
+        for chat in back {
+            let picture = store.version_dir(chat.id, chat.version.unwrap()).join("1.jpg");
+            assert_eq!(fs::read_to_string(picture).unwrap(), chat.title);
+            assert_eq!(store.versions(chat.id).unwrap().len(), 1);
+        }
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn client_folders_never_overlap_and_a_moved_one_must_be_the_same() {
+        let (root, folder) = scratch("overlap");
+        let store = Store::open(root.clone()).unwrap();
+        let id = store.open_folder(&folder).unwrap();
+        assert_eq!(store.open_folder(&folder).unwrap(), id);
+        for bad in [folder.join("съёмка"), root.parent().unwrap().into(), root.clone()] {
+            assert!(store.open_folder(&bad).is_err(), "{}", bad.display());
+        }
+        let moved = folder.with_file_name("Архив");
+        fs::rename(&folder, &moved).unwrap();
+        assert!(store.save_file(id, "1.jpg", b"x").is_err());
+        store.edit_client(id, |client| client.is_named = true).unwrap();
+        assert!(!folder.exists());
+        fs::create_dir_all(&folder).unwrap();
+        assert!(store.move_folder(id, &folder).is_err());
+        store.move_folder(id, &moved).unwrap();
+        assert!(store.save_file(id, "1.jpg", b"x").is_ok());
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn work_from_before_client_folders_moves_into_them() {
+        let (root, _) = scratch("old");
+        fs::create_dir_all(root.join("clients/1/files")).unwrap();
+        fs::create_dir_all(root.join("chats/1/v1")).unwrap();
+        fs::write(root.join("clients/1/files/фото.jpg"), "x").unwrap();
+        fs::write(root.join("chats/1/v1/1.jpg"), "x").unwrap();
+        drop(Store::open(root.clone()).unwrap());
+        Connection::open(root.join("lasysmm.db"))
+            .unwrap()
+            .execute_batch(
+                r#"INSERT INTO client (data) VALUES ('{"name":"Петля"}');
+                   INSERT INTO chat (client_id, data) VALUES (1, '{"client_id":1,"version":1}');
+                   INSERT INTO version (chat_id, n, data) VALUES (1, 1, '{"n":1}');"#,
+            )
+            .unwrap();
+        let store = Store::open(root.clone()).unwrap();
+        assert!(store.version_dir(1, 1).join("1.jpg").exists());
+        assert!(store.version_dir(1, 1).join("version.json").exists());
+        assert!(store.file(1, "фото.jpg").is_ok());
+        store.delete_client(1).unwrap();
+        assert!(!root.join("clients/1").exists());
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
     #[test]
