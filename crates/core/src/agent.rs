@@ -250,7 +250,7 @@ async fn topics(store: &Store, settings: &Settings, client: Client) -> Result<Ve
         messages.push(assistant(&reply.text, &reply.calls));
         for call in &reply.calls {
             let found = match arguments::<Query>(call) {
-                Ok(asked) => search::find(settings, &asked.query).await,
+                Ok(asked) => search::find(settings, &asked.query).await.map(|found| found.text),
                 Err(error) => Err(error),
             };
             let content = found.unwrap_or_else(|error| format!("Не вышло: {error}"));
@@ -550,12 +550,13 @@ impl Work {
             for (call, result) in reply.calls.iter().zip(results) {
                 // В ошибках и прочих ответах бывает текст самой модели: он не делает адрес знакомым.
                 let is_source = result.is_ok()
-                    && matches!(
-                        call.name.as_str(),
-                        "search" | "find_references" | "insta" | "read_page" | "read_file"
-                    );
+                    && matches!(call.name.as_str(), "find_references" | "insta" | "read_page" | "read_file");
                 let content = match result {
                     Ok(Done::Text(text)) => text,
+                    Ok(Done::Found(found)) => {
+                        self.learn(&found.links.join("\n"))?;
+                        found.text
+                    }
                     Ok(Done::Look(text, seen)) => {
                         if is_source {
                             let said = seen.iter().filter_map(|part| part["text"].as_str());
@@ -572,14 +573,11 @@ impl Work {
                     Err(Failed::Tool(error)) => format!("Не вышло: {error:#}"),
                     Err(Failed::Llm(error)) => return Err(error.into()),
                 };
-                match arguments::<Search>(call) {
-                    _ if !is_source => {}
-                    Ok(Search { query }) if call.name == "search" && search::is_retold(&self.settings) => {
-                        self.learn(&search::without_echo(&content, &query))?;
-                    }
-                    // Страница могла повторить адрес, который модель сама вписала в ссылку.
-                    _ if call.name == "read_page" && !self.is_given(&arguments::<ReadPage>(call)?.url)? => {}
-                    _ => self.learn(&content)?,
+                // Страница могла повторить адрес, который модель сама вписала в ссылку.
+                if is_source
+                    && (call.name != "read_page" || self.is_given(&arguments::<ReadPage>(call)?.url)?)
+                {
+                    self.learn(&content)?;
                 }
                 messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": content }));
             }
@@ -858,7 +856,7 @@ impl Work {
                     )
                     .into());
                 }
-                Ok(Done::Text(search::find(&self.settings, &query).await?))
+                Ok(Done::Found(search::find(&self.settings, &query).await?))
             }
             "listen" => self.listen(arguments(call)?).await,
             "compose" => self.compose(arguments(call)?).await,
@@ -1528,6 +1526,7 @@ fn clip_frames(video: &Path, length: u64, marks: &[Mark]) -> (Vec<Vec<u8>>, Stri
 
 enum Done {
     Text(String),
+    Found(search::Found),
     Look(String, Vec<Value>),
     /// Последнее слово сказано, модель больше не нужна.
     Over(String),

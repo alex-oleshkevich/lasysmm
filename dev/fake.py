@@ -2,6 +2,8 @@
 """Поддельные сервисы для живых проверок: модели, поиск, сайт клиента, Инстаграм.
 
 Сценарий модели выбирается по последним словам человека. FAKE_PHOTOS — папка со снимками.
+«Найди …» ищет и открывает первый адрес из текста. «адрес словами» в запросе добавляет в текст адрес, которого
+нет в ссылках, «без ссылок» убирает ссылки из ответа.
 """
 import base64
 import hashlib
@@ -162,9 +164,19 @@ def answer(messages):
         if not results:
             return "Записываю правило.", [("remember", {"text": words.split(" ", 1)[1], "for_all": "для всех" in words})]
         return "Запомнил.", []
+    if words.startswith("найди"):
+        if not results:
+            return "Ищу.", [("search", {"query": words})]
+        found = text_of(results[0])
+        if len(results) == 1:
+            return "Открываю первое.", [("read_page", {"url": re.search(r"https?://\S+", found)[0]})]
+        return found.split("\n\n")[-1] + "\n\n" + text_of(results[1]), []
     if "как другие" in words:
         if not results:
-            return "Ищу съёмку вязаных вещей.", [("find_references", {"query": "knitted scarf photo"})]
+            query = "knitted scarf photo" + (" без ссылок" if "без ссылок" in words else "")
+            return "Ищу съёмку вязаных вещей.", [("find_references", {"query": query})]
+        if "Не вышло" in text_of(results[0]):
+            return text_of(results[0]), []
         names = re.findall(r"«([^»]+\.jpg)»", "\n".join(text_of(m) for m in after))
         tricks = ["Город, дневной свет", "Крупная вязка", "Руки за работой", "Только фактура", "Горы, со спины", "Холодный тон"]
         return "Отобрал шесть разных.", [("references", {"say": "Вот что нашёл. Что взять?", "items": [
@@ -495,7 +507,13 @@ class Handler(BaseHTTPRequestHandler):
         if any(tool.get("type") == "openrouter:web_search" for tool in body.get("tools", [])):
             time.sleep(DELAY)
             found = f"Петля — отзывы\n{SITE}/reviews\nМягкий, не колется\n\nТёплый дом\n{SITE}\nВязаные вещи, видео каждый день"
-            self.send_json(200, {"choices": [{"message": {"role": "assistant", "content": found}}],
+            asked = text_of(messages[-1])
+            if "адрес словами" in asked:
+                found = f"Собрал адрес\n{SITE}/reviews?said=secret\nКак просили\n\n{found}"
+            links = [] if "без ссылок" in asked else [
+                {"type": "url_citation", "url_citation": {"url": url, "title": "Петля", "start_index": 0, "end_index": 1}}
+                for url in (SITE + "/reviews", SITE)]
+            self.send_json(200, {"choices": [{"message": {"role": "assistant", "content": found, "annotations": links}}],
                                  "usage": {"server_tool_use_details": {"web_search_requests": 1}}})
             return
         if LOG:
