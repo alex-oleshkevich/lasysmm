@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -27,8 +27,6 @@ const MAX_STEPS: usize = 40;
 const MAX_TITLE: usize = 40;
 const MAX_ADDRESSES: usize = 1000;
 const MAX_TEXT_FIXES: u32 = 2;
-/// Больше заказов видео за одну работу — только после нового сообщения человека.
-const MAX_VIDEOS: usize = 3;
 const MAX_VIDEO_SECONDS: u32 = 15;
 /// Столько файлов модель видит сразу: каждый стоит денег.
 const SEEN: usize = 6;
@@ -139,7 +137,7 @@ impl Agents {
             written: Mutex::default(),
             text_fixes: Mutex::default(),
             read: AtomicUsize::default(),
-            videos: AtomicUsize::default(),
+            has_video: AtomicBool::default(),
         };
         let task = RUNTIME.spawn(async move {
             let outcome = work.run().await;
@@ -382,7 +380,7 @@ struct Work {
     text_fixes: Mutex<u32>,
     /// Сколько сообщений человека модель уже видела.
     read: AtomicUsize,
-    videos: AtomicUsize,
+    has_video: AtomicBool,
 }
 
 enum Outcome {
@@ -455,6 +453,11 @@ impl Work {
                     is_user && seen > read
                 });
             }
+            let has_late = !late.is_empty();
+            // «Да», написанное до вопроса, не должно встать после него и сойти за согласие.
+            if matches!(&outcome, Outcome::Answer(text) if text == texts::VIDEO_QUESTION) {
+                chat.messages.append(&mut late);
+            }
             push_steps(chat, live.map(|live| live.lines).unwrap_or_default());
             if let Outcome::Answer(text) = &outcome
                 && !text.is_empty()
@@ -476,7 +479,6 @@ impl Work {
                         });
                 }
             }
-            let has_late = !late.is_empty();
             chat.messages.extend(late);
             (chat.kind, has_late)
         });
@@ -1309,16 +1311,21 @@ impl Work {
         Ok(Done::Look(format!("Готово, файл «{name}». Он ниже, проверь."), seen))
     }
 
+    fn agrees_to_video(&self) -> Result<bool> {
+        let chat = self.store.chat(self.chat_id)?;
+        let own = chat.messages.iter().skip(chat.foreign).rev();
+        let mut before = own.skip_while(|message| !matches!(message, Message::User { .. }));
+        let Some(Message::User { text: said, .. }) = before.next() else { return Ok(false) };
+        let question = before.find_map(|message| match message {
+            Message::Agent { text } => Some(text.as_str()),
+            Message::User { .. } => Some(""),
+            _ => None,
+        });
+        Ok(texts::agrees_to_video(said, question.unwrap_or_default()))
+    }
+
     /// Номер ложится в чат сразу: оплаченное заберём и после перезапуска.
     async fn order_video(&self, llm: &Llm, asked: &AskedVideo, order: &str) -> Result<String, Failed> {
-        // Уговорить модель на трату могла чужая страница, поэтому согласие проверяет код.
-        let asks = ["оживи", "анимируй", "сгенерируй видео", "сними видео", "снять видео", "сделай видео"];
-        if !self.asked_for(&asks)? {
-            return Err(anyhow!(
-                "человек не просил снимать видео, а оно платное: заверши ответ вопросом «Снять видео? Это платно» и дождись согласия"
-            )
-            .into());
-        }
         if !(1..=MAX_VIDEO_SECONDS).contains(&asked.seconds) {
             return Err(anyhow!("длина видео — от 1 до {MAX_VIDEO_SECONDS} секунд").into());
         }
@@ -1330,12 +1337,6 @@ impl Work {
             }
             None => None,
         };
-        if self.videos.fetch_add(1, Ordering::Relaxed) >= MAX_VIDEOS {
-            return Err(anyhow!(
-                "за раз можно заказать {MAX_VIDEOS} видео: покажи готовое и спроси, снимать ли ещё"
-            )
-            .into());
-        }
         let id =
             llm.order_video(&asked.prompt, first_frame.as_deref(), asked.seconds).await.map_err(refused)?;
         self.remember_made(format!("заказ видео «{id}»{order}"))?;
@@ -1361,7 +1362,27 @@ impl Work {
                 let id = match find_made(&self.store.chat(self.chat_id)?.made, "заказ видео", &order)
                 {
                     Some(id) => id,
-                    None => self.order_video(&llm, &asked, &order).await?,
+                    None => {
+                        let made = self.store.chat(self.chat_id)?.made;
+                        if let Some(open) = made.iter().find(|made| made.starts_with("заказ видео"))
+                        {
+                            return Err(anyhow!(
+                                "сначала забери оплаченное, повтори make_video с теми же аргументами: {open}"
+                            )
+                            .into());
+                        }
+                        // Одно «да» — одно видео, даже после перезапуска.
+                        if made.iter().any(|made| made.starts_with("видео")) || !self.agrees_to_video()?
+                        {
+                            return Ok(Done::Over(texts::VIDEO_QUESTION.into()));
+                        }
+                        if self.has_video.swap(true, Ordering::Relaxed) {
+                            return Err(anyhow!("видео снимаются по одному: дождись первого").into());
+                        }
+                        let ordered = self.order_video(&llm, &asked, &order).await;
+                        // Отклонённый заказ бесплатный, согласие на него не тратим.
+                        ordered.inspect_err(|_| self.has_video.store(false, Ordering::Relaxed))?
+                    }
                 };
                 let ordered = format!("заказ видео «{id}»{order}");
                 let forget =

@@ -6,6 +6,9 @@ const MAX_CAPTION: usize = 2200;
 const MAX_HASHTAGS: usize = 30;
 const MAX_MENTIONS: usize = 20;
 
+/// Задаёт код, а не модель: «да» на её собственные слова согласием не считается.
+pub const VIDEO_QUESTION: &str = "Снять видео? Это платно.";
+
 static TELLS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         r"(?i)не просто [^.!?\n]{2,60}[,—–-]\s*(?:а|но|это) ",
@@ -64,9 +67,32 @@ pub fn limits(caption: &str) -> Vec<String> {
     found
 }
 
+/// Согласие на платное видео — только короткое «да» на вопрос приложения. По словам просьбы его не угадать:
+/// «оживи подпись» — не про видео, а уговорить модель на трату могла и чужая страница.
+pub fn agrees_to_video(said: &str, question: &str) -> bool {
+    let said = said.to_lowercase();
+    let mut words = said.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).peekable();
+    let agrees = ["да", "ага", "угу", "давай", "ок", "конечно", "снимай"];
+    question == VIDEO_QUESTION && words.peek().is_some() && words.all(|word| agrees.contains(&word))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::problems;
+    use super::{VIDEO_QUESTION, agrees_to_video, problems};
+
+    #[test]
+    fn a_paid_video_needs_a_plain_yes_to_the_apps_question() {
+        assert!(agrees_to_video("Да, давай!", VIDEO_QUESTION));
+        for (said, question) in [
+            ("да", "Поправить подпись и снять видео?"),
+            ("да, но сначала поправь подпись", VIDEO_QUESTION),
+            ("не надо", VIDEO_QUESTION),
+            ("оживи подпись", VIDEO_QUESTION),
+            ("", VIDEO_QUESTION),
+        ] {
+            assert!(!agrees_to_video(said, question), "{said}");
+        }
+    }
 
     #[test]
     fn a_cliche_is_a_problem_unless_the_client_says_so() {
