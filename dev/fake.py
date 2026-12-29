@@ -24,12 +24,16 @@ PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9100
 SITE = f"http://127.0.0.1:{PORT}/site"
 
 MODELS = [
-    ("anthropic/claude-opus-5.6", "Claude Opus 5.6", ["text"]),
-    ("google/gemini-nano-banana-3", "Nano Banana 3", ["image", "text"]),
-    ("google/lyria-4", "Lyria 4", ["text", "audio"]),
-    ("black-forest-labs/flux-3-image", "FLUX 3", ["image"]),
-    ("google/veo-3.1", "Veo 3.1", ["video"]),
+    ("anthropic/claude-opus-5.6", "Claude Opus 5.6", ["text", "image"], ["text"]),
+    ("google/gemini-nano-banana-3", "Nano Banana 3", ["text", "image"], ["image", "text"]),
+    ("google/lyria-4", "Lyria 4", ["text"], ["text", "audio"]),
+    ("recraft/recraft-v4.1-flash", "Recraft V4.1 Flash", ["text"], ["image"]),
+    ("google/veo-3.1", "Veo 3.1", ["text", "image"], ["video"]),
+    ("black-forest-labs/flux-video-upscale", "FLUX Video Upscale", ["text", "video"], ["video"]),
 ]
+
+# Платные заказы: что и в какую модель. Файл lost в папке снимков теряет заказ видео.
+ORDERS = []
 
 
 def text_of(message):
@@ -200,12 +204,17 @@ def answer(messages):
                 "comment": "", "scene": {"format": "reel", "clips": clips, "subtitles": subs,
                                          "subtitle_style": {"font": "Unbounded", "size": 0.062}}})]
         return "Собрал. Нажмите на кадр или выделите отрезок на дорожке.", []
+    if "нарисуй" in words:
+        if not results:
+            kind = "poster" if "постер" in words else "photo"
+            return "Рисую.", [("make_image", {"kind": kind, "prompt": "winter scarf", "name": kind, "format": "post"})]
+        return "Нарисовал, файл в материалах.", []
     if ("оживи" in words or words == "да") and stills:
         if not results:
             return "Оживляю снимок.", [("make_video", {
                 "prompt": "slow push-in, soft snow", "image": stills[0], "seconds": 5, "name": "живой шарф"})]
         if "Не вышло" in text_of(results[-1]):
-            return "Модели для видео нет. Выберите её в настройках.", []
+            return "Видео не получилось. " + text_of(results[-1]), []
         if len(results) == 1:
             file = re.search(r"«(.+?)»", text_of(results[0]))[1]
             return "Снег идёт, вязка на месте.", [("build", {
@@ -401,6 +410,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path.startswith("/v27.0/"):
             self.graph("GET", {})
+        elif path == "/orders":
+            self.send_json(200, ORDERS)
         elif path == "/insta":
             self.send_json(200, {"posts": Insta.posts, "comments": Insta.comments, "containers": Insta.containers})
         elif path.endswith("/images/search"):
@@ -419,13 +430,17 @@ class Handler(BaseHTTPRequestHandler):
             file = files[-1] if name == "logo" else files[int(name) % len(files)]
             self.send_file(open(os.path.join(PHOTOS, file), "rb").read(), "image/jpeg")
         elif path == "/v1/videos/job" and self.allowed():
+            if os.path.exists(os.path.join(PHOTOS, "lost")):
+                self.send_json(404, {"error": {"code": 404, "message": "Job not found"}})
+                return
             time.sleep(DELAY)
             self.send_json(200, {"id": "job", "status": "completed"})
         elif path == "/v1/videos/job/content" and self.allowed():
             self.send_file(film(), "video/mp4")
         elif self.path.startswith("/v1/models") and self.allowed():
             self.send_json(200, {"data": [
-                {"id": i, "name": n, "architecture": {"output_modalities": o}} for i, n, o in MODELS]})
+                {"id": i, "name": n, "architecture": {"input_modalities": a, "output_modalities": o}}
+                for i, n, a, o in MODELS]})
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
@@ -440,11 +455,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/v1/images":
             time.sleep(DELAY)
-            url = body["input_references"][0]["image_url"]["url"]
-            picture = recolor(base64.b64decode(url.split(",", 1)[1]))
+            ORDERS.append(("images", body["model"]))
+            if references := body.get("input_references"):
+                picture = recolor(base64.b64decode(references[0]["image_url"]["url"].split(",", 1)[1]))
+            else:
+                picture = open(os.path.join(PHOTOS, photos()[0]), "rb").read()
             self.send_json(200, {"data": [{"b64_json": base64.b64encode(picture).decode()}]})
             return
         if self.path == "/v1/videos":
+            ORDERS.append(("videos", body["model"]))
             self.send_json(202, {"id": "job", "status": "pending"})
             return
         messages = body["messages"]
