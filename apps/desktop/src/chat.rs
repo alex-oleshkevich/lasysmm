@@ -64,10 +64,8 @@ impl Workspace {
     fn topic(&self, i: usize, topic: &Topic, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let (taken, dropped) = (topic.title.clone(), topic.title.clone());
-        div()
+        let row = div()
             .id(("topic", i))
-            .group("topic")
-            .relative()
             .h(px(47.0))
             .px(px(14.0))
             .flex()
@@ -77,22 +75,34 @@ impl Workspace {
             .border_b_1()
             .border_color(c.line)
             .cursor_pointer()
-            .hover(|style| style.bg(c.stage))
+            .group_hover("topic", |style| style.bg(c.stage))
             .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(topic.title.clone()))
             .child(
                 div().min_w_0().truncate().text_size(px(13.0)).text_color(c.dim).child(topic.reason.clone()),
             )
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.take_topic(taken.clone(), window, cx);
-            }))
-            .child(div().absolute().right(px(-32.0)).invisible().group_hover("topic", |s| s.visible()).child(
-                ui::icon_button(("drop-topic", i), "close", "Больше не предлагать", cx).on_click(
-                    cx.listener(move |view, _, _, cx| {
-                        cx.stop_propagation();
-                        view.drop_topic(&dropped, true, cx);
-                    }),
-                ),
-            ))
+            }));
+        let cross = ui::icon_button(("drop-topic", i), "close", "Больше не предлагать", cx)
+            .on_click(cx.listener(move |view, _, _, cx| view.drop_topic(&dropped, true, cx)));
+        // Крестик стоит за краем строки: группа шире неё, иначе он пропадёт по дороге к нему.
+        div()
+            .group("topic")
+            .relative()
+            .mr(px(-32.0))
+            .pr(px(32.0))
+            .child(row)
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .inset_y_0()
+                    .flex()
+                    .items_center()
+                    .invisible()
+                    .group_hover("topic", |style| style.visible())
+                    .child(cross),
+            )
             .into_any_element()
     }
 
