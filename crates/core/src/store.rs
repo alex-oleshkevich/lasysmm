@@ -682,6 +682,7 @@ fn has_links(dir: &Path) -> Result<bool> {
 /// Папку могли прислать: чужая переписка не даёт агенту прав и не трогает посты других клиентов.
 fn distrust(chat: &mut Chat, known: &[String]) -> Result<()> {
     chat.foreign = chat.messages.len();
+    chat.made.clear();
     let is_name = |name: &str| is_open(Path::new(name)) && Path::new(name).components().count() == 1;
     let is_whole = chat.messages.iter().all(|message| match message {
         Message::Ideas { ideas, .. } => ideas.iter().all(|idea| is_name(&idea.dir)),
@@ -890,6 +891,7 @@ mod tests {
             post_id: "1-a".into(),
             kit: Some(kit),
             messages: vec![said],
+            made: vec!["заказ видео «../чужой»".into()],
             ..Chat::default()
         });
         std::os::unix::fs::symlink("/etc", folder.join(".lasysmm/chats/1/v1")).unwrap();
@@ -897,7 +899,7 @@ mod tests {
         fs::remove_file(folder.join(".lasysmm/chats/1/v1")).unwrap();
         store.open_folder(&folder).unwrap();
         let chat = store.chats().unwrap().remove(0);
-        assert_eq!((chat.status, chat.kit, chat.foreign), (Status::Draft, None, 1));
+        assert_eq!((chat.status, chat.kit, chat.foreign, chat.made.len()), (Status::Draft, None, 1, 0));
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
