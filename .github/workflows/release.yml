@@ -86,8 +86,13 @@ jobs:
           flags=
           case "$GITHUB_REF_NAME" in *-*) flags=--prerelease ;; esac
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes $flags
+
+  denrei:
+    needs: publish
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-24.04
+    steps:
       - name: Mark the release as shipped in Denrei
-        if: ${{ !contains(github.ref_name, '-') }}
         env:
           DENREI_API_KEY: ${{ secrets.DENREI_API_KEY }}
           DENREI_URL: https://denrei.dev
@@ -106,7 +111,7 @@ jobs:
           release_id=$(printf '%s\n' "$releases" | jq -er --arg version "$version" \
             'if length == 1 and (.[0].version | ascii_downcase) == ($version | ascii_downcase)
              then .[0].release_id else error("Expected one release with this version") end')
-          curl --fail-with-body --silent --show-error \
+          curl --fail-with-body --silent --show-error --output /dev/null \
             --header "Authorization: Bearer $DENREI_API_KEY" \
             --header 'Content-Type: application/json' --data '{}' \
             "$releases_url/$release_id/ship"
