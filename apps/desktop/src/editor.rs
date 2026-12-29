@@ -133,13 +133,13 @@ impl Workspace {
         let count = scene.slides.len();
         let icons = |names: &[&str]| {
             div()
-                .w(px(120.0))
+                .w(px(94.0))
                 .flex()
                 .gap(px(14.0))
                 .children(names.iter().map(|name| ui::icon(name, 22.0, c.ink)))
         };
         // В маленьком окне точки налезают на кнопки, номер кадра есть на снимке.
-        let dots = (count > 1 && width > 264.0 + 10.0 * count as f32).then(|| {
+        let dots = (count > 1 && width > 212.0 + 10.0 * count as f32).then(|| {
             div().flex().items_center().gap(px(4.0)).children((0..count).map(|i| {
                 let color = if i == self.slide { gpui::rgb(0x2f7fd0).into() } else { c.border };
                 div().size(px(6.0)).rounded_full().bg(color)
