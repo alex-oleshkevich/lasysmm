@@ -145,7 +145,8 @@ impl Workspace {
         let chat = self.chat();
         let mut items: Vec<AnyElement> = Vec::new();
         for (i, message) in chat.into_iter().flat_map(|chat| &chat.messages).enumerate() {
-            items.extend(self.message(i, message, is_wide, cx));
+            let item = self.message(i, message, is_wide, cx);
+            items.extend(item.map(|item| self.fresh_line(("message", i), i >= self.seen.0, item)));
         }
         if let Some(live) = self.live(cx) {
             items.push(self.live_lines(&live, cx));
@@ -174,6 +175,13 @@ impl Workspace {
                     .children(items),
             )
             .into_any_element()
+    }
+
+    fn fresh_line(&self, id: (&'static str, usize), is_new: bool, line: AnyElement) -> AnyElement {
+        if !is_new {
+            return line;
+        }
+        ui::appear(id, 180, (0.0, 6.0), div().child(line)).into_any_element()
     }
 
     fn message(
@@ -460,9 +468,10 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(9.0))
-            .children(
-                live.lines.iter().map(|line| div().max_w(px(340.0)).text_color(c.dim).child(line.clone())),
-            )
+            .children(live.lines.iter().enumerate().map(|(i, line)| {
+                let line = div().max_w(px(340.0)).text_color(c.dim).child(line.clone());
+                self.fresh_line(("line", i), i >= self.seen.1, line.into_any_element())
+            }))
             .child(
                 div()
                     .h(px(30.0))

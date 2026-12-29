@@ -510,7 +510,7 @@ impl SettingsView {
             .map(|(i, service)| {
                 let known = self.known.iter().find(|known| known.service.url == service.url);
                 let state = match known.map(|known| &known.models) {
-                    None => ui::spinner(16.0, cx),
+                    None => ui::spinner(16.0, cx).into_any_element(),
                     Some(Ok(_)) => ui::icon("check", 18.0, c.ok).into_any_element(),
                     Some(Err(error)) => {
                         div().text_size(px(13.0)).text_color(c.bad).child(error.clone()).into_any_element()

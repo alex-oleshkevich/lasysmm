@@ -4,6 +4,7 @@ mod assets;
 mod chat;
 mod editor;
 mod hub;
+mod motion;
 mod player;
 mod release;
 mod schedule;
@@ -75,6 +76,7 @@ fn start(cx: &mut App) -> Result<()> {
     assets::load_fonts(cx)?;
     gpui_component::init(cx);
     theme::apply(choice, cx.window_appearance(), cx);
+    motion::follow_system(cx);
     cx.bind_keys([
         KeyBinding::new(chord!(","), app::OpenSettings, None),
         KeyBinding::new(chord!("n"), app::NewChat, None),
