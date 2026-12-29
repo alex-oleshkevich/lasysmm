@@ -1,7 +1,7 @@
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, Entity, FontWeight, MouseButton, SharedString, Subscription,
-    Window, WindowBounds, WindowDecorations, WindowHandle, WindowOptions, deferred, div, prelude::*, px,
-    size,
+    AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, FontWeight, MouseButton, SharedString,
+    Subscription, Window, WindowBounds, WindowDecorations, WindowHandle, WindowOptions, deferred, div,
+    prelude::*, px, size,
 };
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{Root, TitleBar};
@@ -41,6 +41,11 @@ pub fn open(cx: &mut App) {
     let opening = cx.open_window(options, |window, cx| {
         window.set_window_title("Настройки");
         let view = cx.new(|cx| SettingsView::new(window, cx));
+        let focus = view.read(cx).focus.clone();
+        // Без фокуса окно не слышит сочетаний клавиш.
+        if window.focused(cx).is_none() {
+            focus.focus(window, cx);
+        }
         let closing = view.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             let _ = closing.update(cx, |view, cx| view.save_search_key(window, cx));
@@ -121,6 +126,7 @@ pub struct SettingsView {
     server_state: Option<Result<(), String>>,
     memory: Entity<TextareaState>,
     error: Option<String>,
+    focus: FocusHandle,
     _listen: Vec<Subscription>,
 }
 
@@ -179,6 +185,11 @@ impl SettingsView {
                 let choice = hub(cx).settings.theme;
                 theme::apply(choice, window.appearance(), cx);
             }),
+            cx.on_focus_lost(window, |view, window, cx| {
+                if view.step.is_none() {
+                    view.focus.focus(window, cx);
+                }
+            }),
         ];
         // Правило могли добавить из чата или другим редактором, пока окно открыто.
         let mut changes = hub(cx).store.watch();
@@ -206,6 +217,7 @@ impl SettingsView {
             server_state: None,
             memory,
             error: None,
+            focus: cx.focus_handle(),
             _listen: listen,
         };
         view.search_saved = settings.search.key_name().is_some_and(has_key);
@@ -887,6 +899,7 @@ impl Render for SettingsView {
                 .into_any_element()
         };
         div()
+            .track_focus(&self.focus)
             .on_action(cx.listener(|view, _: &CloseSettings, window, cx| {
                 view.save_search_key(window, cx);
                 window.remove_window();
