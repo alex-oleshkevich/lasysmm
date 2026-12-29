@@ -157,8 +157,8 @@ impl Llm {
         Ok(streamed.reply())
     }
 
-    /// Ищет сам OpenRouter, отдельный ключ не нужен.
-    pub async fn search(&self, query: &str) -> Result<String, LlmError> {
+    /// Ищет сам OpenRouter, отдельный ключ не нужен. Отдаёт пересказ модели и отдельно ссылки на страницы.
+    pub async fn search(&self, query: &str) -> Result<(String, Vec<String>), LlmError> {
         let ask = format!(
             "Найди в интернете: {query}\n\nИщи одним запросом. Ответь только списком находок, до десяти. \
              На каждую три строки: заголовок, полный адрес страницы, выдержка с фактами и датами. \
@@ -175,8 +175,9 @@ impl Llm {
         let is_found = ["web_search_requests", "tool_calls_executed"]
             .iter()
             .any(|count| used[count].as_u64().is_some_and(|count| count > 0));
-        match answer["choices"][0]["message"]["content"].as_str() {
-            Some(text) if is_found => Ok(text.into()),
+        let message = &answer["choices"][0]["message"];
+        match message["content"].as_str() {
+            Some(text) if is_found => Ok((text.into(), citations(message))),
             _ => Err(LlmError::Refused("поиск не сработал".into())),
         }
     }
@@ -282,6 +283,18 @@ impl Llm {
         .await?;
         if sound.is_empty() || is_broken { Err(LlmError::Unreadable) } else { Ok(sound) }
     }
+}
+
+fn citations(message: &Value) -> Vec<String> {
+    let items = message["annotations"].as_array().into_iter().flatten();
+    items
+        .filter_map(|item| {
+            let kind = item["type"]
+                .as_str()
+                .filter(|kind| matches!(*kind, "url_citation" | "web_search_citation"))?;
+            item[kind]["url"].as_str().map(str::to_owned)
+        })
+        .collect()
 }
 
 /// Номер встаёт в адрес запроса, который уходит с ключом.
@@ -475,10 +488,11 @@ pub(crate) async fn read_json<T: serde::de::DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{Llm, LlmError, http, is_order};
+    use super::{Llm, LlmError, citations, http, is_order};
 
     async fn video(answers: &[(u16, &str)]) -> (Result<Vec<u8>, LlmError>, Vec<String>) {
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -528,6 +542,23 @@ mod tests {
         for bad in ["", "..", "../key", "job/../../key", "job?x=1", "job%2F.."] {
             assert!(!is_order(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn crooked_citations_are_skipped() {
+        for bad in [json!({}), json!({ "annotations": null }), json!({ "annotations": "https://a.example" })]
+        {
+            assert!(citations(&bad).is_empty(), "{bad}");
+        }
+        let message = json!({ "content": "https://evil.example", "annotations": [
+            null, 7, "https://a.example", { "type": 1 }, { "type": "url_citation" },
+            { "type": "url_citation", "url_citation": "https://b.example" },
+            { "type": "url_citation", "url_citation": { "url": ["https://c.example"] } },
+            { "type": "file", "file": { "url": "https://d.example" } },
+            { "type": "url_citation", "url_citation": { "url": "https://shop.example/a" } },
+            { "type": "web_search_citation", "web_search_citation": { "url": "https://shop.example/b" } },
+        ] });
+        assert_eq!(citations(&message), ["https://shop.example/a", "https://shop.example/b"]);
     }
 
     #[tokio::test]

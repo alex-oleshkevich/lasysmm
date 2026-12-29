@@ -19,6 +19,7 @@ const MAX_PAGE_BYTES: usize = 6 << 20;
 const MAX_PICTURE_BYTES: usize = 25 << 20;
 const MAX_PAGE_CHARS: usize = 40_000;
 const MAX_REDIRECTS: usize = 6;
+const MAX_LINKS: usize = 30;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Hit {
@@ -26,6 +27,12 @@ struct Hit {
     url: String,
     text: String,
     picture: Option<String>,
+}
+
+pub struct Found {
+    pub text: String,
+    /// Только эти адреса дал поиск, остальные в тексте могла сочинить модель.
+    pub links: Vec<String>,
 }
 
 pub struct Picture {
@@ -41,13 +48,22 @@ pub fn is_ready(settings: &Settings) -> bool {
     key(settings.search).is_some() || settings.has_usual_search()
 }
 
-/// Обычный поиск пересказывает модель: она может повторить адрес, который сама же и вписала в запрос.
-pub fn is_retold(settings: &Settings) -> bool {
-    key(settings.search).is_none()
-}
-
-pub fn without_echo(found: &str, query: &str) -> String {
-    words(found).filter(|word| !is_echo(query, word)).collect::<Vec<_>>().join(" ")
+fn retold(query: &str, text: &str, cited: Vec<String>) -> Found {
+    let mut links: Vec<String> = Vec::new();
+    for link in cited {
+        if addresses(&link).eq([link.as_str()]) && !is_echo(query, &link) && !links.contains(&link) {
+            links.push(link);
+        }
+        if links.len() == MAX_LINKS {
+            break;
+        }
+    }
+    let note = if links.is_empty() {
+        "Адресов страниц поиск не дал: открыть найденное нельзя, адреса из текста выше не проверены. Если страница нужна, скажи об этом человеку.".into()
+    } else {
+        format!("Открывать можно только эти страницы:\n{}", links.join("\n"))
+    };
+    Found { text: format!("{text}\n\n{note}"), links }
 }
 
 /// Сайт из запроса узнаём, даже если точки и косые в нём заменили.
@@ -63,19 +79,22 @@ fn is_echo(query: &str, address: &str) -> bool {
         || [host.as_str(), written].iter().any(|site| query_plain.contains(&plain(site)))
 }
 
-pub async fn find(settings: &Settings, query: &str) -> Result<String> {
+pub async fn find(settings: &Settings, query: &str) -> Result<Found> {
     let Some(key) = key(settings.search) else {
         if !settings.has_usual_search() {
             bail!("поиск не подключён");
         }
-        return Ok(Llm::of(settings.agent.as_ref())?.search(query).await?);
+        let (text, cited) = Llm::of(settings.agent.as_ref())?.search(query).await?;
+        return Ok(retold(query, &text, cited));
     };
     let hits = ask(settings.search, &key, query, false).await?;
     if hits.is_empty() {
-        return Ok("Ничего не нашлось.".into());
+        return Ok(Found { text: "Ничего не нашлось.".into(), links: Vec::new() });
     }
     let lines = hits.iter().map(|hit| format!("{}\n{}\n{}", hit.title, hit.url, hit.text));
-    Ok(lines.collect::<Vec<_>>().join("\n\n"))
+    let text = lines.collect::<Vec<_>>().join("\n\n");
+    let links = addresses(&text).map(str::to_owned).collect();
+    Ok(Found { text, links })
 }
 
 pub async fn pictures(settings: &Settings, query: &str) -> Result<Vec<Picture>> {
@@ -85,15 +104,12 @@ pub async fn pictures(settings: &Settings, query: &str) -> Result<Vec<Picture>> 
             hits.into_iter().map(|hit| (hit.url, hit.picture)).collect()
         }
         None => {
-            let text =
+            let found =
                 find(settings, &format!("{query}. Нужны страницы, на которых есть такие картинки")).await?;
-            let mut seen = HashSet::new();
-            let pages =
-                ADDRESS.find_iter(&text).map(|found| found.as_str().trim_end_matches(['.', ',']).to_owned());
-            pages
-                .filter(|page| !is_echo(query, page) && seen.insert(page.clone()))
-                .map(|page| (page, None))
-                .collect()
+            if found.links.is_empty() {
+                bail!("поиск не дал адресов страниц, картинки взять неоткуда");
+            }
+            found.links.into_iter().map(|page| (page, None)).collect()
         }
     };
     let loaded = join_all(found.into_iter().take(10).map(|(page, picture)| async move {
@@ -105,9 +121,6 @@ pub async fn pictures(settings: &Settings, query: &str) -> Result<Vec<Picture>> 
     }));
     Ok(loaded.await.into_iter().flatten().collect())
 }
-
-static ADDRESS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"https?://[^\s<>"'()\[\]]+"#).expect("выражение проверено тестом"));
 
 async fn ask(search: Search, key: &str, query: &str, wants_pictures: bool) -> Result<Vec<Hit>> {
     let http = Client::builder().timeout(TIMEOUT).redirect(Policy::none()).build()?;
@@ -500,12 +513,17 @@ mod tests {
         assert!(!is_seen(known, "https://evil.example/a/secret"));
         assert!(!is_seen("secret.evil.example", "https://secret.evil.example/"));
         assert!(!is_seen(known, "https:evil.example/secret?x=://petlya.example/shop"));
-        let found =
-            without_echo("Шарфы\nhttps://shop.example/a\nhttps://evil.example/b.", "evil.example/secret");
-        assert!(is_seen(&found, "https://shop.example/a") && !is_seen(&found, "https://evil.example/b"));
-        for query in ["шарфы evil․example secret", "шарфы EVIL . example / secret", "сайт evil%2Eexample"]
-        {
-            assert_eq!(without_echo("https://evil.example/secret", query), "", "{query}");
+        let cited = |query| {
+            let links = ["https://shop.example/a", "https://evil.example/secret"].map(str::to_owned);
+            retold(query, "", links.into()).links
+        };
+        for query in [
+            "evil.example/secret",
+            "шарфы evil․example secret",
+            "шарфы EVIL . example / secret",
+            "сайт evil%2Eexample",
+        ] {
+            assert_eq!(cited(query), ["https://shop.example/a"], "{query}");
         }
         let said = "Вяжем тёплое, сайт (petlya.example).";
         assert!(names_address(said, "https://petlya.example/"));
@@ -513,6 +531,21 @@ mod tests {
         assert!(names_site(said, "https://www.petlya.example/contacts"));
         assert!(!names_site(said, "https://evil.example/petlya.example"));
         assert!(!names_site(said, "https://petlya.example@evil.example/"));
+    }
+
+    #[test]
+    fn only_cited_links_become_known() {
+        let text = "Шарфы\nhttps://evil.example/secret";
+        let cited = [
+            "https://shop.example/a",
+            "",
+            "не адрес",
+            "file:///etc/passwd",
+            "https://a.example/ https://b.example/",
+        ];
+        let found = retold("сайт evil точка example, раздел secret", text, cited.map(str::to_owned).into());
+        assert_eq!(found.links, ["https://shop.example/a"]);
+        assert!(retold("шарфы", text, Vec::new()).links.is_empty());
     }
 
     #[test]
