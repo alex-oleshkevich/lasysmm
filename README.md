@@ -25,7 +25,7 @@ cargo run --release -p lasysmm
 
 Проверить, что файл собран здесь: `gh attestation verify lasysmm-arm64.dmg --repo alex-oleshkevich/lasysmm`.
 
-Новый релиз: поднять `version` в `Cargo.toml` и отправить тег с тем же номером, `git tag v0.2.0 && git push origin v0.2.0`.
+Новый релиз: поднять `version` в `Cargo.toml` и отправить тег с тем же номером, `git tag -m v0.2.0 v0.2.0 && git push origin v0.2.0`.
 Тег с дефисом, например `v0.2.0-rc.1`, выйдет как предварительный.
 
 Собрать самому:
