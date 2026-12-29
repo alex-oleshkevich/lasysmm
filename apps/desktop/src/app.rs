@@ -747,6 +747,7 @@ impl Workspace {
                     self.client = None;
                     self.release = None;
                     self.about_edit = None;
+                    self.notice = None;
                     self.arrive(Place::New, window, cx);
                 }
             }
@@ -846,7 +847,7 @@ impl Workspace {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.about_doc(cx))
+                    .child(self.about_doc(34.0, cx))
                     .into_any_element()
             } else {
                 self.editor(window, cx)

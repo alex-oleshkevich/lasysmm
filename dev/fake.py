@@ -141,6 +141,16 @@ def answer(messages):
         if not results:
             return "Сверяю документ с сайтом.", [("about", {"section": "Товары", "text": "- Шарф — 110 р., вяжут 2 дня\n- Шапка — 60 р."})]
         return "На сайте новая цена шарфа.", []
+    if words.startswith("прочитай "):
+        if not results:
+            return "Открываю файл.", [("read_file", {"file": said.strip().split(" ", 1)[1]})]
+        return text_of(results[0]), []
+    if "сколько стоит" in words:
+        if not results:
+            return "Ищу прайс в папке.", [("list_files", {"query": "прайс"})]
+        if len(results) == 1:
+            return "Нашёл, читаю.", [("read_file", {"file": text_of(results[0]).splitlines()[0]})]
+        return "По прайсу: " + "; ".join(line for line in text_of(results[1]).splitlines() if "р." in line), []
     if words.startswith("запомни"):
         if not results:
             return "Записываю правило.", [("remember", {"text": words.split(" ", 1)[1], "for_all": "для всех" in words})]

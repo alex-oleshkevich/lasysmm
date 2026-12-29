@@ -23,22 +23,18 @@ impl Workspace {
     pub fn about_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let is_studied = self.about_chat().is_some();
         div()
-            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
             .flex_col()
-            .child(self.about_doc(cx))
-            .children(self.notice.clone().map(|notice| {
-                div().flex_none().px(px(24.0)).py(px(12.0)).text_color(colors(cx).bad).child(notice)
-            }))
             .child(
                 div()
-                    .absolute()
-                    .top(px(18.0))
-                    .right(px(24.0))
+                    .flex_none()
+                    .pt(px(18.0))
+                    .px(px(24.0))
                     .flex()
+                    .justify_end()
                     .children(self.about_chat().map(|chat| {
                         let id = chat.id;
                         ui::quiet("about-chat", "Разговор", cx).on_click(
@@ -46,29 +42,40 @@ impl Workspace {
                         )
                     }))
                     .children(self.client.as_ref().map(|client| {
-                        let file = client.folder.join("about.md");
-                        ui::quiet("about-file", "Открыть файл", cx)
-                            .on_click(move |_, _, cx| cx.open_with_system(&file))
-                    }))
-                    .children(self.client.as_ref().map(|client| {
-                        let (id, folder) = (client.id, client.folder.clone());
-                        if folder.is_dir() {
-                            return ui::quiet("folder", "Открыть папку", cx)
-                                .on_click(move |_, _, cx| cx.open_with_system(&folder));
+                        let (id, folder, file) =
+                            (client.id, client.folder.clone(), client.folder.join("about.md"));
+                        if !folder.is_dir() {
+                            return div().child(ui::quiet("folder", "Указать папку", cx).on_click(
+                                cx.listener(move |view, _, window, cx| view.ask_moved(id, window, cx)),
+                            ));
                         }
-                        ui::quiet("folder", "Указать папку", cx)
-                            .on_click(cx.listener(move |view, _, window, cx| view.ask_moved(id, window, cx)))
-                    }))
-                    .child(
-                        ui::quiet("again", if is_studied { "Изучить заново" } else { "Изучить" }, cx)
-                            .on_click(cx.listener(|view, _, window, cx| view.study_again(window, cx))),
-                    ),
+                        div()
+                            .flex()
+                            .child(
+                                ui::quiet("about-file", "Открыть файл", cx)
+                                    .on_click(move |_, _, cx| cx.open_with_system(&file)),
+                            )
+                            .child(
+                                ui::quiet("folder", "Открыть папку", cx)
+                                    .on_click(move |_, _, cx| cx.open_with_system(&folder)),
+                            )
+                            .child(
+                                ui::quiet("again", if is_studied { "Изучить заново" } else { "Изучить" }, cx)
+                                    .on_click(
+                                        cx.listener(|view, _, window, cx| view.study_again(window, cx)),
+                                    ),
+                            )
+                    })),
             )
+            .child(self.about_doc(4.0, cx))
+            .children(self.notice.clone().map(|notice| {
+                div().flex_none().px(px(24.0)).py(px(12.0)).text_color(colors(cx).bad).child(notice)
+            }))
             .into_any_element()
     }
 
     /// Документ о клиенте. Клик открывает его как обычный текст, уход сохраняет.
-    pub fn about_doc(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn about_doc(&self, top: f32, cx: &mut Context<Self>) -> AnyElement {
         let Some(client) = &self.client else { return div().into_any_element() };
         let store = hub(cx).store.clone();
         let id = client.id;
@@ -117,7 +124,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .items_center()
-            .pt(px(34.0))
+            .pt(px(top))
             .pb(px(60.0))
             .child(content)
             .into_any_element()
