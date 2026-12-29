@@ -662,7 +662,8 @@ fn refuse_links(folder: &Path) -> Result<()> {
     let own = folder.join(OWN);
     let places = [folder.join(ABOUT), folder.join(FILES), own.join("chats"), own.join("posters"), own];
     if let Some(link) = places.iter().find(|place| place.is_symlink()) {
-        bail!("{} — ссылка, а нужен обычный файл или папка", link.display());
+        let name = link.strip_prefix(folder).unwrap_or(link).display();
+        bail!("«{name}» — ссылка, а нужен обычный файл или папка");
     }
     Ok(())
 }
