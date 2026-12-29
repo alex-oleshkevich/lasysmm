@@ -88,7 +88,7 @@ impl Workspace {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(8.0))
+                .px(px(24.0))
                 .child(format!("Папки клиента нет на месте: {place}"))
                 .into_any_element();
         }
