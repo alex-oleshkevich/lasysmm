@@ -1373,6 +1373,8 @@ impl Work {
                     || self.store.edit_chat(self.chat_id, |chat| chat.made.retain(|made| *made != ordered));
                 let made = match llm.video(&id).await {
                     Err(error @ LlmError::Refused(_)) => {
+                        // Прежнее «да» уже потрачено: на новую попытку спросим снова.
+                        self.remember_made(format!("видео не вышло{order}"))?;
                         forget()?;
                         return Err(refused(error));
                     }
