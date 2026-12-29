@@ -7,7 +7,7 @@ use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaSta
 use gpui_component::{Root, TitleBar};
 use lasysmm_core::llm::{self, ModelInfo};
 use lasysmm_core::release::{Server, key_name, waits_on_server};
-use lasysmm_core::settings::{Model, Search, Service, Settings, Theme, openrouter, service_url};
+use lasysmm_core::settings::{ImageKind, Model, Search, Service, Settings, Theme, openrouter, service_url};
 use lasysmm_core::{RUNTIME, keys};
 
 use crate::app::CloseSettings;
@@ -59,14 +59,26 @@ pub fn open(cx: &mut App) {
 enum Use {
     Agent,
     Images,
+    Kind(ImageKind),
+    Video,
     Music,
 }
+
+const IMAGE_KINDS: [(ImageKind, &str); 5] = [
+    (ImageKind::Photo, "Фотореализм"),
+    (ImageKind::Illustration, "Иллюстрации"),
+    (ImageKind::Art, "Арт"),
+    (ImageKind::Poster, "Постеры"),
+    (ImageKind::Edit, "Правка фото"),
+];
 
 impl Use {
     fn of(self, settings: &Settings) -> Option<&Model> {
         match self {
             Self::Agent => settings.agent.as_ref(),
             Self::Images => settings.images.as_ref(),
+            Self::Kind(kind) => settings.images_by.get(&kind),
+            Self::Video => settings.video.as_ref(),
             Self::Music => settings.music.as_ref(),
         }
     }
@@ -75,6 +87,11 @@ impl Use {
         match self {
             Self::Agent => settings.agent = model,
             Self::Images => settings.images = model,
+            Self::Kind(kind) => {
+                settings.images_by.remove(&kind);
+                settings.images_by.extend(model.map(|model| (kind, model)));
+            }
+            Self::Video => settings.video = model,
             Self::Music => settings.music = model,
         }
     }
@@ -82,7 +99,9 @@ impl Use {
     fn suits(self, model: &ModelInfo) -> bool {
         match self {
             Self::Agent => model.makes_text,
-            Self::Images => model.makes_images,
+            Self::Kind(ImageKind::Edit) => model.makes_images && model.takes_images,
+            Self::Images | Self::Kind(_) => model.makes_images,
+            Self::Video => model.makes_video && model.takes_images,
             Self::Music => model.makes_audio,
         }
     }
@@ -345,7 +364,8 @@ impl SettingsView {
         self.known.retain(|known| known.service.url != url);
         edit_settings(cx, |settings| {
             settings.services.retain(|service| service.url != url);
-            for kind in [Use::Agent, Use::Images, Use::Music] {
+            settings.images_by.retain(|_, model| model.service != url);
+            for kind in [Use::Agent, Use::Images, Use::Video, Use::Music] {
                 if kind.of(settings).is_some_and(|model| model.service == url) {
                     kind.set(settings, None);
                 }
@@ -575,7 +595,10 @@ impl SettingsView {
                         .cursor_pointer()
                         .child(match &chosen {
                             Some(model) => div().font_weight(FontWeight::MEDIUM).child(model.name.clone()),
-                            None => div().text_color(c.dim).child("Не выбрана"),
+                            None => div().text_color(c.dim).child(match kind {
+                                Use::Kind(_) => "Как для картинок",
+                                _ => "Не выбрана",
+                            }),
                         })
                         .child(div().flex_1().text_size(px(13.0)).text_color(c.dim).child(service))
                         .child(ui::icon("chevron-down", 16.0, c.ink))
@@ -633,6 +656,15 @@ impl SettingsView {
             })
             .collect();
         let is_empty = items.is_empty();
+        let reset = matches!(kind, Use::Kind(_)).then(|| {
+            ui::menu_item("same", "Как для картинок", cx).child("Как для картинок").on_click(cx.listener(
+                move |view, _, _, cx| {
+                    view.picking = None;
+                    edit_settings(cx, |settings| kind.set(settings, None));
+                    cx.notify();
+                },
+            ))
+        });
         deferred(
             ui::menu(cx)
                 .absolute()
@@ -646,17 +678,22 @@ impl SettingsView {
                         .mb(px(4.0))
                         .child(Input::new(filter).aria_label("Найти модель").appearance(false)),
                 )
-                .child(div().id("models").max_h(px(240.0)).overflow_y_scroll().children(items).when(
-                    is_empty,
-                    |list| {
-                        let text = if self.known.is_empty() {
-                            "Сначала подключите сервис"
-                        } else {
-                            "Такой модели нет"
-                        };
-                        list.child(div().p(px(10.0)).text_color(c.dim).child(text))
-                    },
-                ))
+                .child(
+                    div()
+                        .id("models")
+                        .max_h(px(240.0))
+                        .overflow_y_scroll()
+                        .children(reset)
+                        .children(items)
+                        .when(is_empty, |list| {
+                            let text = if self.known.is_empty() {
+                                "Сначала подключите сервис"
+                            } else {
+                                "Такой модели нет"
+                            };
+                            list.child(div().p(px(10.0)).text_color(c.dim).child(text))
+                        }),
+                )
                 .on_mouse_down_out(cx.listener(|view, _, _, cx| {
                     view.picking = None;
                     cx.notify();
@@ -767,7 +804,16 @@ impl SettingsView {
                     .gap(px(10.0))
                     .child(self.model_row(Use::Agent, "Агент", cx))
                     .child(self.model_row(Use::Images, "Картинки", cx))
+                    .child(self.model_row(Use::Video, "Видео", cx))
                     .child(self.model_row(Use::Music, "Музыка", cx)),
+            )
+            .child(part("Модели для разных картинок"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .children(IMAGE_KINDS.map(|(kind, label)| self.model_row(Use::Kind(kind), label, cx))),
             )
             .child(part("Поиск"))
             .child(

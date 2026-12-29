@@ -19,7 +19,7 @@ use crate::model::{
     Chat, ChatKind, Client, Fix, Format, Idea, Mark, Message, Reference, Scene, Status, Topic, Version,
 };
 use crate::release::Server;
-use crate::settings::Settings;
+use crate::settings::{ImageKind, Settings};
 use crate::store::Store;
 use crate::{about, dates, media, prompt, reel, render, search, texts};
 
@@ -786,6 +786,7 @@ impl Work {
             "ideas" => self.ideas(arguments(call)?).await,
             "build" => self.build(arguments(call)?).await,
             "make_image" => self.make_image(arguments(call)?).await,
+            "make_video" => self.make_video(arguments(call)?).await,
             "look" => {
                 let Look { files } = arguments(call)?;
                 let client_id = self.store.chat(self.chat_id)?.client_id;
@@ -1002,10 +1003,7 @@ impl Work {
     /// Тот же заказ после обрыва второй раз не оплачиваем.
     fn made_before(&self, kind: &str, order: &str) -> Result<Option<String>> {
         let chat = self.store.chat(self.chat_id)?;
-        let name = chat.made.iter().find_map(|made| {
-            let (name, about) = made.strip_prefix(kind)?.strip_prefix(" «")?.split_once('»')?;
-            (about == order).then(|| name.to_owned())
-        });
+        let name = find_made(&chat.made, kind, order);
         Ok(name.filter(|name| self.store.file(chat.client_id, name).is_ok_and(|path| path.is_file())))
     }
 
@@ -1250,7 +1248,10 @@ impl Work {
     }
 
     async fn make_image(&self, asked: AskedImage) -> Result<Done, Failed> {
-        let llm = Llm::of(self.settings.images.as_ref()).map_err(|error| match error {
+        if asked.kind == ImageKind::Edit && asked.references.is_empty() {
+            return Err(anyhow!("для edit нужен исходный снимок в references").into());
+        }
+        let llm = Llm::of(self.settings.image_model(asked.kind)).map_err(|error| match error {
             LlmError::NoModel => Failed::Tool(anyhow!(
                 "модель для картинок не выбрана: скажи человеку, что её можно выбрать в настройках, и обойдись его снимками"
             )),
@@ -1274,7 +1275,7 @@ impl Work {
         .await
         .map_err(anyhow::Error::from)??;
         let aspect = if matches!(asked.format, Format::Story | Format::Reel) { "9:16" } else { "4:5" };
-        let drawn = llm.image(&asked.prompt, &references, aspect).await?;
+        let drawn = llm.image(&asked.prompt, &references, aspect).await.map_err(refused)?;
         let store = self.store.clone();
         let name = spawn_blocking(move || {
             let picture = image::load_from_memory(&drawn).context("картинка не открылась")?;
@@ -1286,6 +1287,84 @@ impl Work {
         self.remember_made(format!("картинка «{name}»{order}"))?;
         let seen = self.pictures(client_id, std::slice::from_ref(&name)).await?;
         Ok(Done::Look(format!("Готово, файл «{name}». Он ниже, проверь."), seen))
+    }
+
+    /// Номер ложится в чат сразу: оплаченное заберём и после перезапуска.
+    async fn order_video(&self, llm: &Llm, asked: &AskedVideo, order: &str) -> Result<String, Failed> {
+        let first_frame = match &asked.image {
+            Some(name) => {
+                let path = self.store.file(self.client_id()?, name)?;
+                let shrunk = spawn_blocking(move || render::small_jpeg(&path, 1536)).await;
+                Some(shrunk.map_err(anyhow::Error::from)??)
+            }
+            None => None,
+        };
+        let id =
+            llm.order_video(&asked.prompt, first_frame.as_deref(), asked.seconds).await.map_err(refused)?;
+        self.remember_made(format!("заказ видео «{id}»{order}"))?;
+        Ok(id)
+    }
+
+    async fn make_video(&self, asked: AskedVideo) -> Result<Done, Failed> {
+        let llm = match Llm::of(self.settings.video.as_ref()) {
+            Err(LlmError::NoModel) => {
+                self.offer("Видео снимает отдельная модель, её можно выбрать.", Fix::Settings);
+                return Err(anyhow!(
+                    "модель для видео не выбрана, настройки человеку уже предложены: скажи, что ролик можно собрать из его видео и снимков"
+                )
+                .into());
+            }
+            llm => llm?,
+        };
+        let client_id = self.client_id()?;
+        let order = format!(", {} с: {} {:?}", asked.seconds, asked.prompt, asked.image);
+        let name = match self.made_before("видео", &order)? {
+            Some(name) => name,
+            None => {
+                let id = match find_made(&self.store.chat(self.chat_id)?.made, "заказ видео", &order)
+                {
+                    Some(id) => id,
+                    None => self.order_video(&llm, &asked, &order).await?,
+                };
+                let ordered = format!("заказ видео «{id}»{order}");
+                let forget =
+                    || self.store.edit_chat(self.chat_id, |chat| chat.made.retain(|made| *made != ordered));
+                let made = match llm.video(&id).await {
+                    Err(error @ LlmError::Refused(_)) => {
+                        forget()?;
+                        return Err(refused(error));
+                    }
+                    made => made?,
+                };
+                let name = self.store.save_file(client_id, &format!("{}.mp4", asked.name), &made)?;
+                self.remember_made(format!("видео «{name}»{order}"))?;
+                forget()?;
+                name
+            }
+        };
+        let seen = self.pictures(client_id, std::slice::from_ref(&name)).await?;
+        if seen.is_empty() {
+            return Err(anyhow!("файл «{name}» пришёл, но не открывается как видео").into());
+        }
+        Ok(Done::Look(
+            format!("Готово, файл «{name}». Кадры ниже, проверь. Теперь build с ним в clips."),
+            seen,
+        ))
+    }
+}
+
+fn find_made(made: &[String], kind: &str, order: &str) -> Option<String> {
+    made.iter().find_map(|made| {
+        let (name, about) = made.strip_prefix(kind)?.strip_prefix(" «")?.split_once('»')?;
+        (about == order).then(|| name.to_owned())
+    })
+}
+
+/// Отказ ничего не стоил, а в его тексте обычно сказано, что поправить.
+fn refused(error: LlmError) -> Failed {
+    match error {
+        LlmError::Refused(_) => Failed::Tool(error.into()),
+        error => Failed::Llm(error),
     }
 }
 
@@ -1511,7 +1590,16 @@ struct AskedBuild {
 }
 
 #[derive(Deserialize)]
+struct AskedVideo {
+    prompt: String,
+    image: Option<String>,
+    seconds: u32,
+    name: String,
+}
+
+#[derive(Deserialize)]
 struct AskedImage {
+    kind: ImageKind,
     prompt: String,
     #[serde(default)]
     references: Vec<String>,
@@ -1545,6 +1633,7 @@ fn label(calls: &[Call], next_version: u32) -> String {
         Some("build") => format!("Собираю версию {next_version}"),
         Some("make_image") if calls.len() > 1 => "Рисую картинки".into(),
         Some("make_image") => "Рисую картинку".into(),
+        Some("make_video") => "Снимаю видео, это несколько минут".into(),
         Some("look") => "Смотрю материалы".into(),
         Some("list_files") => "Смотрю папку".into(),
         Some("read_file") => "Читаю файл".into(),

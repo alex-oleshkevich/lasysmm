@@ -27,6 +27,8 @@ MODELS = [
     ("anthropic/claude-opus-5.6", "Claude Opus 5.6", ["text"]),
     ("google/gemini-nano-banana-3", "Nano Banana 3", ["image", "text"]),
     ("google/lyria-4", "Lyria 4", ["text", "audio"]),
+    ("black-forest-labs/flux-3-image", "FLUX 3", ["image"]),
+    ("google/veo-3.1", "Veo 3.1", ["video"]),
 ]
 
 
@@ -100,7 +102,7 @@ def answer(messages):
         red = any("красн" in mark["text"] for mark in marks)
         if red and not results:
             return "Увеличил заголовок, помещается в одну строку.", [("make_image", {
-                "prompt": "make the scarf red, keep the knit texture", "references": [scene["slides"][0]["image"]],
+                "kind": "edit", "prompt": "make the scarf red, keep the knit texture", "references": [scene["slides"][0]["image"]],
                 "name": "шарф красный", "format": "post"})]
         if len(results) <= (1 if red else 0):
             if red:
@@ -198,6 +200,18 @@ def answer(messages):
                 "comment": "", "scene": {"format": "reel", "clips": clips, "subtitles": subs,
                                          "subtitle_style": {"font": "Unbounded", "size": 0.062}}})]
         return "Собрал. Нажмите на кадр или выделите отрезок на дорожке.", []
+    if "оживи" in words and stills:
+        if not results:
+            return "Оживляю снимок.", [("make_video", {
+                "prompt": "slow push-in, soft snow", "image": stills[0], "seconds": 5, "name": "живой шарф"})]
+        if "Не вышло" in text_of(results[-1]):
+            return "Модели для видео нет. Выберите её в настройках.", []
+        if len(results) == 1:
+            file = re.search(r"«(.+?)»", text_of(results[0]))[1]
+            return "Снег идёт, вязка на месте.", [("build", {
+                "title": "Живой шарф", "note": "первая", "caption": CAPTION, "comment": "",
+                "scene": {"format": "reel", "clips": [{"file": file, "from_ms": 0, "to_ms": 4000}]}})]
+        return "Готово.", []
     if "музык" in words and current(said):
         if not results:
             return "Тёплая гитара, 120 ударов.", [("compose", {"prompt": "warm acoustic guitar, cozy winter, no bells", "bpm": 120, "name": "тёплая"})]
@@ -264,6 +278,13 @@ def plan(system, words, results):
         later = datetime.strptime(day, "%Y-%m-%d") + timedelta(days=1)
         return "", [("move_post", {"post": int(post), "date": later.strftime("%Y-%m-%d"), "time": clock})]
     return "Какой именно пост?", []
+
+
+def film():
+    with tempfile.NamedTemporaryFile(suffix=".mp4") as file:
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=720x1280:r=30:d=5",
+                        "-pix_fmt", "yuv420p", file.name], check=True)
+        return open(file.name, "rb").read()
 
 
 def tune():
@@ -397,6 +418,11 @@ class Handler(BaseHTTPRequestHandler):
             files = photos()
             file = files[-1] if name == "logo" else files[int(name) % len(files)]
             self.send_file(open(os.path.join(PHOTOS, file), "rb").read(), "image/jpeg")
+        elif path == "/v1/videos/job" and self.allowed():
+            time.sleep(DELAY)
+            self.send_json(200, {"id": "job", "status": "completed"})
+        elif path == "/v1/videos/job/content" and self.allowed():
+            self.send_file(film(), "video/mp4")
         elif self.path.startswith("/v1/models") and self.allowed():
             self.send_json(200, {"data": [
                 {"id": i, "name": n, "architecture": {"output_modalities": o}} for i, n, o in MODELS]})
@@ -417,6 +443,9 @@ class Handler(BaseHTTPRequestHandler):
             url = body["input_references"][0]["image_url"]["url"]
             picture = recolor(base64.b64decode(url.split(",", 1)[1]))
             self.send_json(200, {"data": [{"b64_json": base64.b64encode(picture).decode()}]})
+            return
+        if self.path == "/v1/videos":
+            self.send_json(202, {"id": "job", "status": "pending"})
             return
         messages = body["messages"]
         if any(tool.get("type") == "openrouter:web_search" for tool in body.get("tools", [])):

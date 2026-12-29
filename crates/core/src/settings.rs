@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -13,6 +14,9 @@ pub struct Settings {
     pub services: Vec<Service>,
     pub agent: Option<Model>,
     pub images: Option<Model>,
+    /// Вида здесь нет — рисует общая модель для картинок.
+    pub images_by: BTreeMap<ImageKind, Model>,
+    pub video: Option<Model>,
     pub music: Option<Model>,
     pub search: Search,
     /// Выключено — в расписании напоминания, посты человек выкладывает сам.
@@ -35,6 +39,16 @@ pub struct Model {
     pub service: String,
     pub id: String,
     pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageKind {
+    Photo,
+    Illustration,
+    Art,
+    Poster,
+    Edit,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +103,10 @@ pub fn openrouter() -> String {
 }
 
 impl Settings {
+    pub fn image_model(&self, kind: ImageKind) -> Option<&Model> {
+        self.images_by.get(&kind).or(self.images.as_ref())
+    }
+
     /// Обычный поиск умеет только OpenRouter: другой сервис может молча его не выполнить, и модель сочинит ответ.
     pub fn has_usual_search(&self) -> bool {
         self.agent.as_ref().is_some_and(|model| model.service == openrouter())
@@ -134,7 +152,18 @@ fn is_local(host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::service_url;
+    use super::{ImageKind, Model, Settings, service_url};
+
+    #[test]
+    fn an_image_kind_without_its_own_model_uses_the_common_one() {
+        let model = |id: &str| Model { id: id.into(), ..Model::default() };
+        let mut settings = Settings { images: Some(model("common")), ..Settings::default() };
+        settings.images_by.insert(ImageKind::Edit, model("editor"));
+        let saved = serde_json::to_vec(&settings).unwrap();
+        let settings: Settings = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(settings.image_model(ImageKind::Edit).unwrap().id, "editor");
+        assert_eq!(settings.image_model(ImageKind::Art).unwrap().id, "common");
+    }
 
     #[test]
     fn a_key_never_goes_over_open_http_outside_the_local_network() {
