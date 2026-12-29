@@ -1644,15 +1644,15 @@ fn plain(text: &str) -> String {
     words.fold(String::new(), |all, word| all + " " + word)
 }
 
+/// Отказ рядом хотя бы с одним глаголом — уже не просьба: пусть человек решит сам.
 fn wants_remembered(said: &str) -> bool {
+    let verbs = ["запомни", "запоминай", "запиши", "помни", "учти", "учитывай"];
     let words: Vec<&str> = said.split_whitespace().collect();
-    let is_verb = |word: &&str| {
-        ["запомни", "запомин", "запиши", "помни", "учти", "учитыв"].iter().any(|verb| word.starts_with(verb))
+    let mut asked = (0..words.len()).filter(|at| verbs.iter().any(|verb| words[*at].starts_with(verb)));
+    let is_refused = |at: usize| {
+        words[at.saturating_sub(3)..at].iter().any(|word| ["не", "нельзя", "незачем"].contains(word))
     };
-    words.iter().position(is_verb).is_some_and(|at| {
-        let before = &words[at.saturating_sub(3)..at];
-        !before.iter().any(|word| ["не", "нельзя", "незачем"].contains(word))
-    })
+    asked.clone().next().is_some() && !asked.any(is_refused)
 }
 
 #[derive(Deserialize)]
@@ -1724,8 +1724,13 @@ mod tests {
         for said in ["запомни: не пиши эмодзи", "и ещё, учти, мы на вы"] {
             assert!(wants_remembered(&plain(said)), "{said}");
         }
-        for said in ["не запоминай", "не надо это запоминать", "не нужно учитывать", "сделай ярче"]
-        {
+        for said in [
+            "не запоминай",
+            "не надо это запоминать",
+            "запоминать не надо",
+            "запомни цвет, а цену не запоминай",
+            "сделай ярче",
+        ] {
             assert!(!wants_remembered(&plain(said)), "{said}");
         }
     }
