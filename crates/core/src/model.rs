@@ -137,6 +137,9 @@ pub struct Chat {
     pub title: String,
     /// Имя папки в `posts`. Пусто, пока у чата нет готовой версии.
     pub folder: String,
+    /// По этому ключу папку поста узнают под любым именем, а `chat.json` в ней отличают от чужого файла.
+    #[serde(rename = "lasysmm_post")]
+    pub post_key: String,
     pub messages: Vec<Message>,
     /// Столько первых сообщений пришло вместе с папкой: просьбами человека они не считаются.
     pub foreign: usize,

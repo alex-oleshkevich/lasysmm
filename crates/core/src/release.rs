@@ -256,6 +256,8 @@ impl Releases {
     }
 
     async fn put_kit(&self, server: &Server, chat_id: i64, kit: &Kit) -> Result<()> {
+        // Папки постов могли поменять местами: наружу ушла бы чужая картинка.
+        self.store.relink(self.store.chat(chat_id)?.client_id)?;
         let dir = self.store.version_dir(chat_id, kit.version);
         let scene = self.store.version(chat_id, kit.version)?.scene;
         let mut files = Vec::new();
@@ -542,7 +544,7 @@ fn apply(chat: &mut Chat, post: &Remote) {
     });
 }
 
-fn new_id(chat_id: i64) -> String {
+pub(crate) fn new_id(chat_id: i64) -> String {
     format!("{chat_id}-{:x}", Local::now().timestamp_nanos_opt().unwrap_or_default())
 }
 
