@@ -15,6 +15,7 @@ use crate::keys;
 use crate::llm::Llm;
 use crate::settings::{Search, Settings, address};
 
+pub const MAX_PICTURES: usize = 10;
 const MAX_PAGE_BYTES: usize = 6 << 20;
 const MAX_PICTURE_BYTES: usize = 25 << 20;
 const MAX_PAGE_CHARS: usize = 40_000;
@@ -112,7 +113,7 @@ pub async fn pictures(settings: &Settings, query: &str) -> Result<Vec<Picture>> 
             found.links.into_iter().map(|page| (page, None)).collect()
         }
     };
-    let loaded = join_all(found.into_iter().take(10).map(|(page, picture)| async move {
+    let loaded = join_all(found.into_iter().take(MAX_PICTURES).map(|(page, picture)| async move {
         let picture = match picture {
             Some(picture) => picture,
             None => read_page(&page).await.ok()?.pictures.into_iter().next()?,
