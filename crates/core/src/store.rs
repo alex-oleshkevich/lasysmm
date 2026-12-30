@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use crate::model::{Chat, ChatKind, Client, Draft, Fix, Layer, Message, Scene, Status, Version};
+use crate::reel::{MAX_MS, THUMBS_PER_SECOND};
 use crate::release::new_id;
 
 const NEW: &str = "new-";
@@ -22,6 +23,7 @@ const OWN: &str = ".lasysmm";
 const FILES: &str = "files";
 const POSTS: &str = "posts";
 const CHAT: &str = "chat.json";
+const REFERENCES: &str = "references";
 const VERSION: &str = "version.json";
 const ABOUT: &str = "about.md";
 // ponytail: предел обхода папки, дальше нужен индекс
@@ -625,7 +627,7 @@ impl Store {
     }
 
     pub fn references_dir(&self, chat_id: i64) -> PathBuf {
-        self.chat_dir(chat_id).join("references")
+        self.chat_dir(chat_id).join(REFERENCES)
     }
 
     pub fn layers(&self, chat_id: i64, n: u32) -> Vec<Layer> {
@@ -706,7 +708,7 @@ impl Store {
             let real = path.canonicalize().ok().filter(|real| real.is_file())?;
             let root = dir.canonicalize().ok()?;
             let mut dirs = real.ancestors().skip(1).take_while(|dir| dir.starts_with(&root));
-            let is_hidden = dirs.any(is_post);
+            let is_hidden = dirs.any(|dir| is_post(dir) || is_build(dir));
             (!is_hidden && is_open(real.strip_prefix(root).ok()?)).then_some(path)
         };
         // Модель часто теряет папку files, а раньше имена были без неё.
@@ -749,7 +751,7 @@ impl Store {
         let mut files = Vec::new();
         let mut dirs = std::collections::VecDeque::from([root.clone()]);
         while let Some(dir) = dirs.pop_front() {
-            if is_post(&dir) {
+            if is_post(&dir) || is_build(&dir) {
                 continue;
             }
             for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -971,6 +973,12 @@ fn is_post(dir: &Path) -> bool {
     key_of(dir).is_some() || read_json(&dir.join(CHAT)).ok().flatten().is_some_and(has_key)
 }
 
+/// Версия без метки остаётся на диске и после удаления чата. Она не материал клиента.
+fn is_build(dir: &Path) -> bool {
+    let n = dir.file_name().and_then(|name| name.to_str()?.strip_prefix('v')?.parse::<u32>().ok());
+    n.is_some() && dir.join(VERSION).is_file()
+}
+
 fn own_post(client: &Path, name: &str, key: &str) -> Option<PathBuf> {
     let posts = client.join(POSTS);
     let post = posts.join(name);
@@ -1035,6 +1043,7 @@ fn old_build(version: &Version, dir: &Path) -> Vec<String> {
 
 /// Список файлов приходит и из присланной папки: лишнее имя в нём не повод удалить файл человека.
 fn can_make(scene: &Scene, name: &str) -> bool {
+    let frames = scene.duration_ms().min(MAX_MS) * THUMBS_PER_SECOND / 1000 + 2;
     let number = |prefix: &str| -> Option<usize> {
         let digits = name.strip_prefix(prefix)?.strip_suffix(".jpg")?;
         digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse().ok())?
@@ -1043,7 +1052,9 @@ fn can_make(scene: &Scene, name: &str) -> bool {
         "layers.json" => true,
         "video.mp4" | "cover.jpg" => scene.is_video(),
         "wave.json" => scene.is_video() && scene.music.is_some(),
-        _ if scene.is_video() => number("t").is_some_and(|n| name == format!("t{n:03}.jpg")),
+        _ if scene.is_video() => {
+            number("t").is_some_and(|n| (1..=frames).contains(&(n as u64)) && name == format!("t{n:03}.jpg"))
+        }
         _ => ["", "s"].into_iter().any(|prefix| {
             number(prefix)
                 .is_some_and(|n| (1..=scene.slides.len()).contains(&n) && name == format!("{prefix}{n}.jpg"))
@@ -1079,10 +1090,12 @@ fn remove_made(dir: &Path, version: &Version) {
 
 /// На старом месте могла остаться версия, которую не удалось прочитать, или файлы человека рядом с ней.
 fn clear_own(dir: &Path) {
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        let n = name.to_str().and_then(|name| name.strip_prefix('v')?.parse::<u32>().ok());
-        if n.is_none() {
+    let entries = is_real_dir(dir).then(|| fs::read_dir(dir).ok()).flatten();
+    for entry in entries.into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if [CHAT, REFERENCES].contains(&name.as_str())
+            || [NEW, "ideas-"].iter().any(|own| name.starts_with(own))
+        {
             let _ = fs::remove_dir_all(entry.path()).or_else(|_| fs::remove_file(entry.path()));
         }
     }
@@ -1194,7 +1207,7 @@ fn list<T: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Mark;
+    use crate::model::{Clip, Mark};
 
     #[test]
     fn model_cannot_name_a_file_outside_the_client_folder() {
@@ -1566,6 +1579,8 @@ mod tests {
         // А копию из старой версии приложения — на прежнее место версии.
         fs::create_dir_all(&old).unwrap();
         fs::write(old.join("1.jpg"), "чужая").unwrap();
+        fs::create_dir_all(old.with_file_name("v1-копия")).unwrap();
+        fs::write(old.with_file_name("v1-копия").join("1.jpg"), "x").unwrap();
         assert_eq!(store.version_dir(chats[0], 1), mine);
         store.move_versions(chats[0]).unwrap();
         assert_eq!(store.version_dir(chats[0], 1), mine);
@@ -1594,7 +1609,9 @@ mod tests {
         let chats_dir = old.parent().unwrap().with_file_name("");
         let left =
             fs::read_dir(chats_dir).unwrap().flatten().find(|entry| entry.path().join("v1/1.jpg").exists());
-        assert!(left.is_some_and(|left| left.path() != old.parent().unwrap()));
+        assert!(left.is_some_and(|left| {
+            left.path() != old.parent().unwrap() && left.path().join("v1-копия/1.jpg").exists()
+        }));
         assert!(away.join("v1/1.jpg").exists() && away.join("chat.json").exists());
         assert!(
             ["v1/2026.jpg", "v1/t014.jpg", "v1/эскиз.jpg", "v1/cover.jpg", "v2"]
@@ -1602,6 +1619,13 @@ mod tests {
                 .all(|own| post.join(own).exists())
         );
         assert!(["v1/1.jpg", "v3", "chat.json"].iter().all(|made| !post.join(made).exists()));
+        // Версию без метки не удаляют, но и агенту она после удаления чата не видна.
+        fs::write(post.join("v1/version.json"), "{}").unwrap();
+        assert!(store.file(id, "posts/Другой/v1/2026.jpg").is_err());
+        assert!(!store.files(id).iter().any(|name| name.starts_with("posts/Другой/v1/")));
+        let reel = Scene { clips: vec![Clip { to_ms: 3000, ..Clip::default() }], ..Scene::default() };
+        assert!(can_make(&reel, "t012.jpg"));
+        assert!(["t000.jpg", "t015.jpg", "t2026.jpg"].iter().all(|name| !can_make(&reel, name)));
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 

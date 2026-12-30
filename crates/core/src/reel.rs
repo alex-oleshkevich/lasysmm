@@ -11,6 +11,7 @@ use crate::model::{Clip, Format, Layer, Scene, Slide, Subtitle, Text};
 use crate::render;
 
 const FPS: u64 = 30;
+pub const MAX_MS: u64 = 90_000;
 const MIN_CLIP_MS: u64 = 300;
 const HEIGHT: u32 = 1920;
 const WIDTH: u32 = 1080;
@@ -113,7 +114,7 @@ fn arrange(mut scene: Scene, sources: &[Source]) -> Result<Scene> {
         to_beat(&mut scene, 60_000.0 / f64::from(bpm), &limits);
     }
     let total = scene.duration_ms();
-    let (min, max) = if scene.format == Format::Story { (3_000, 60_000) } else { (3_000, 90_000) };
+    let (min, max) = if scene.format == Format::Story { (3_000, 60_000) } else { (3_000, MAX_MS) };
     if total < min || total > max {
         bail!("ролик длится {} с, а нужно от {} до {}", total / 1000, min / 1000, max / 1000);
     }
