@@ -130,9 +130,10 @@ impl Agents {
             running.insert(chat_id, Running { live, updated: Vec::new(), abort: None, run: *runs });
             *runs
         };
-        self.store.edit_chat(chat_id, |chat| {
+        let answered = self.store.edit_chat(chat_id, |chat| {
             chat.busy = true;
-            chat.messages.retain(|message| !matches!(message, Message::Failure { .. }));
+            chat.drop_messages(|message| matches!(message, Message::Failure { .. }));
+            answered(chat)
         })?;
         let work = Work {
             agents: self.clone(),
@@ -143,6 +144,7 @@ impl Agents {
             shown: Mutex::default(),
             written: Mutex::default(),
             text_fixes: Mutex::default(),
+            answered,
             read: AtomicUsize::default(),
             has_video: AtomicBool::default(),
         };
@@ -396,6 +398,20 @@ fn users(chat: &Chat) -> impl Iterator<Item = &Message> {
     chat.messages.iter().filter(|message| matches!(message, Message::User { .. }))
 }
 
+fn answered(chat: &Chat) -> usize {
+    let is_answer = |message: &Message| matches!(message, Message::Agent { .. });
+    let end = chat.messages.iter().rposition(is_answer).map_or(0, |at| at + 1).max(chat.foreign);
+    chat.messages.iter().take(end).filter(|message| matches!(message, Message::User { .. })).count()
+}
+
+fn has_refusal(chat: &Chat, answered: usize, is_refusal: fn(&str) -> bool) -> bool {
+    users(chat).skip(answered).any(|message| {
+        let Message::User { text, marks, .. } = message else { return false };
+        let mut said = marks.iter().map(|mark| &mark.text).chain([text]);
+        said.any(|said| is_refusal(&plain(&said.to_lowercase())))
+    })
+}
+
 fn push_steps(chat: &mut Chat, lines: Vec<String>) {
     if !lines.is_empty() {
         chat.messages.push(Message::Steps { lines });
@@ -422,6 +438,8 @@ struct Work {
     /// Разделы, написанные этой работой: возвращать в них нечего.
     written: Mutex<HashMap<String, String>>,
     text_fixes: Mutex<u32>,
+    /// Сколько сообщений человека были до этой работы: на них уже ответили.
+    answered: usize,
     /// Сколько сообщений человека модель уже видела.
     read: AtomicUsize,
     has_video: AtomicBool,
@@ -973,7 +991,7 @@ impl Work {
                 self.store.edit_chat(self.chat_id, |chat| {
                     chat.release_at = Some(at.max(Local::now().timestamp()));
                     chat.release_error = None;
-                    chat.messages.retain(|message| *message != Message::Release);
+                    chat.drop_messages(|message| *message == Message::Release);
                 })?;
                 self.show(Message::Release);
                 Ok(Done::Over(say))
@@ -997,6 +1015,7 @@ impl Work {
             "about" => self.write_about(arguments(call)?),
             "set_client" => {
                 let SetClient { name, handle } = arguments(call)?;
+                self.check_may_write()?;
                 let id = self.client_id()?;
                 let name = short(&name);
                 let client = self.store.client(id)?;
@@ -1021,7 +1040,7 @@ impl Work {
             }
             "remember" => {
                 let Remember { text, for_all, section } = arguments(call)?;
-                if is_told_to_forget(&self.said()?) {
+                if self.is_refused(is_told_to_forget)? {
                     return Err(anyhow!("человек просил не запоминать: никуда это не пиши").into());
                 }
                 if for_all {
@@ -1069,11 +1088,8 @@ impl Work {
         let mut said = String::new();
         for message in chat.messages.iter().skip(chat.foreign).rev() {
             match message {
-                Message::User { text, marks, .. } if said.is_empty() => {
+                Message::User { text, .. } if said.is_empty() => {
                     said = text.to_lowercase();
-                    for mark in marks {
-                        said += &format!(" {}", mark.text.to_lowercase());
-                    }
                     let first = said.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default();
                     if !["да", "ага", "угу", "давай", "ок", "конечно"].contains(&first)
                     {
@@ -1141,23 +1157,46 @@ impl Work {
         Ok(Done::Look(format!("Сохранил как «{name}»."), seen))
     }
 
+    /// «Не запоминай» действует до конца работы, что бы человек ни дописал потом.
+    fn is_refused(&self, is_refusal: fn(&str) -> bool) -> Result<bool> {
+        let chat = self.store.chat(self.chat_id)?;
+        Ok(has_refusal(&chat, self.answered, is_refusal) || is_refusal(&self.said()?))
+    }
+
+    fn check_may_write(&self) -> Result<()> {
+        // «Не учитывай старый сайт» говорит о разведке, а не о том, что ничего не записывать.
+        let is_study = self.store.chat(self.chat_id)?.kind == ChatKind::About;
+        if self.is_refused(if is_study { is_told_not_to_write } else { is_told_to_forget })? {
+            bail!("человек просил не запоминать: в документ это не пиши");
+        }
+        Ok(())
+    }
+
     /// Возвращает, изменился ли документ. `part` человек увидит в уведомлении.
     fn edit_about(&self, part: &str, edit: impl FnOnce(&str) -> Result<String>) -> Result<bool> {
-        let client_id = self.client_id()?;
-        // Замок держим до конца записи: «Остановить» дождётся её и назовёт раздел в уведомлении.
-        let mut running = self.agents.running();
-        let running = running
-            .get_mut(&self.chat_id)
-            .filter(|running| running.run == self.run)
-            .context("работу остановили")?;
-        let is_changed = self.store.edit_about(client_id, |about| {
+        if self.agents.running().get(&self.chat_id).is_none_or(|running| running.run != self.run) {
+            bail!("работу остановили");
+        }
+        let is_changed = self.store.edit_about(self.client_id()?, |about| {
             let new = edit(about)?;
             self.check_addresses(&new)?;
             Ok(new)
         })?;
-        let part = short(part);
-        if is_changed && !running.updated.iter().any(|other| other.to_lowercase() == part.to_lowercase()) {
-            running.updated.push(part);
+        if is_changed {
+            let part = short(part);
+            let mut running = self.agents.running();
+            match running.get_mut(&self.chat_id).filter(|running| running.run == self.run) {
+                Some(running) => {
+                    if !running.updated.iter().any(|other| other.to_lowercase() == part.to_lowercase()) {
+                        running.updated.push(part);
+                    }
+                }
+                // «Остановить» нажали во время записи: уведомление о ней больше никто не пришлёт.
+                None => {
+                    drop(running);
+                    self.agents.tell_updated(self.chat_id, &[part]);
+                }
+            }
         }
         Ok(is_changed)
     }
@@ -1202,13 +1241,7 @@ impl Work {
     }
 
     fn write_about(&self, asked: WriteAbout) -> Result<Done, Failed> {
-        let is_study = self.store.chat(self.chat_id)?.kind == ChatKind::About;
-        let said = self.said()?;
-        // «Не учитывай старый сайт» говорит о разведке, а не о том, что ничего не записывать.
-        let is_refused = if is_study { is_told_not_to_write(&said) } else { is_told_to_forget(&said) };
-        if is_refused {
-            return Err(anyhow!("человек просил не запоминать: в документ это не пиши").into());
-        }
+        self.check_may_write()?;
         let is_changed = self
             .edit_section(&asked.section, |about| about::set_section(about, &asked.section, &asked.text))?;
         Ok(Done::Text(if is_changed { "Записал." } else { "Там уже так и написано." }.into()))
@@ -1905,6 +1938,31 @@ mod tests {
         assert!(is_told_to_forget(&plain("не учитывай старый сайт")));
         assert!(!is_told_not_to_write(&plain("не учитывай старый сайт")));
         assert!(is_told_not_to_write(&plain("эту цену не запоминай")));
+    }
+
+    #[test]
+    fn a_refusal_lasts_until_the_work_ends() {
+        let user = |text: &str| Message::User {
+            text: text.into(),
+            marks: Vec::new(),
+            version: None,
+            files: Vec::new(),
+        };
+        let failure = Message::Failure { text: String::new(), fix: Fix::Retry };
+        let mut chat =
+            Chat { messages: vec![user("Не запоминай"), failure], foreign: 2, ..Chat::default() };
+        chat.messages.push(user("Запомни цвет, а цену не запоминай"));
+        chat.drop_messages(|message| matches!(message, Message::Failure { .. }));
+        let before = answered(&chat);
+        assert_eq!((chat.foreign, before), (1, 1));
+        chat.messages.push(user("Сделай заголовок крупнее"));
+        assert!(has_refusal(&chat, before, is_told_to_forget));
+        chat.messages.extend([Message::Agent { text: "Готово.".into() }, user("Запомни цену")]);
+        assert!(!has_refusal(&chat, answered(&chat), is_told_to_forget));
+        let marks =
+            vec![Mark { text: "Здесь на ты, не запоминай".into(), ..Mark::default() }];
+        chat.messages.push(Message::User { text: String::new(), marks, version: None, files: Vec::new() });
+        assert!(has_refusal(&chat, answered(&chat), is_told_to_forget));
     }
 
     #[test]

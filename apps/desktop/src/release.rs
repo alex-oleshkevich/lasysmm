@@ -191,7 +191,7 @@ impl Workspace {
         let _ = hub(cx).store.edit_chat(id, |chat| {
             chat.release_at = chat.release_at.or(at);
             chat.release_error = None;
-            chat.messages.retain(|message| *message != Message::Release);
+            chat.drop_messages(|message| *message == Message::Release);
             chat.messages
                 .push(Message::Agent { text: "Проверьте и подтвердите.".into() });
             chat.messages.push(Message::Release);

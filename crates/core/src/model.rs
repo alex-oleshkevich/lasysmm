@@ -171,6 +171,12 @@ pub struct Draft {
 }
 
 impl Chat {
+    /// Граница чужой переписки сдвигается вместе с сообщениями, иначе за неё попадут слова человека.
+    pub fn drop_messages(&mut self, is_gone: impl Fn(&Message) -> bool) {
+        self.foreign = self.messages.iter().take(self.foreign).filter(|message| !is_gone(message)).count();
+        self.messages.retain(|message| !is_gone(message));
+    }
+
     pub fn park_marks(&mut self) {
         let marks = std::mem::take(&mut self.draft.marks);
         if let Some(n) = self.version.filter(|_| !marks.is_empty()) {
