@@ -781,6 +781,8 @@ impl Workspace {
             .left(px(left))
             .top(px(top * height))
             .w(px(wide))
+            // Прежние буквы кадра не выглядывают из-под поля.
+            .min_h(px(layer.map_or(0.0, |layer| layer.h * height)))
             .px(px(8.0))
             .py(px(4.0))
             .rounded(px(8.0))
