@@ -810,6 +810,9 @@ impl Work {
                     && (call.name != "read_page" || self.is_given(&arguments::<ReadPage>(call)?.url)?)
                 {
                     self.learn(&content)?;
+                } else if is_source && search::is_profile(&arguments::<ReadPage>(call)?.url) {
+                    // На открытый профиль можно сослаться в документе. Только на него, не на всё со страницы.
+                    self.learn(content.lines().next().unwrap_or_default())?;
                 }
                 messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": content }));
             }

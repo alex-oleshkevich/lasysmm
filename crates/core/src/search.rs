@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures::future::join_all;
 use regex::Regex;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::USER_AGENT;
 use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
@@ -22,6 +23,7 @@ const MAX_PAGE_CHARS: usize = 40_000;
 const MAX_REDIRECTS: usize = 6;
 const MAX_LINKS: usize = 30;
 const TIMEOUT: Duration = Duration::from_secs(30);
+const OWN_NAME: &str = "lasysmm";
 const BROWSER: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0 Safari/537.36";
 
@@ -291,9 +293,7 @@ async fn fetch(address: &str, max_bytes: usize) -> Result<(Url, String, Vec<u8>)
     if !is_allowed(&url) {
         bail!("такой адрес открывать нельзя");
     }
-    // Instagram отдаёт «браузеру» без входа пустую страницу, а назвавшейся программе — цифры и подпись.
-    let is_instagram = url.host_str().is_some_and(|host| host.trim_start_matches("www.") == "instagram.com");
-    let agent = if is_instagram { "lasysmm" } else { BROWSER };
+    let was_instagram = is_instagram(&url);
     let http = Client::builder()
         .timeout(TIMEOUT)
         .no_proxy()
@@ -305,9 +305,15 @@ async fn fetch(address: &str, max_bytes: usize) -> Result<(Url, String, Vec<u8>)
                 attempt.follow()
             }
         }))
-        .user_agent(agent)
+        .user_agent(if was_instagram { OWN_NAME } else { BROWSER })
         .build()?;
-    let mut response = http.get(url).send().await.map_err(|_| anyhow!("страница не открылась"))?;
+    let failed = |_| anyhow!("страница не открылась");
+    let mut response = http.get(url).send().await.map_err(failed)?;
+    // Перенаправление несёт прежнее имя: пришли в Instagram по короткой ссылке — спрашиваем заново.
+    if !was_instagram && is_instagram(response.url()) {
+        let again = http.get(response.url().clone()).header(USER_AGENT, OWN_NAME);
+        response = again.send().await.map_err(failed)?;
+    }
     if !response.status().is_success() {
         bail!("страница ответила ошибкой {}", response.status().as_u16());
     }
@@ -326,6 +332,11 @@ async fn fetch(address: &str, max_bytes: usize) -> Result<(Url, String, Vec<u8>)
         bytes.extend_from_slice(&piece);
     }
     Ok((url, kind, bytes))
+}
+
+/// «Браузеру» без входа Instagram отдаёт пустую страницу, а назвавшейся программе — цифры и подпись.
+fn is_instagram(url: &Url) -> bool {
+    url.host_str().is_some_and(|host| host.trim_start_matches("www.") == "instagram.com")
 }
 
 fn is_allowed(url: &Url) -> bool {
@@ -416,7 +427,9 @@ struct Html {
     breaks: Regex,
     tag: Regex,
     title: Regex,
-    description: Regex,
+    meta: Regex,
+    is_description: Regex,
+    content: Regex,
     picture: Regex,
     link: Regex,
     color: Regex,
@@ -432,9 +445,9 @@ static HTML: LazyLock<Html> = LazyLock::new(|| {
         breaks: regex(r"(?i)</?(p|div|br|li|h[1-6]|tr|section|article|header|footer|ul|ol|table)\b[^>]*>"),
         tag: regex(r"(?s)<[^>]*>"),
         title: regex(r"(?is)<title[^>]*>(.*?)</title>"),
-        description: regex(
-            r#"(?i)<meta[^>]+?(?:name|property)=["'](?:og:)?description["'][^>]+?content=(?:"([^"]*)"|'([^']*)')"#,
-        ),
+        meta: regex(r#"(?i)<meta\b(?:"[^"]*"|'[^']*'|[^>"'])*>"#),
+        is_description: regex(r#"(?i)\s(?:name|property)=["'](?:og:)?description["']"#),
+        content: regex(r#"(?i)\scontent=(?:"([^"]*)"|'([^']*)')"#),
         picture: regex(r#"(?i)(?:<meta[^>]+og:image["'][^>]+content=|<img[^>]+?src=)["']([^"']+)["']"#),
         link: regex(r#"(?i)<a\b[^>]*?\shref=["']([^"'#]+)"#),
         color: regex(r"#[0-9a-fA-F]{6}\b"),
@@ -447,8 +460,15 @@ fn page(url: &Url, html: &str) -> Page {
     let title = regex.title.captures(html).map(|found| plain(&found[1])).unwrap_or_default();
     let body = regex.hidden.replace_all(html, " ");
     let body = regex.breaks.replace_all(&body, "\n");
-    let description = regex.description.captures(html).and_then(|found| found.get(1).or(found.get(2)));
-    let description = description.map(|found| plain(found.as_str())).unwrap_or_default();
+    let description = regex
+        .meta
+        .find_iter(html)
+        .filter(|tag| regex.is_description.is_match(tag.as_str()))
+        .find_map(|tag| {
+            let found = regex.content.captures(tag.as_str())?;
+            found.get(1).or(found.get(2)).map(|content| plain(content.as_str()))
+        })
+        .unwrap_or_default();
     let text = format!("{description}\n{}", plain(&body));
     let text: String = text.trim().chars().take(MAX_PAGE_CHARS).collect();
     let addresses = |found: &Regex, count: usize| -> Vec<String> {
@@ -618,7 +638,7 @@ mod tests {
 
     #[test]
     fn a_page_becomes_text_pictures_and_colors() {
-        let html = r#"<title>Петля &amp; Ко</title><meta property="og:description" content="Вяжем &quot;дома&quot;"><style>a{color:#B3272D;font-family:'Unbounded',serif}</style>
+        let html = r#"<title>Петля &amp; Ко</title><meta content="Вяжем &quot;дома&quot;" property="og:description"><style>a{color:#B3272D;font-family:'Unbounded',serif}</style>
             <script>var x = "<p>нет</p>"</script><h1>Шарфы</h1><p>от&nbsp;90 &#8364;</p><img src="/a.jpg"><a class="x" href="../about">О нас</a>"#;
         let page = page(&Url::parse("https://petlya.example/shop/").unwrap(), html);
         assert_eq!(page.title, "Петля & Ко");
