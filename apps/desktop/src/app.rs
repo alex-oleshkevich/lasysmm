@@ -134,6 +134,8 @@ pub struct Workspace {
     /// Есть ли на экране поле сообщения: его ставит сама отрисовка поля.
     pub composer_shown: Cell<bool>,
     pub copied: Option<&'static str>,
+    /// Что только что скачали: чат, версия и кнопка, на которой это показать.
+    pub saved: Option<(i64, u32, &'static str)>,
     pub about_edit: Option<AboutEdit>,
     /// Клиент, заведённый под брошенный файл ещё до первого сообщения.
     pub adopted: Option<i64>,
@@ -283,6 +285,7 @@ impl Workspace {
             unsaved: HashMap::new(),
             composer_shown: Cell::new(false),
             copied: None,
+            saved: None,
             about_edit: None,
             adopted: None,
             attempt: 0,

@@ -386,7 +386,7 @@ impl Workspace {
         let item = ui::menu_item("save-slide", "Скачать кадр", cx).child("Скачать кадр").on_click(
             cx.listener(move |view, _, _, cx| {
                 view.menu = None;
-                view.save_files(n, Some(i), cx);
+                view.save_files(n, Some(i), "download", cx);
                 cx.notify();
             }),
         );
