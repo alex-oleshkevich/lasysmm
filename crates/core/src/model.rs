@@ -196,6 +196,8 @@ pub struct Asked {
     pub question: String,
     pub tool: String,
     pub arguments: String,
+    /// Сервис и модель: у другой и цена другая.
+    pub model: String,
     pub is_agreed: bool,
 }
 

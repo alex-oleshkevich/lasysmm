@@ -54,9 +54,9 @@ impl LlmError {
         matches!(self, Self::NoModel | Self::Key | Self::Money | Self::Keychain(_))
     }
 
-    /// Заказ не приняли: денег он точно не стоил, и тот же самый можно отправить позже.
+    /// Заказ не приняли: денег он точно не стоил, и «Повторить» может отправить тот же самый.
     pub fn is_unsent(&self) -> bool {
-        matches!(self, Self::Key | Self::Money | Self::Rate | Self::Offline)
+        matches!(self, Self::Rate | Self::Offline)
     }
 
     fn is_passing(&self) -> bool {
@@ -119,6 +119,10 @@ impl Llm {
             .map_err(|error| LlmError::Keychain(error.to_string()))?
             .ok_or(LlmError::Key)?;
         Ok(Self { http: http(), base: model.service.clone(), key, model: model.id.clone() })
+    }
+
+    pub fn name(&self) -> String {
+        format!("{} {}", self.base, self.model)
     }
 
     /// Платный запрос повторяется сам, только если отказ точно ничего не стоил.

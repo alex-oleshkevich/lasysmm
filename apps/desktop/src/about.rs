@@ -195,7 +195,7 @@ impl Workspace {
         let message =
             Message::User { text: text.into(), marks: Vec::new(), version: None, files: Vec::new() };
         let started = hub.store.about_chat(client_id).and_then(|chat| {
-            hub.agents.send(chat, message, &hub.settings)?;
+            hub.agents.send(chat, message, None, &hub.settings)?;
             Ok(chat)
         });
         match started {

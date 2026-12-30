@@ -627,6 +627,9 @@ impl Workspace {
             return;
         }
         let hub = hub(cx).clone();
+        // Вопрос стоит в чате последним: выше по переписке его не видно.
+        let is_seen = self.scroll.max_offset().y + self.scroll.offset().y < px(40.0);
+        let shown = self.chat().and_then(|chat| chat.asked.clone()).filter(|_| is_seen);
         let sent = (|| -> anyhow::Result<i64> {
             let id = match (self.place, &self.client) {
                 (Place::Chat(id), _) => id,
@@ -645,7 +648,7 @@ impl Workspace {
                 version,
                 files: draft.files,
             };
-            hub.agents.send(id, message, &hub.settings)?;
+            hub.agents.send(id, message, shown.as_ref(), &hub.settings)?;
             hub.store.edit_chat(id, |chat| {
                 let parked = std::mem::take(&mut chat.draft.parked);
                 chat.draft = Draft { parked, ..Draft::default() };
@@ -750,7 +753,7 @@ impl Workspace {
             }
             let text = format!("Берём приём «{trick}»");
             let said = Message::User { text, marks: Vec::new(), version: None, files: Vec::new() };
-            if let Err(error) = hub.agents.send(id, said, &hub.settings) {
+            if let Err(error) = hub.agents.send(id, said, None, &hub.settings) {
                 self.notice = Some(error.to_string());
             }
         }
