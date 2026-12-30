@@ -15,11 +15,19 @@ use crate::hub::{edit_settings, hub};
 use crate::theme::{self, colors};
 use crate::ui;
 
+mod spend;
 mod welcome;
 
 pub use welcome::Welcomed;
 
 struct Opened(WindowHandle<Root>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Form,
+    Memory,
+    Spend,
+}
 
 impl gpui::Global for Opened {}
 
@@ -140,7 +148,8 @@ pub struct SettingsView {
     has_models_step: bool,
     has_key_form: bool,
     signing: Option<welcome::Signing>,
-    is_memory: bool,
+    page: Page,
+    spend: spend::View,
     adding: Option<Adding>,
     known: Vec<Known>,
     /// Сервис, про который спросили «Убрать?»: вместе с ним стирается ключ.
@@ -222,7 +231,12 @@ impl SettingsView {
         let mut changes = hub(cx).store.watch();
         cx.spawn_in(window, async move |view, cx| {
             while changes.changed().await.is_ok() {
-                let synced = view.update_in(cx, |view: &mut Self, window, cx| view.reread_memory(window, cx));
+                let synced = view.update_in(cx, |view: &mut Self, window, cx| {
+                    view.reread_memory(window, cx);
+                    if view.page == Page::Spend {
+                        view.refresh_spend(cx);
+                    }
+                });
                 if synced.is_err() {
                     return;
                 }
@@ -235,7 +249,8 @@ impl SettingsView {
             has_models_step: false,
             has_key_form: false,
             signing: None,
-            is_memory: false,
+            page: Page::Form,
+            spend: spend::View::now(),
             adding: None,
             known: Vec::new(),
             removing: None,
@@ -967,19 +982,30 @@ impl Render for SettingsView {
             return self.welcome_page(step, cx);
         }
         let c = colors(cx);
-        let tab = |is_memory: bool, label: &'static str, cx: &mut Context<Self>| {
-            ui::segment(label, label, self.is_memory == is_memory, cx).on_click(cx.listener(
-                move |view, _, _, cx| {
-                    view.is_memory = is_memory;
-                    cx.notify();
-                },
-            ))
+        let tab = |page: Page, label: &'static str, cx: &mut Context<Self>| {
+            ui::segment(label, label, self.page == page, cx).on_click(cx.listener(move |view, _, _, cx| {
+                view.page = page;
+                if page == Page::Spend {
+                    view.refresh_spend(cx);
+                }
+                cx.notify();
+            }))
         };
         let tabs = ui::segments(cx)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(tab(false, "Настройки", cx))
-            .child(tab(true, "Общая память", cx));
-        let body: AnyElement = if self.is_memory {
+            .child(tab(Page::Form, "Настройки", cx))
+            .child(tab(Page::Memory, "Общая память", cx))
+            .child(tab(Page::Spend, "Расходы", cx));
+        let body: AnyElement = if self.page == Page::Spend {
+            div()
+                .id("spend")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(28.0))
+                .child(self.spend_page(cx))
+                .into_any_element()
+        } else if self.page == Page::Memory {
             div()
                 .flex_1()
                 .min_h_0()

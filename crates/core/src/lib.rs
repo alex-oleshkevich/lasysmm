@@ -15,6 +15,7 @@ pub mod render;
 pub mod search;
 pub mod settings;
 pub mod skills;
+pub mod spend;
 pub mod store;
 pub mod texts;
 pub mod voice;

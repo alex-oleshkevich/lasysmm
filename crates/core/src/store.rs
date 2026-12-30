@@ -22,6 +22,7 @@ use crate::reel::{THUMBS_PER_SECOND, max_ms};
 use crate::release::new_id;
 use crate::render::MAX_SLIDES;
 use crate::search::MAX_PICTURES;
+use crate::spend::Entry;
 
 const NEW: &str = "new-";
 /// Превью, черновые сборки и служебные копии чатов. Агент туда не смотрит.
@@ -76,7 +77,8 @@ impl Store {
                  n INTEGER NOT NULL,
                  data TEXT NOT NULL,
                  PRIMARY KEY (chat_id, n)
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS spend (ref TEXT PRIMARY KEY, data TEXT NOT NULL);",
         )?;
         let store = Self {
             _lock: lock,
@@ -407,6 +409,29 @@ impl Store {
 
     pub fn say(&self, chat_id: i64, message: Message) -> Result<()> {
         self.edit_chat(chat_id, |chat| chat.messages.push(message))
+    }
+
+    /// Журнал платных запросов: удаление чата и клиента его не трогает.
+    pub fn record_spend(&self, reference: &str, entry: &Entry) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO spend (ref, data) VALUES (?1, ?2)
+             ON CONFLICT (ref) DO UPDATE SET data = json_set(spend.data, '$.usd', excluded.data ->> '$.usd')
+             WHERE excluded.data ->> '$.usd' IS NOT NULL",
+            params![reference, serde_json::to_string(entry)?],
+        )?;
+        self.touch();
+        Ok(())
+    }
+
+    pub fn spent(&self) -> Result<Vec<Entry>> {
+        let rows = list(&self.db(), "SELECT rowid, data FROM spend ORDER BY rowid", [])?;
+        Ok(rows.into_iter().map(|(_, entry)| entry).collect())
+    }
+
+    pub fn spent_on(&self, tag: &str) -> Result<Vec<Entry>> {
+        let sql = "SELECT rowid, data FROM spend WHERE data ->> '$.tag' = ?1";
+        let rows = list(&self.db(), sql, [tag])?;
+        Ok(rows.into_iter().map(|(_, entry)| entry).collect())
     }
 
     /// Пост, который ещё может выйти, без ведома человека не пропадает.

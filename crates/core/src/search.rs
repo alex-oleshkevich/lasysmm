@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::keys;
 use crate::llm::Llm;
 use crate::settings::{Search, Settings, address};
+use crate::spend::{Kind, Meter, cost};
 
 pub const MAX_PICTURES: usize = 10;
 const MAX_PAGE_BYTES: usize = 6 << 20;
@@ -80,15 +81,15 @@ fn is_echo(query: &str, address: &str) -> bool {
         || [host.as_str(), written].iter().any(|site| query_plain.contains(&plain(site)))
 }
 
-pub async fn find(settings: &Settings, query: &str) -> Result<Found> {
+pub async fn find(settings: &Settings, query: &str, meter: &Meter) -> Result<Found> {
     let Some(key) = key(settings.search) else {
         if !settings.has_usual_search() {
             bail!("поиск не подключён");
         }
-        let (text, cited) = Llm::of(settings.agent.as_ref())?.search(query).await?;
+        let (text, cited) = Llm::of(settings.agent.as_ref(), meter)?.search(query).await?;
         return Ok(retold(query, &text, cited));
     };
-    let hits = ask(settings.search, &key, query, false).await?;
+    let hits = ask(settings.search, &key, query, false, meter).await?;
     if hits.is_empty() {
         return Ok(Found { text: "Ничего не нашлось.".into(), links: Vec::new() });
     }
@@ -98,15 +99,16 @@ pub async fn find(settings: &Settings, query: &str) -> Result<Found> {
     Ok(Found { text, links })
 }
 
-pub async fn pictures(settings: &Settings, query: &str) -> Result<Vec<Picture>> {
+pub async fn pictures(settings: &Settings, query: &str, meter: &Meter) -> Result<Vec<Picture>> {
     let found: Vec<(String, Option<String>)> = match key(settings.search) {
         Some(key) => {
-            let hits = ask(settings.search, &key, query, true).await?;
+            let hits = ask(settings.search, &key, query, true, meter).await?;
             hits.into_iter().map(|hit| (hit.url, hit.picture)).collect()
         }
         None => {
             let found =
-                find(settings, &format!("{query}. Нужны страницы, на которых есть такие картинки")).await?;
+                find(settings, &format!("{query}. Нужны страницы, на которых есть такие картинки"), meter)
+                    .await?;
             if found.links.is_empty() {
                 bail!("поиск не дал адресов страниц, картинки взять неоткуда");
             }
@@ -123,7 +125,13 @@ pub async fn pictures(settings: &Settings, query: &str) -> Result<Vec<Picture>> 
     Ok(loaded.await.into_iter().flatten().collect())
 }
 
-async fn ask(search: Search, key: &str, query: &str, wants_pictures: bool) -> Result<Vec<Hit>> {
+async fn ask(
+    search: Search,
+    key: &str,
+    query: &str,
+    wants_pictures: bool,
+    meter: &Meter,
+) -> Result<Vec<Hit>> {
     let http = Client::builder().timeout(TIMEOUT).redirect(Policy::none()).build()?;
     let request = match search {
         Search::Usual | Search::Brave => {
@@ -142,14 +150,30 @@ async fn ask(search: Search, key: &str, query: &str, wants_pictures: bool) -> Re
                 "query": query, "type": "auto", "numResults": 12, "contents": { "highlights": true }
             })),
     };
-    let response = request.send().await.map_err(|_| anyhow!("поиск не отвечает"))?;
-    match response.status().as_u16() {
-        200..=299 => {}
-        401 | 403 => bail!("ключ поиска не подошёл"),
-        402 | 429 => bail!("у поиска кончились запросы"),
-        status => bail!("поиск ответил ошибкой {status}"),
+    let name = if search == Search::Exa { "Exa" } else { "Brave Search" };
+    let mut charge = meter.charge(Kind::Search, "", name);
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            if error.is_connect() {
+                charge.free();
+            }
+            bail!("поиск не отвечает");
+        }
+    };
+    let refused = match response.status().as_u16() {
+        200..=299 => None,
+        401 | 403 => Some("ключ поиска не подошёл".to_owned()),
+        402 | 429 => Some("у поиска кончились запросы".to_owned()),
+        status => Some(format!("поиск ответил ошибкой {status}")),
+    };
+    if let Some(refused) = refused {
+        charge.free();
+        bail!(refused);
     }
     let answer: Value = response.json().await.map_err(|_| anyhow!("поиск ответил непонятно"))?;
+    // Exa пишет цену в ответе, Brave не пишет.
+    charge.price(cost(&answer["costDollars"]["total"]));
     Ok(hits(search, wants_pictures, &answer))
 }
 
