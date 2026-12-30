@@ -379,7 +379,10 @@ impl Agents {
         let _ = watch.since.compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst);
         let since = watch.since.load(Ordering::SeqCst);
         let chats = store.chats()?;
-        if let Some(chat) = chats.iter().find(|chat| chat.learned.is_some()) {
+        // Клиент без папки остальных не задерживает: его выписки подождут её.
+        let is_waiting =
+            |chat: &&Chat| chat.learned.is_some() && store.check_client_dir(chat.client_id).is_ok();
+        if let Some(chat) = chats.iter().find(is_waiting) {
             if watch.held().is_empty() {
                 apply(store, chat)?;
             }
