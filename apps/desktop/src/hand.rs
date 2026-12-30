@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     AnyElement, Context, Div, Entity, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, RenderImage,
@@ -189,7 +190,16 @@ impl Workspace {
 
     /// Пока версия собирается, рамки стоят по новым местам, а не по прежним.
     pub fn hand_layers(&self) -> Option<Vec<Layer>> {
-        let scene = &self.working()?.scene;
+        // Прежняя сборка с повторными `id` даёт рамки, по которым кадры не различить.
+        let scene = match self.working() {
+            Some(working) => working.scene.clone(),
+            None => {
+                let built = self.scene().filter(|scene| !scene.is_video())?;
+                let mut fixed = built.clone();
+                fixed.part_ids();
+                (fixed != *built).then_some(fixed)?
+            }
+        };
         let slide = scene.slides.get(self.slide)?;
         let texts = slide.texts.iter().filter(|text| !text.text.trim().is_empty());
         Some(texts.map(|text| Layer { slide: self.slide as u32, ..layer_of(text, scene.format) }).collect())
@@ -245,12 +255,21 @@ impl Workspace {
         let (id, client, from) = (chat.id, chat.client_id, chat.version.unwrap_or(1));
         let store = hub(cx).store.clone();
         let dir = store.new_build(id);
-        let work = hand::assemble(store.clone(), client, scene.clone(), dir.clone());
         self.hand.turn += 1;
         let turn = self.hand.turn;
         self.hand.working.insert(id, Working { turn, from, scene });
         self.notice = None;
+        // Согласие выйти без прежней правки на новую не переходит.
+        self.is_closing = false;
+        self.close_warning = None;
         cx.spawn(async move |view, cx| {
+            // Удержанная стрелка не должна запускать сборку на каждый повтор.
+            cx.background_executor().timer(Duration::from_millis(150)).await;
+            let work = view.update(cx, |view, _| {
+                let latest = view.hand.working.get(&id).filter(|working| working.turn == turn)?;
+                Some(hand::assemble(store.clone(), client, latest.scene.clone(), dir.clone()))
+            });
+            let Ok(Some(work)) = work else { return };
             let built = work.await;
             let _ = view.update(cx, |view, cx| {
                 if view.hand.working.get(&id).is_none_or(|working| working.turn != turn) {
@@ -258,6 +277,8 @@ impl Workspace {
                     return;
                 }
                 view.hand.working.remove(&id);
+                view.is_closing = false;
+                view.close_warning = None;
                 let done = built
                     .map_err(anyhow::Error::from)
                     .and_then(|scene| scene)

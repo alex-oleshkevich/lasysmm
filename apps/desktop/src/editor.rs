@@ -663,6 +663,9 @@ impl Workspace {
     }
 
     pub fn reopen(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // Метка может увести на другой кадр: набранное и кадрирование остаются на своём.
+        self.finish_writing(cx);
+        self.hand.let_go();
         self.save_field(cx);
         if let Some(mark) = self.draft().marks.get(index).cloned() {
             self.slide = mark.slide.unwrap_or(0) as usize;

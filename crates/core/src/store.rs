@@ -1281,10 +1281,12 @@ fn can_make(scene: &Scene, name: &str) -> bool {
     }
 }
 
+/// Размер и отпечаток содержимого: время изменения редактор может и сохранить.
 fn stamp(file: &Path) -> (u64, u64) {
-    let Ok(meta) = file.symlink_metadata() else { return (0, 0) };
-    let changed = meta.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
-    (meta.len(), changed.map_or(0, |since| since.as_nanos() as u64))
+    let Ok(bytes) = fs::read(file) else { return (0, 0) };
+    let mut hasher = std::hash::DefaultHasher::new();
+    std::hash::Hasher::write(&mut hasher, &bytes);
+    (bytes.len() as u64, std::hash::Hasher::finish(&hasher))
 }
 
 fn is_untouched(dir: &Path, version: &Version) -> bool {
@@ -1295,7 +1297,8 @@ fn is_untouched(dir: &Path, version: &Version) -> bool {
             return true;
         }
         let at = version.files.iter().position(|file| name == file.as_str());
-        at.and_then(|at| version.stamps.get(at)).is_some_and(|was| *was == stamp(&entry.path()))
+        entry.file_type().is_ok_and(|kind| kind.is_file())
+            && at.and_then(|at| version.stamps.get(at)).is_some_and(|was| *was == stamp(&entry.path()))
     };
     is_real_dir(dir) && fs::read_dir(dir).is_ok_and(|mut entries| entries.all(is_ours))
 }

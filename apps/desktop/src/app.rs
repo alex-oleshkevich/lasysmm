@@ -768,6 +768,9 @@ impl Workspace {
     ) {
         self.composer.update(cx, |input, cx| input.focus(window, cx));
         let Place::Chat(id) = self.place else { return };
+        if !self.settle_hand(cx) {
+            return;
+        }
         let hub = hub(cx).clone();
         let taken = hub.store.edit_chat(id, |chat| match chat.messages.get_mut(message) {
             Some(Message::References { items, chosen }) => {
