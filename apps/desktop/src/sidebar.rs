@@ -170,6 +170,18 @@ impl Workspace {
                             view.go(Place::New, window, cx);
                         })),
                 )
+                .children(lists),
+        )
+        .child(
+            div()
+                .flex_none()
+                .px(px(12.0))
+                .py(px(10.0))
+                .border_t_1()
+                .border_color(c.line)
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
                 .child(
                     row("about", self.place == Place::About, cx)
                         .child(ui::icon("file", 18.0, c.ink))
@@ -182,7 +194,14 @@ impl Workspace {
                         .child("Библиотека")
                         .on_click(cx.listener(|view, _, window, cx| view.open_library(window, cx))),
                 )
-                .children(lists),
+                .child(
+                    row("client-settings", self.place == Place::ClientSettings, cx)
+                        .child(ui::icon("settings", 18.0, c.ink))
+                        .child("Настройки клиента")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.go(Place::ClientSettings, window, cx);
+                        })),
+                ),
         )
         .child(Edge::Side.handle())
         .into_any_element()

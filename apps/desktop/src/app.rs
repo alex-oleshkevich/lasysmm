@@ -21,6 +21,7 @@ use lasysmm_core::store::Store;
 use lasysmm_core::{media, render, search};
 
 use crate::about::AboutEdit;
+use crate::client_settings::Instructions;
 use crate::editor::Field;
 use crate::hub::{Hub, edit_settings, hub};
 use crate::library::Library;
@@ -63,6 +64,7 @@ pub enum Place {
     NewClient,
     About,
     Library,
+    ClientSettings,
     Chat(i64),
 }
 
@@ -145,6 +147,7 @@ pub struct Workspace {
     /// Что только что скачали: чат, версия и откуда, там это и видно.
     pub saved: Option<(i64, u32, Download)>,
     pub about_edit: Option<AboutEdit>,
+    pub instructions: Option<Instructions>,
     /// Клиент, заведённый под брошенный файл ещё до первого сообщения.
     pub adopted: Option<i64>,
     /// Какой по счёту новый клиент: файлы, приложенные к прежнему, в этот не попадут.
@@ -296,6 +299,7 @@ impl Workspace {
             copied: None,
             saved: None,
             about_edit: None,
+            instructions: None,
             adopted: None,
             attempt: 0,
             importing: Vec::new(),
@@ -452,10 +456,12 @@ impl Workspace {
     ) -> bool {
         let mut is_saved = true;
         match place {
-            Place::New | Place::NewClient | Place::About | Place::Library if fresh == 0 => {
+            Place::New | Place::NewClient | Place::About | Place::Library | Place::ClientSettings
+                if fresh == 0 =>
+            {
                 edit(&mut self.fresh)
             }
-            Place::New | Place::NewClient | Place::About | Place::Library => {
+            Place::New | Place::NewClient | Place::About | Place::Library | Place::ClientSettings => {
                 let saved = hub(cx).store.edit_client(fresh, |client| {
                     edit(&mut client.draft);
                     Client { id: fresh, ..client.clone() }
@@ -503,7 +509,8 @@ impl Workspace {
         self.save_field(cx);
         self.keep_text(cx);
         self.save_about(cx);
-        self.keep_release(cx)
+        let is_kept = self.keep_instructions(cx);
+        self.keep_release(cx) && is_kept
     }
 
     /// Правка не записалась — окно остаётся. Второй раз подряд закрывается и без неё: диск мог не вернуться.
@@ -568,6 +575,8 @@ impl Workspace {
             self.pick_client(client_id, cx);
         }
         self.reload(window, cx);
+        self.instructions =
+            (place == Place::ClientSettings).then(|| self.instructions_field(window, cx)).flatten();
         let text = self.draft().text.clone();
         self.composer.update(cx, |input, cx| {
             input.set_value(text, window, cx);
@@ -597,7 +606,7 @@ impl Workspace {
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Поля сообщения здесь не видно: сочетание клавиш отправило бы забытый черновик.
-        if self.place == Place::Library {
+        if matches!(self.place, Place::Library | Place::ClientSettings) {
             return;
         }
         self.notice = None;
@@ -925,7 +934,7 @@ impl Workspace {
         };
         let (place, fresh, attempt) = (self.place, self.fresh_key(), self.attempt);
         let key = self.draft_key();
-        if place != Place::Library {
+        if !matches!(place, Place::Library | Place::ClientSettings) {
             self.importing.push(key);
         }
         cx.spawn_in(window, async move |view, cx| {
@@ -1319,6 +1328,7 @@ impl Workspace {
             Place::New | Place::NewClient => self.new_chat(cx),
             Place::About => self.about_page(cx),
             Place::Library => self.library_page(window, cx),
+            Place::ClientSettings => self.client_settings_page(cx),
             Place::Chat(_) => self.wide_chat(cx),
         };
         row.child(self.steady("side", c.side, side))
