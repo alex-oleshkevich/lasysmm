@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
@@ -34,6 +35,8 @@ pub enum LlmError {
     /// Соединения не было: запрос точно ничего не стоил, его можно повторить.
     #[error("Нет связи с сервисом")]
     Offline,
+    #[error("Заказ отменён")]
+    Unwanted,
     #[error("Связь с сервисом оборвалась")]
     Network,
     #[error("Сервис не ответил вовремя")]
@@ -55,6 +58,11 @@ impl LlmError {
         matches!(self, Self::NoModel | Self::Key | Self::Money | Self::Keychain(_))
     }
 
+    /// Заказ не приняли: денег он точно не стоил, и «Повторить» может отправить тот же самый.
+    pub fn is_unsent(&self) -> bool {
+        matches!(self, Self::Rate | Self::Offline)
+    }
+
     fn is_passing(&self) -> bool {
         matches!(self, Self::Rate | Self::Offline | Self::Network | Self::Timeout | Self::Server(500..))
     }
@@ -66,6 +74,14 @@ impl From<reqwest::Error> for LlmError {
     }
 }
 
+/// Согласие на один заказ: тратится у самой отправки и возвращается, если сервис заказ не принял.
+pub trait Consent: Send + Sync {
+    fn take(&self) -> bool;
+    /// `false` — за это время человек передумал.
+    fn give_back(&self) -> bool;
+}
+
+#[derive(Clone)]
 pub struct Llm {
     http: Client,
     base: String,
@@ -74,6 +90,7 @@ pub struct Llm {
     /// Название модели и счётчик расходов; без счётчика только тесты.
     name: String,
     meter: Option<Meter>,
+    consent: Option<Arc<dyn Consent>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -139,11 +156,20 @@ impl Llm {
             model: model.id.clone(),
             name: model.name.clone(),
             meter: Some(meter.clone()),
+            consent: None,
         })
+    }
+
+    pub fn with_consent(&self, consent: impl Consent + 'static) -> Self {
+        Self { consent: Some(Arc::new(consent)), ..self.clone() }
     }
 
     fn charge(&self, kind: Kind) -> Charge {
         self.meter.as_ref().map_or_else(Charge::none, |meter| meter.charge(kind, &self.name, &self.base))
+    }
+
+    pub fn name(&self) -> String {
+        format!("{} {}", self.base, self.model)
     }
 
     /// Платный запрос повторяется сам, только если отказ точно ничего не стоил.
@@ -160,22 +186,27 @@ impl Llm {
     ) -> Result<(Response, Charge), LlmError> {
         let mut attempt = 1;
         loop {
+            let request = self.http.post(format!("{}/{path}", self.base)).bearer_auth(&self.key).json(body);
             // До отправки: остановленный на полпути запрос сервис мог уже выполнить.
             let charge = self.charge(kind);
-            let sent =
-                self.http.post(format!("{}/{path}", self.base)).bearer_auth(&self.key).json(body).send();
-            let (error, wait) = match timeout(MEDIA_LIMIT, sent).await {
+            // Последним перед отправкой: «нет», записанное раньше, заказ останавливает.
+            if self.consent.as_ref().is_some_and(|consent| !consent.take()) {
+                charge.free();
+                return Err(LlmError::Unwanted);
+            }
+            let (error, wait) = match timeout(MEDIA_LIMIT, request.send()).await {
                 Err(_) => return Err(LlmError::Timeout),
                 Ok(Ok(response)) if response.status().is_success() => return Ok((response, charge)),
+                // Тело не читаем: оно может задержаться, а согласие уже пора вернуть.
+                Ok(Ok(response)) if response.status() == StatusCode::TOO_MANY_REQUESTS => {
+                    charge.free();
+                    (LlmError::Rate, retry_after(&response))
+                }
                 Ok(Ok(response)) => {
-                    let wait = retry_after(&response);
                     if was_free(response.status()) {
                         charge.free();
                     }
-                    match refusal(response).await {
-                        LlmError::Rate => (LlmError::Rate, wait),
-                        error => return Err(error),
-                    }
+                    return Err(refusal(response).await);
                 }
                 Ok(Err(error)) if error.is_connect() => {
                     charge.free();
@@ -183,6 +214,9 @@ impl Llm {
                 }
                 Ok(Err(error)) => return Err(error.into()),
             };
+            if self.consent.as_ref().is_some_and(|consent| !consent.give_back()) {
+                return Err(LlmError::Unwanted);
+            }
             if attempt >= attempts {
                 return Err(error);
             }
@@ -393,7 +427,9 @@ impl Llm {
                 }
             }
         })
-        .await?;
+        .await
+        // Работа уже началась и могла быть оплачена, что бы ни говорила ошибка.
+        .map_err(|error| if error.is_unsent() { LlmError::Network } else { error })?;
         if sound.is_empty() || is_broken { Err(LlmError::Unreadable) } else { Ok(sound) }
     }
 }
@@ -715,6 +751,7 @@ mod tests {
             model: "model".into(),
             name: "model".into(),
             meter: None,
+            consent: None,
         };
         let serve = async {
             let mut asked = Vec::new();

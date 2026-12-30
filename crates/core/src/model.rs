@@ -159,6 +159,8 @@ pub struct Chat {
     pub foreign: usize,
     /// На столько первых сообщений человека агент уже ответил.
     pub answered: usize,
+    /// Платный заказ, о котором приложение спросило, или согласие на него, пока заказ не ушёл.
+    pub asked: Option<Asked>,
     /// Столько первых сообщений память уже разобрала.
     pub noted: usize,
     /// Когда в чате последний раз писали. Ноль — чат старше памяти, прошлое в нём не разбирается.
@@ -210,6 +212,21 @@ pub struct Draft {
     pub files: Vec<String>,
     /// Метки других версий: ждут, пока человек к ним вернётся.
     pub parked: Vec<(u32, Vec<Mark>)>,
+}
+
+/// Вызов инструмента целиком: после «да» уходит ровно то, о чём спросили.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Asked {
+    pub question: String,
+    pub tool: String,
+    pub arguments: String,
+    /// Сервис и модель: у другой и цена другая.
+    pub model: String,
+    /// Отпечаток исходных снимков: под тем же именем может оказаться другой.
+    pub sources: String,
+    /// Каким по счёту сообщением человек согласился: после следующего согласия уже нет.
+    pub agreed_at: Option<usize>,
 }
 
 impl Chat {
