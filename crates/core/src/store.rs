@@ -913,7 +913,7 @@ fn remove_made(dir: &Path) {
         let name = entry.file_name().to_string_lossy().into_owned();
         let is_slide = name
             .strip_suffix(".jpg")
-            .map(|name| name.strip_prefix('s').unwrap_or(name))
+            .map(|name| name.strip_prefix(['s', 't']).unwrap_or(name))
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
         let is_made =
             ["layers.json", "version.json", "video.mp4", "cover.jpg", "wave.json"].contains(&&*name);
@@ -1274,6 +1274,7 @@ mod tests {
 
         let [post, second] = ["Шарф- 1-2", "Другой"].map(|name| folder.join("posts").join(name));
         fs::write(post.join("v1/заметка.txt"), "x").unwrap();
+        fs::write(post.join("v1/t001.jpg"), "x").unwrap();
         fs::create_dir(post.join("v2")).unwrap();
         let build = store.new_build(chats[0]);
         fs::create_dir_all(&build).unwrap();
@@ -1289,7 +1290,7 @@ mod tests {
         }
         assert!(away.join("v1/1.jpg").exists() && away.join("chat.json").exists());
         assert!(post.join("v1/заметка.txt").exists() && post.join("v2").exists());
-        assert!(!post.join("v1/1.jpg").exists() && !post.join("v3").exists());
+        assert!(["v1/1.jpg", "v1/t001.jpg", "v3"].iter().all(|made| !post.join(made).exists()));
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
