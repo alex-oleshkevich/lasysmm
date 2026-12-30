@@ -556,6 +556,8 @@ impl Workspace {
             self.drop_adopted(cx);
         }
         self.close_warning = None;
+        // Согласие закрыться без правки живёт не дольше предупреждения.
+        self.is_closing = false;
         self.deleting = None;
         self.copied = None;
         self.is_caption_open = false;

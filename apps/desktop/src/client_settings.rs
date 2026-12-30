@@ -9,7 +9,8 @@ use crate::theme::colors;
 pub struct Instructions {
     client_id: i64,
     input: Entity<TextareaState>,
-    is_lost: bool,
+    /// Живёт здесь, а не в общем notice: тот стирают другие экраны.
+    error: Option<String>,
     _listen: Subscription,
 }
 
@@ -28,7 +29,7 @@ impl Workspace {
                 view.keep_instructions(cx);
             }
         });
-        Some(Instructions { client_id, input, is_lost: false, _listen: listen })
+        Some(Instructions { client_id, input, error: None, _listen: listen })
     }
 
     /// `false` — не записалось: уходить с экрана нельзя, набранное пропадёт.
@@ -44,8 +45,7 @@ impl Workspace {
         match saved {
             Ok(()) => {
                 // Запись снова работает: прежняя ошибка и согласие закрыться без правки больше не в силе.
-                if std::mem::take(&mut field.is_lost) {
-                    self.notice = None;
+                if field.error.take().is_some() {
                     self.close_warning = None;
                     self.is_closing = false;
                     cx.notify();
@@ -53,8 +53,7 @@ impl Workspace {
                 true
             }
             Err(error) => {
-                field.is_lost = true;
-                self.notice = Some(format!("Указания не сохранились: {error}"));
+                field.error = Some(format!("Указания не сохранились: {error}"));
                 cx.notify();
                 false
             }
@@ -80,7 +79,12 @@ impl Workspace {
             .child(div().text_color(c.dim).child(
                 "Добавляются после правил приложения и действуют во всех чатах этого клиента. Агент их не меняет.",
             ))
-            .children(self.notice.clone().map(|notice| div().text_color(c.bad).child(notice)));
+            .children(
+                self.instructions
+                    .as_ref()
+                    .and_then(|field| field.error.clone())
+                    .map(|error| div().text_color(c.bad).child(error)),
+            );
         div()
             .id("client-settings")
             .flex_1()
