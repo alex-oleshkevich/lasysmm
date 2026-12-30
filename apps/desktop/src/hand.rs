@@ -990,8 +990,12 @@ impl Workspace {
         };
         let bar = ui::menu(cx)
             .flex_row()
+            .flex_wrap()
+            .justify_center()
             .items_center()
-            .gap(px(18.0))
+            .gap_x(px(18.0))
+            .gap_y(px(6.0))
+            .min_w_0()
             .px(px(14.0))
             .shadow_md()
             .text_size(px(13.0))
@@ -1004,7 +1008,17 @@ impl Workspace {
                 ui::outlined("crop-done", "Готово", cx)
                     .on_click(cx.listener(|view, _, _, cx| view.finish_crop(cx))),
             );
-        Some(div().absolute().left_0().right_0().bottom(px(bottom + 46.0)).flex().justify_center().child(bar))
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(bottom + 46.0))
+                .px(px(8.0))
+                .flex()
+                .justify_center()
+                .child(bar),
+        )
     }
 
     fn writing_box(
