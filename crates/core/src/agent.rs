@@ -20,11 +20,11 @@ use crate::RUNTIME;
 use crate::llm::{Call, Consent, Llm, LlmError, Reply, audio_part, image_part};
 use crate::memory::{SECTION, Watch};
 use crate::model::{
-    Asked, Chat, ChatKind, Client, Clip, Fix, Format, Idea, Line, Mark, Message, Part, Reference, Scene,
-    Status, Topic, Version,
+    Asked, Chat, ChatKind, Client, Clip, Draft, Fix, Format, Idea, Line, Mark, Message, Part, Reference,
+    Scene, Status, Topic, Version,
 };
 use crate::release::Server;
-use crate::settings::{ImageKind, Settings};
+use crate::settings::{ImageKind, Model, Settings};
 use crate::spend::Meter;
 use crate::store::{Store, write_whole};
 use crate::{about, dates, hand, library, media, prompt, render, search, skills, texts};
@@ -119,6 +119,8 @@ pub struct Agents {
     running: Mutex<HashMap<i64, Running>>,
     runs: Mutex<u64>,
     preparing: Mutex<HashSet<i64>>,
+    /// Настройки последнего запуска: пока агент работал, их могли поменять.
+    settings: Mutex<Settings>,
     watch: Watch,
     /// Имя клиента и что поменялось в документе о нём.
     on_update: fn(&str, &str),
@@ -131,6 +133,7 @@ impl Agents {
             running: Mutex::default(),
             runs: Mutex::default(),
             preparing: Mutex::default(),
+            settings: Mutex::default(),
             watch: Watch::default(),
             on_update,
         })
@@ -147,7 +150,7 @@ impl Agents {
     /// То же, что `send`, но слова написало приложение: в память они не идут.
     pub fn send_auto(self: &Arc<Self>, chat_id: i64, message: Message, settings: &Settings) -> Result<()> {
         self.store.edit_chat(chat_id, |chat| chat.auto.push(message.clone()))?;
-        self.send(chat_id, message, None, settings)
+        self.put(chat_id, message, None, false, settings)
     }
 
     fn running(&self) -> MutexGuard<'_, HashMap<i64, Running>> {
@@ -158,13 +161,24 @@ impl Agents {
         self.running().get(&chat_id).map(|running| running.live.clone())
     }
 
-    /// Сообщение ложится в чат сразу. Если агент уже работает, он прочтёт его на следующем шаге.
+    /// Сообщение ложится в чат сразу и уходит из черновика. Если агент уже работает, он прочтёт его на следующем шаге.
     /// `shown` — вопрос о заказе, который человек видел, когда отвечал.
     pub fn send(
         self: &Arc<Self>,
         chat_id: i64,
         message: Message,
         shown: Option<&Asked>,
+        settings: &Settings,
+    ) -> Result<()> {
+        self.put(chat_id, message, shown, true, settings)
+    }
+
+    fn put(
+        self: &Arc<Self>,
+        chat_id: i64,
+        message: Message,
+        shown: Option<&Asked>,
+        is_typed: bool,
         settings: &Settings,
     ) -> Result<()> {
         self.store.edit_chat(chat_id, |chat| {
@@ -176,6 +190,10 @@ impl Agents {
                 chat.title = letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
             }
             chat.stamp();
+            if is_typed {
+                let Draft { parked, models, .. } = std::mem::take(&mut chat.draft);
+                chat.draft = Draft { parked, models, ..Draft::default() };
+            }
             let is_refused = hear(chat, &message, shown);
             chat.messages.push(message);
             if is_refused {
@@ -186,6 +204,7 @@ impl Agents {
     }
 
     pub fn start(self: &Arc<Self>, chat_id: i64, settings: &Settings) -> Result<()> {
+        *media::lock(&self.settings) = settings.clone();
         let run = {
             let mut running = self.running();
             if running.contains_key(&chat_id) {
@@ -198,14 +217,16 @@ impl Agents {
             running.insert(chat_id, Running { live, updated: Vec::new(), abort: None, run: *runs });
             *runs
         };
-        self.store.edit_chat(chat_id, |chat| {
+        let chosen = self.store.edit_chat(chat_id, |chat| {
             chat.busy = true;
             chat.drop_messages(|message| matches!(message, Message::Failure { .. }));
+            chat.draft.models.clone()
         })?;
         let work = Work {
             agents: self.clone(),
             store: self.store.clone(),
-            settings: settings.clone(),
+            settings: settings.with(&chosen),
+            common_video: settings.video.clone(),
             chat_id,
             run,
             shown: Mutex::default(),
@@ -220,11 +241,12 @@ impl Agents {
         let task = RUNTIME.spawn(async move {
             let outcome = work.run().await;
             let (is_recon, has_late) = work.finish(outcome);
+            let common = media::lock(&work.agents.settings).clone();
             if is_recon {
-                work.agents.prepare_topics(&work.settings);
+                work.agents.prepare_topics(&common);
             }
             // Человек написал, когда ответ уже был готов: это новый ход.
-            if has_late && let Err(error) = work.agents.start(chat_id, &work.settings) {
+            if has_late && let Err(error) = work.agents.start(chat_id, &common) {
                 tracing::warn!(error = format!("{error:#}"), "поздние сообщения");
             }
         });
@@ -655,6 +677,8 @@ struct Work {
     agents: Arc<Agents>,
     store: Arc<Store>,
     settings: Settings,
+    /// Без выбора в чате: по ней ищут заказ прежнего выпуска.
+    common_video: Option<Model>,
     chat_id: i64,
     run: u64,
     /// Карточки этой работы: встают в чат после текста ответа.
@@ -1968,7 +1992,14 @@ impl Work {
         if asked.kind == ImageKind::Edit && asked.references.is_empty() {
             return Err(anyhow!("для edit нужен исходный снимок в references").into());
         }
-        let llm = Llm::of(self.settings.image_model(asked.kind), &self.meter()).map_err(|error| match error {
+        let model = self.settings.image_model(asked.kind, !asked.references.is_empty());
+        if model.is_none() && self.settings.is_images_blind {
+            return Err(anyhow!(
+                "модель картинок, выбранная в этом чате, не принимает фото: скажи человеку, что под сообщением можно выбрать другую"
+            )
+            .into());
+        }
+        let llm = Llm::of(model, &self.meter()).map_err(|error| match error {
             LlmError::NoModel => Failed::Tool(anyhow!(
                 "модель для картинок не выбрана: скажи человеку, что её можно выбрать в настройках, и обойдись его снимками, образец вместо картинки не бери"
             )),
@@ -2050,12 +2081,22 @@ impl Work {
         let ordered = llm.order_video(&asked.prompt, first_frame.as_deref(), asked.seconds);
         let Some(id) = self.paid(&ask, ordered).await? else { return Ok(Err(ask)) };
         let id = id.map_err(refused)?;
-        self.remember_made(format!("{ORDERED} «{id}»{order}"))?;
+        self.store.edit_chat(self.chat_id, |chat| {
+            chat.made.push(format!("{ORDERED} «{id}»{order}"));
+            chat.video_by = self.settings.video.clone();
+        })?;
         Ok(Ok(id))
     }
 
     async fn make_video(&self, call: &Call, asked: AskedVideo) -> Result<Done, Failed> {
-        let llm = match Llm::of(self.settings.video.as_ref(), &self.meter()) {
+        let chat = self.store.chat(self.chat_id)?;
+        // Начатый заказ знает только тот сервис, что его принял. Прежний выпуск брал его из общих настроек.
+        let by = if has_open_order(&chat) {
+            chat.video_by.or_else(|| self.common_video.clone())
+        } else {
+            self.settings.video.clone()
+        };
+        let llm = match Llm::of(by.as_ref(), &self.meter()) {
             Err(LlmError::NoModel) => {
                 self.offer("Видео снимает отдельная модель, её можно выбрать.", Fix::Settings);
                 return Err(anyhow!(
@@ -2091,19 +2132,24 @@ impl Work {
                     }
                 };
                 let ordered = format!("{ORDERED} «{id}»{order}");
-                let forget =
-                    || self.store.edit_chat(self.chat_id, |chat| chat.made.retain(|made| *made != ordered));
+                // Заказ закрывается одной записью: иначе после сбоя он висел бы открытым и не пускал следующие.
+                let close = |outcome: Option<String>| {
+                    self.store.edit_chat(self.chat_id, |chat| {
+                        chat.made.retain(|made| *made != ordered);
+                        chat.made.extend(outcome);
+                        chat.video_by = None;
+                    })
+                };
                 let made = match llm.video(&id).await {
                     Err(error @ LlmError::Refused(_)) => {
-                        forget()?;
+                        close(None)?;
                         return Err(refused(error));
                     }
                     made => made?,
                 };
                 let name = self.store.save_file(client_id, &format!("{}.mp4", asked.name), &made)?;
-                self.remember_made(format!("видео «{name}»{order}"))?;
+                close(Some(format!("видео «{name}»{order}")))?;
                 self.describe_made(&name, &asked.about, &asked.prompt);
-                forget()?;
                 name
             }
         };
@@ -2136,6 +2182,10 @@ fn order_of(call: &Call, llm: &Llm, question: &str, sources: &[Vec<u8>]) -> Aske
         sources: print_of(sources),
         agreed_at: None,
     }
+}
+
+fn has_open_order(chat: &Chat) -> bool {
+    chat.made.iter().any(|made| made.starts_with(ORDERED))
 }
 
 fn find_made(made: &[String], kind: &str, is_same: impl Fn(&str) -> bool) -> Option<String> {
@@ -2726,13 +2776,18 @@ mod tests {
                 let chunk = json!({ "choices": [{ "delta": delta, "finish_reason": "stop" }] });
                 return (200, format!("data: {chunk}\n\ndata: [DONE]\n\n"));
             }
+            if body.is_null() {
+                self.orders.push(path.into());
+                let job = json!({ "status": "failed", "error": "не вышло" }).to_string();
+                return if self.troubles.is_empty() { (200, job) } else { self.troubles.remove(0) };
+            }
             let said = if is_music { &body["messages"][0]["content"] } else { &body["prompt"] };
             self.orders.push(said.as_str().unwrap_or_default().into());
             if !self.troubles.is_empty() {
                 return self.troubles.remove(0);
             }
             let jpeg = render::jpeg(&image::RgbImage::new(8, 8), 90).unwrap();
-            (200, json!({ "data": [{ "b64_json": BASE64_STANDARD.encode(jpeg) }] }).to_string())
+            (200, json!({ "id": "v1", "data": [{ "b64_json": BASE64_STANDARD.encode(jpeg) }] }).to_string())
         }
     }
 
@@ -2743,6 +2798,7 @@ mod tests {
                 peer.read_buf(&mut request).await.unwrap();
                 let text = String::from_utf8_lossy(&request);
                 let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                let body = if head.starts_with("GET") { "null" } else { body };
                 if let Ok(body) = serde_json::from_str::<Value>(body) {
                     break (head.split(' ').nth(1).unwrap().to_owned(), body);
                 }
@@ -2823,14 +2879,18 @@ mod tests {
         tokio::spawn(serve(server, service.clone()));
         let open = || Agents::new(Arc::new(Store::open(root.join("data")).unwrap()), |_, _| {});
         let mut agents = open();
-        fs::write(root.join("keys.json"), json!({ &url: "test-key" }).to_string()).unwrap();
+        fs::write(
+            root.join("keys.json"),
+            json!({ &url: "test-key", format!("{url}/b"): "test-key" }).to_string(),
+        )
+        .unwrap();
         // SAFETY: эту переменную читает только `keys`, другие проверки ключей не касаются.
         unsafe { std::env::set_var("LASYSMM_KEYS_FILE", root.join("keys.json")) };
         let client = add_client(&agents.store, "Петля", &root.join("Петля")).unwrap();
         let jpeg = render::jpeg(&image::RgbImage::new(8, 8), 90).unwrap();
         agents.store.save_file(client, "а.jpg", &jpeg).unwrap();
         let chat = agents.store.add_chat(client, ChatKind::Post, "").unwrap();
-        let model = Some(crate::settings::Model { service: url, ..Default::default() });
+        let model = Some(Model { service: url, ..Default::default() });
         let settings = Settings {
             agent: model.clone(),
             images: model.clone(),
@@ -2919,7 +2979,7 @@ mod tests {
         // Заказ не приняли: «Повторить» отправляет его по тому же «да», но не другой модели.
         let busy = || vec![(429, "{}".to_owned()); 4];
         let mut other = settings.clone();
-        other.images = Some(crate::settings::Model { id: "другая".into(), ..other.images.unwrap() });
+        other.images = Some(Model { id: "другая".into(), ..other.images.unwrap() });
         for (settings, text, ordered) in
             [(&settings, "Понял.", "e e e e e"), (&other, texts::IMAGE_QUESTION, "e e e e")]
         {
@@ -3056,6 +3116,35 @@ mod tests {
         let late = messages.iter().rposition(|message| matches!(message, Message::User { .. })).unwrap();
         assert_eq!(messages[late..].iter().filter(is_question).count(), 1);
         assert_eq!(messages[late - 2..late].iter().filter(is_question).count(), 0);
+
+        // Видео заказано, а модель в чате сменили: забираем у того, кто взял деньги. Так и с заказом прежнего выпуска.
+        let model = settings.video.clone().unwrap();
+        let dear = Model { service: format!("{}/b", model.service), ..model };
+        let mut both = settings.clone();
+        both.services.push(crate::settings::Service { url: dear.service.clone(), ..Default::default() });
+        for is_old in [false, true] {
+            media::lock(&service).orders.clear();
+            let film = wants(&[("make_video", "v")]);
+            is(
+                ask(&agents, &both, Some("ещё"), std::slice::from_ref(&film)).await,
+                texts::VIDEO_QUESTION,
+                "",
+            );
+            media::lock(&service).troubles =
+                vec![(200, json!({ "id": "v1" }).to_string()), (401, "{}".into())];
+            is(ask(&agents, &both, Some("да"), &[]).await, "ошибка", "v /videos/v1");
+            let choose = |chat: &mut Chat| {
+                chat.draft.models.video = Some(dear.clone());
+                if is_old {
+                    chat.video_by = None;
+                }
+            };
+            agents.store.edit_chat(chat, choose).unwrap();
+            is(ask(&agents, &both, None, &[film]).await, "Понял.", "v /videos/v1 /videos/v1");
+            let left = agents.store.edit_chat(chat, |chat| std::mem::take(&mut chat.draft.models)).unwrap();
+            assert_eq!(left.video, Some(dear.clone()));
+            assert!(!has_open_order(&agents.store.chat(chat).unwrap()));
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }

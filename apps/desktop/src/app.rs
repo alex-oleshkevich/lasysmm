@@ -28,11 +28,12 @@ use crate::editor::Field;
 use crate::hand::Hand;
 use crate::hub::{Hub, edit_settings, hub};
 use crate::library::Library;
+use crate::models::Catalog;
 use crate::player::PlayerView;
 use crate::release::Download;
 use crate::release::{Login, ReleaseForm};
 use crate::schedule::Schedule;
-use crate::settings::{SettingsView, Welcomed};
+use crate::settings::{SettingsView, Use, Welcomed};
 use crate::theme::{self, colors};
 use crate::timeline::{Pull, Track};
 use crate::ui;
@@ -88,6 +89,8 @@ pub enum Menu {
     Slide(u32, usize, gpui::Point<gpui::Pixels>),
     Day,
     Time,
+    /// Модели чата, открытая вкладка.
+    Models(Use),
     /// Разбор расходов чата.
     Price,
 }
@@ -190,6 +193,7 @@ pub struct Workspace {
     turns: usize,
     pub shift: f32,
     pub library: Library,
+    pub catalog: Catalog,
     pub focus: FocusHandle,
     welcome: Option<Entity<SettingsView>>,
     said: Option<(usize, usize)>,
@@ -343,6 +347,7 @@ impl Workspace {
             turns: 0,
             shift: 0.0,
             library: Library::new(window, cx),
+            catalog: Catalog::new(window, cx),
             focus: cx.focus_handle(),
             welcome: None,
             said: Some((0, 0)),
@@ -368,6 +373,7 @@ impl Workspace {
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hub = hub(cx).clone();
+        self.catalog.known.retain(|known| hub.settings.services.contains(&known.service));
         self.clients = hub.store.clients().unwrap_or_default();
         let before = std::mem::replace(&mut self.chats, hub.store.chats().unwrap_or_default());
         if self.tab == Tab::Schedule {
@@ -647,6 +653,9 @@ impl Workspace {
         if matches!(self.place, Place::Library | Place::ClientSettings) {
             return;
         }
+        if matches!(self.menu, Some(Menu::Models(_))) {
+            self.close_models(window, cx);
+        }
         // «Да», набранное до вопроса, могло уйти, едва он появился: так быстро его не прочитать.
         let is_long = |since: Instant| since.elapsed() > Duration::from_millis(500);
         let painted = self
@@ -694,6 +703,10 @@ impl Workspace {
                     hub.store.about_chat(id)?
                 }
             };
+            // Агент начинает сразу: выбор из нового чата должен лежать в нём раньше.
+            if !matches!(self.place, Place::Chat(_)) {
+                hub.store.edit_chat(id, |chat| chat.draft.models = draft.models)?;
+            }
             let version = hub.store.chat(id)?.version;
             let message = Message::User {
                 text: draft.text.trim().into(),
@@ -702,10 +715,6 @@ impl Workspace {
                 files: draft.files,
             };
             hub.agents.send(id, message, painted.as_ref().map(|(_, asked, _)| asked), &hub.settings)?;
-            hub.store.edit_chat(id, |chat| {
-                let parked = std::mem::take(&mut chat.draft.parked);
-                chat.draft = Draft { parked, ..Draft::default() };
-            })?;
             self.adopted = None;
             self.folder = None;
             Ok(id)
@@ -1131,6 +1140,9 @@ impl Workspace {
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.menu, Some(Menu::Models(_))) {
+            return self.close_models(window, cx);
+        }
         if self.is_recording() {
             return self.cancel_voice(cx);
         }

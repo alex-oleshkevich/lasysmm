@@ -64,7 +64,7 @@ impl Workspace {
                             .font_weight(FontWeight::BOLD)
                             .child(div().min_w_0().child(ui::text(title))),
                     )
-                    .child(self.composer(56.0, cx))
+                    .child(self.composer(true, cx))
                     .child(div().mt(px(18.0)).children(topics)),
             )
             .into_any_element()
@@ -135,7 +135,7 @@ impl Workspace {
                     .max_w(px(WIDE + 48.0))
                     .px(px(24.0))
                     .pb(px(20.0))
-                    .child(self.composer(48.0, cx)),
+                    .child(self.composer(false, cx)),
             )
             .into_any_element()
     }
@@ -149,7 +149,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(self.messages(false, cx))
-            .child(div().px(px(16.0)).pb(px(16.0)).child(self.composer(48.0, cx)))
+            .child(div().px(px(16.0)).pb(px(16.0)).child(self.composer(false, cx)))
             .child(Edge::Chat.handle())
             .into_any_element()
     }
@@ -703,7 +703,7 @@ impl Workspace {
             .children(files.iter().filter_map(|name| ui::tile(client_id, name, size, store, cx)))
     }
 
-    pub fn composer(&self, height: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub fn composer(&self, is_new: bool, cx: &mut Context<Self>) -> AnyElement {
         self.composer_shown.set(true);
         let c = colors(cx);
         let draft = self.draft();
@@ -759,7 +759,9 @@ impl Workspace {
             .children(self.voice_trouble(cx))
             .child(
                 div()
-                    .rounded(px(if height > 50.0 { 16.0 } else { 12.0 }))
+                    .relative()
+                    .children(self.model_menu(is_new, cx))
+                    .rounded(px(16.0))
                     .border_1()
                     .border_color(c.border)
                     .bg(c.paper)
@@ -778,28 +780,28 @@ impl Workspace {
                     })
                     .children(files)
                     .child(
+                        div().px(px(4.0)).pt(px(5.0)).child(
+                            Textarea::new(&self.composer)
+                                .aria_label("Сообщение")
+                                .appearance(false)
+                                .text_size(px(14.0))
+                                .line_height(px(20.0)),
+                        ),
+                    )
+                    .child(
                         div()
-                            .min_h(px(height - 2.0))
-                            .px(px(if height > 50.0 { 12.0 } else { 8.0 }))
-                            .when(has_marks, |line| line.pr(px(6.0)))
-                            .py(px(6.0))
+                            .px(px(8.0))
+                            .pb(px(8.0))
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(4.0))
                             .child(
                                 ui::icon_button("add-files", "plus", "Добавить файлы", cx)
+                                    .size(px(32.0))
                                     .on_click(cx.listener(|view, _, window, cx| view.ask_files(window, cx))),
                             )
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Textarea::new(&self.composer)
-                                        .aria_label("Сообщение")
-                                        .appearance(false)
-                                        .ml(px(-6.0))
-                                        .text_size(px(14.0))
-                                        .line_height(px(20.0)),
-                                ),
-                            )
+                            .child(self.model_button(cx))
+                            .child(div().flex_1())
                             .child(self.voice_buttons(cx))
                             .child(button),
                     ),

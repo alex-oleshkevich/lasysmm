@@ -16,6 +16,9 @@ pub struct Settings {
     pub images: Option<Model>,
     /// Вида здесь нет — рисует общая модель для картинок.
     pub images_by: BTreeMap<ImageKind, Model>,
+    /// Модель картинок выбрана в чате и фото не принимает.
+    #[serde(skip)]
+    pub is_images_blind: bool,
     pub video: Option<Model>,
     pub music: Option<Model>,
     /// Разбирает надиктованное.
@@ -46,6 +49,18 @@ pub struct Model {
     pub service: String,
     pub id: String,
     pub name: String,
+}
+
+/// Модели, выбранные в чате. Пусто — как в настройках.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Models {
+    pub agent: Option<Model>,
+    pub images: Option<Model>,
+    /// Та же, что для картинок, если она принимает фото.
+    pub edit: Option<Model>,
+    pub video: Option<Model>,
+    pub music: Option<Model>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -110,8 +125,34 @@ pub fn openrouter() -> String {
 }
 
 impl Settings {
-    pub fn image_model(&self, kind: ImageKind) -> Option<&Model> {
+    pub fn image_model(&self, kind: ImageKind, has_photos: bool) -> Option<&Model> {
+        if self.is_images_blind && (has_photos || kind == ImageKind::Edit) {
+            return self.images_by.get(&ImageKind::Edit);
+        }
         self.images_by.get(&kind).or(self.images.as_ref())
+    }
+
+    /// Настройки для одного чата. Модель убранного сервиса не в счёт.
+    pub fn with(&self, chosen: &Models) -> Self {
+        let own = |model: &Option<Model>| {
+            model.clone().filter(|model| self.services.iter().any(|service| service.url == model.service))
+        };
+        let mut settings = self.clone();
+        settings.agent = own(&chosen.agent).or(settings.agent);
+        settings.video = own(&chosen.video).or(settings.video);
+        settings.music = own(&chosen.music).or(settings.music);
+        if let Some(images) = own(&chosen.images) {
+            settings.is_images_blind = chosen.edit.is_none();
+            // Та же модель могла стоять и в настройках: фото она не примет и оттуда.
+            let edit = own(&chosen.edit).or_else(|| {
+                self.image_model(ImageKind::Edit, true)
+                    .filter(|model| (&model.service, &model.id) != (&images.service, &images.id))
+                    .cloned()
+            });
+            settings.images = Some(images);
+            settings.images_by = edit.map(|model| (ImageKind::Edit, model)).into_iter().collect();
+        }
+        settings
     }
 
     /// Обычный поиск умеет только OpenRouter: другой сервис может молча его не выполнить, и модель сочинит ответ.
@@ -159,7 +200,7 @@ fn is_local(host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImageKind, Model, Settings, service_url};
+    use super::{ImageKind, Model, Models, Service, Settings, service_url};
 
     #[test]
     fn an_image_kind_without_its_own_model_uses_the_common_one() {
@@ -168,8 +209,39 @@ mod tests {
         settings.images_by.insert(ImageKind::Edit, model("editor"));
         let saved = serde_json::to_vec(&settings).unwrap();
         let settings: Settings = serde_json::from_slice(&saved).unwrap();
-        assert_eq!(settings.image_model(ImageKind::Edit).unwrap().id, "editor");
-        assert_eq!(settings.image_model(ImageKind::Art).unwrap().id, "common");
+        assert_eq!(settings.image_model(ImageKind::Edit, false).unwrap().id, "editor");
+        assert_eq!(settings.image_model(ImageKind::Art, false).unwrap().id, "common");
+    }
+
+    #[test]
+    fn a_choice_in_a_chat_covers_the_settings_only_where_it_can_work() {
+        let model = |service: &str, id: &str| {
+            Some(Model { service: service.into(), id: id.into(), ..Model::default() })
+        };
+        let mut settings = Settings {
+            services: vec![Service { url: "here".into(), ..Service::default() }],
+            agent: model("here", "agent"),
+            images: model("here", "common"),
+            video: model("here", "video"),
+            ..Settings::default()
+        };
+        settings.images_by.extend(model("here", "poster").map(|model| (ImageKind::Poster, model)));
+        settings.images_by.extend(model("here", "editor").map(|model| (ImageKind::Edit, model)));
+        assert_eq!(settings.with(&Models::default()), settings);
+
+        let mut chosen =
+            Models { images: model("here", "new"), video: model("gone", "dear"), ..Models::default() };
+        let mixed = settings.with(&chosen);
+        assert_eq!((&mixed.agent, &mixed.video), (&settings.agent, &settings.video));
+        assert_eq!(mixed.image_model(ImageKind::Poster, false).unwrap().id, "new");
+        assert_eq!(mixed.image_model(ImageKind::Poster, true).unwrap().id, "editor");
+        assert_eq!(mixed.image_model(ImageKind::Edit, true).unwrap().id, "editor");
+        let bare = Settings { images: None, images_by: Default::default(), ..settings.clone() };
+        assert_eq!(bare.with(&chosen).image_model(ImageKind::Photo, true), None);
+        let same = Settings { images: chosen.images.clone(), ..bare };
+        assert_eq!(same.with(&chosen).image_model(ImageKind::Edit, true), None);
+        chosen.edit = chosen.images.clone();
+        assert_eq!(settings.with(&chosen).image_model(ImageKind::Edit, true).unwrap().id, "new");
     }
 
     #[test]

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::settings::{Model, Models};
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Client {
@@ -190,6 +192,8 @@ pub struct Chat {
     pub sent: Option<Kit>,
     /// Платная работа, после которой ответа ещё не было. При повторе она не заказывается заново.
     pub made: Vec<String>,
+    /// Кому заказано видео, которое ещё не забрали: модель в чате уже могли сменить.
+    pub video_by: Option<Model>,
     /// Адреса из поиска и с прочитанных страниц: их агент может открыть и позже.
     pub seen: Vec<String>,
     pub comment_status: CommentStatus,
@@ -212,6 +216,8 @@ pub struct Draft {
     pub files: Vec<String>,
     /// Метки других версий: ждут, пока человек к ним вернётся.
     pub parked: Vec<(u32, Vec<Mark>)>,
+    /// Остаётся и после отправки.
+    pub models: Models,
 }
 
 /// Вызов инструмента целиком: после «да» уходит ровно то, о чём спросили.

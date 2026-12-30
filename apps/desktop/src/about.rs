@@ -318,7 +318,7 @@ impl Workspace {
                             .font_weight(FontWeight::BOLD)
                             .child(ui::text("Кого ведём?")),
                     )
-                    .child(self.composer(56.0, cx))
+                    .child(self.composer(true, cx))
                     .child(
                         div()
                             .mt(px(12.0))
