@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct Client {
     pub id: i64,
-    /// Вся работа по клиенту: файлы человека, about.md, а в `.lasysmm` — чаты и версии.
+    /// Вся работа по клиенту: файлы человека, about.md, готовые посты, а в `.lasysmm` — служебное.
     pub folder: std::path::PathBuf,
     pub name: String,
     pub color: u32,
@@ -135,6 +135,8 @@ pub struct Chat {
     pub client_id: i64,
     pub kind: ChatKind,
     pub title: String,
+    /// Имя папки в `posts`. Пусто, пока у чата нет готовой версии.
+    pub folder: String,
     pub messages: Vec<Message>,
     /// Столько первых сообщений пришло вместе с папкой: просьбами человека они не считаются.
     pub foreign: usize,
