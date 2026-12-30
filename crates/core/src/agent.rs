@@ -241,8 +241,10 @@ async fn topics(store: &Store, settings: &Settings, client: Client) -> Result<Ve
         let reply = llm.chat(&messages, &tools, |_| {}).await?;
         if let Some(call) = reply.calls.iter().find(|call| call.name == "topics") {
             let asked: Asked = arguments(call)?;
-            let is_new = |topic: &Topic| !client.rejected_topics.contains(&topic.title);
-            return Ok(asked.topics.into_iter().filter(is_new).take(4).collect());
+            let is_good = |topic: &Topic| {
+                !client.rejected_topics.contains(&topic.title) && !search::names_any_site(&topic.title)
+            };
+            return Ok(asked.topics.into_iter().filter(is_good).take(4).collect());
         }
         if reply.calls.is_empty() {
             bail!("модель не отдала темы");
@@ -874,6 +876,9 @@ impl Work {
                     return Err(
                         anyhow!("референса «{}» нет, бери имена из find_references", lost.file).into()
                     );
+                }
+                if items.iter().any(|item| search::names_any_site(&item.trick)) {
+                    return Err(anyhow!("в названии приёма не может быть сайта, назови приём словами").into());
                 }
                 self.show(Message::References { items: items.into_iter().take(6).collect(), chosen: None });
                 Ok(Done::Over(say))
