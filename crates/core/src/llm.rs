@@ -35,6 +35,8 @@ pub enum LlmError {
     /// Соединения не было: запрос точно ничего не стоил, его можно повторить.
     #[error("Нет связи с сервисом")]
     Offline,
+    #[error("Заказ отменён")]
+    Unwanted,
     #[error("Связь с сервисом оборвалась")]
     Network,
     #[error("Сервис не ответил вовремя")]
@@ -58,7 +60,7 @@ impl LlmError {
 
     /// Заказ не приняли: денег он точно не стоил, и «Повторить» может отправить тот же самый.
     pub fn is_unsent(&self) -> bool {
-        matches!(self, Self::Rate | Self::Offline)
+        matches!(self, Self::Rate | Self::Offline | Self::Unwanted)
     }
 
     fn is_passing(&self) -> bool {
@@ -80,7 +82,7 @@ pub struct Llm {
     /// Название модели и счётчик расходов; без счётчика только тесты.
     name: String,
     meter: Option<Meter>,
-    /// Нужен ли ещё заказ: спрашиваем перед каждой повторной отправкой.
+    /// Нужен ли ещё заказ: спрашиваем перед каждой отправкой.
     is_wanted: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
@@ -179,9 +181,13 @@ impl Llm {
         loop {
             // До отправки: остановленный на полпути запрос сервис мог уже выполнить.
             let charge = self.charge(kind);
-            let sent =
-                self.http.post(format!("{}/{path}", self.base)).bearer_auth(&self.key).json(body).send();
-            let (error, wait) = match timeout(MEDIA_LIMIT, sent).await {
+            let request = self.http.post(format!("{}/{path}", self.base)).bearer_auth(&self.key).json(body);
+            // Запрос со снимками собирается не сразу: спрашиваем, когда осталось только отправить.
+            if self.is_wanted.as_ref().is_some_and(|is_wanted| !is_wanted()) {
+                charge.free();
+                return Err(LlmError::Unwanted);
+            }
+            let (error, wait) = match timeout(MEDIA_LIMIT, request.send()).await {
                 Err(_) => return Err(LlmError::Timeout),
                 Ok(Ok(response)) if response.status().is_success() => return Ok((response, charge)),
                 Ok(Ok(response)) => {
@@ -204,9 +210,6 @@ impl Llm {
                 return Err(error);
             }
             sleep(Duration::from_secs(wait)).await;
-            if self.is_wanted.as_ref().is_some_and(|is_wanted| !is_wanted()) {
-                return Err(error);
-            }
             attempt += 1;
         }
     }

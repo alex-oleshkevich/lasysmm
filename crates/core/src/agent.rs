@@ -567,8 +567,9 @@ fn has_refusal(chat: &Chat, is_refusal: fn(&str) -> bool) -> bool {
 /// Ответ человека на вопрос о платном заказе. Любое другое сообщение вопрос снимает.
 fn hear(chat: &mut Chat, message: &Message, shown: Option<&Asked>) -> bool {
     // Пока агент работает, вопроса на экране ещё нет: «да» из этого времени — о другом.
+    // А согласие, по которому заказ ещё не ушёл, снимает любое слово.
     if chat.busy {
-        return false;
+        return chat.asked.take_if(|asked| asked.agreed_at.is_some()).is_some();
     }
     let Some(mut asked) = chat.asked.take() else { return false };
     let Message::User { text, marks, files, .. } = message else { return false };
@@ -2902,6 +2903,20 @@ mod tests {
             is(ask(&agents, settings, None, &[]).await, text, ordered);
         }
 
+        // Передумал, пока заказ готовился: согласия больше нет, и отказ виден.
+        media::lock(&service).orders.clear();
+        let agreed = Asked { agreed_at: Some(1), ..Asked::default() };
+        let mut working = Chat { busy: true, asked: Some(agreed), ..Chat::default() };
+        let no = Message::User { text: "нет".into(), marks: vec![], version: None, files: vec![] };
+        assert!(hear(&mut working, &no, None));
+        assert_eq!(working.asked, None);
+        assert!(!hear(&mut working, &no, None));
+        // И между согласием и отправкой: запрос уже собран, но не уходит.
+        let llm = Llm::of(settings.images.as_ref(), &Meter::chat(&agents.store, chat)).unwrap();
+        let before = counted(&agents);
+        let made = llm.wanted_while(|| false).image("r", &[], "4:5").await;
+        assert!(matches!(made, Err(LlmError::Unwanted)));
+        assert_eq!((counted(&agents), media::lock(&service).orders.len()), (before, 0));
         // Пока сервис просил подождать, человек передумал: второй раз заказ не уходит, и отказ виден.
         for (tool, question) in [
             ("make_image", texts::IMAGE_QUESTION),
