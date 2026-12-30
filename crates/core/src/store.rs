@@ -167,6 +167,12 @@ impl Store {
                 chat.folder.clear();
             }
         }
+        // Проверка идёт раньше чтения и записи: по ссылке они ушли бы наружу.
+        for name in saved.iter().map(|(chat, _)| &chat.folder).chain(found.iter().map(|(name, _)| name)) {
+            if !name.is_empty() && has_links(&posts.join(name))? {
+                bail!("в папке поста «{name}» есть ссылки, такую папку открывать опасно");
+            }
+        }
         for (name, key) in found {
             // Второй чат с той же папкой мог прийти только из испорченной копии.
             let mut owners = saved.iter_mut().filter(|(chat, _)| chat.folder == name);
@@ -183,11 +189,6 @@ impl Store {
                 write_json(&path, &chat)?;
             }
             saved.push((chat, None));
-        }
-        for (chat, _) in saved.iter().filter(|(chat, _)| !chat.folder.is_empty()) {
-            if has_links(&posts.join(&chat.folder))? {
-                bail!("в папке поста «{}» есть ссылки, такую папку открывать опасно", chat.folder);
-            }
         }
         saved.sort_by_key(|(chat, _)| chat.id);
         let mut known: Vec<String> =
