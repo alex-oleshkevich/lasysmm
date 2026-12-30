@@ -96,8 +96,13 @@ impl Workspace {
         }
         let is_known = catalog.known.iter().any(|known| known.service == service && known.models.is_ok());
         if models.is_ok() || !is_known {
-            catalog.known.retain(|known| known.service.url != service.url);
-            catalog.known.push(Known { service, models });
+            let place = catalog.known.iter().position(|known| known.service.url == service.url);
+            let known = Known { service, models };
+            // Строки не переезжают: под курсором оказалась бы другая платная модель.
+            match place {
+                Some(at) => catalog.known[at] = known,
+                None => catalog.known.push(known),
+            }
         }
         cx.notify();
     }
@@ -143,8 +148,9 @@ impl Workspace {
         let c = colors(cx);
         let tabs = TABS.map(|(tab, label)| {
             ui::segment(label, label, tab == kind, cx).flex_1().px(px(4.0)).on_click(cx.listener(
-                move |view, _, _, cx| {
+                move |view, _, window, cx| {
                     view.menu = Some(Menu::Models(tab));
+                    view.catalog.filter.update(cx, |input, cx| input.focus(window, cx));
                     cx.notify();
                 },
             ))
@@ -199,7 +205,7 @@ impl Workspace {
             None => "Не выбрана".into(),
         };
         let has_services = !settings.services.is_empty();
-        let row = |id: (&'static str, usize), name: String, note: String, is_on: bool, cx: &Context<Self>| {
+        let row = |id: SharedString, name: String, note: String, is_on: bool, cx: &Context<Self>| {
             ui::menu_item(id, name.clone(), cx)
                 .child(div().flex_1().truncate().child(name))
                 .child(div().flex_none().text_size(px(13.0)).text_color(c.dim).child(note))
@@ -214,7 +220,7 @@ impl Workspace {
         if words.trim().is_empty() {
             let name = "Как в настройках".to_owned();
             rows.push(
-                row(("common-model", 0), name, common, chosen.is_none(), cx)
+                row("common-model".into(), name, common, chosen.is_none(), cx)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.choose_model(kind, None, false, window, cx);
                     }))
@@ -222,11 +228,11 @@ impl Workspace {
             );
         }
         let before = rows.len();
-        for (i, (model, info, note)) in found(&self.catalog.known, kind, &words).take(60).enumerate() {
+        for (model, info, note) in found(&self.catalog.known, kind, &words).take(60) {
             let is_on = chosen.as_ref() == Some(&model);
             let takes_images = info.takes_images;
             rows.push(
-                row(("model", i), model.name.clone(), note, is_on, cx)
+                row(format!("{} {}", model.service, model.id).into(), model.name.clone(), note, is_on, cx)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.choose_model(kind, Some(model.clone()), takes_images, window, cx);
                     }))

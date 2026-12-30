@@ -600,7 +600,7 @@ class Handler(BaseHTTPRequestHandler):
         if LOG:
             with open(LOG, "a") as log:
                 log.write(re.sub(r"base64,[A-Za-z0-9+/=]+", "base64,…", json.dumps(
-                    [*messages[1:], {"tools": [tool["function"]["name"] for tool in body.get("tools", [])]}], ensure_ascii=False)) + "\n")
+                    [*messages[1:], {"model": body["model"], "tools": [tool["function"]["name"] for tool in body.get("tools", [])]}], ensure_ascii=False)) + "\n")
         said = next(text_of(m) for m in reversed(messages) if is_said(m))
         time.sleep(DELAY)
         is_sound = any(part["type"] == "input_audio" for m in messages if isinstance(m.get("content"), list) for part in m["content"])
