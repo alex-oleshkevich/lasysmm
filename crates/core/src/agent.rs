@@ -1217,11 +1217,13 @@ impl Work {
             let slides = current.scene.slides.len() as u32;
             let length = current.scene.duration_ms();
             // После правки руками агент видит все кадры, а не только отмеченные.
+            let is_answer =
+                |message: &Message| matches!(message, Message::Agent { text } if text != texts::NOT_ORDERED);
             let is_hand_edited = chat
                 .messages
                 .iter()
                 .rev()
-                .take_while(|message| !matches!(message, Message::Agent { .. }))
+                .take_while(|message| !is_answer(message))
                 .any(|message| matches!(message, Message::Version { by_hand: true, .. }));
             let (frames, shown) = spawn_blocking(move || {
                 if is_video {
@@ -1948,13 +1950,6 @@ impl Work {
             error => Failed::Llm(error),
         })?;
         let client_id = self.store.chat(self.chat_id)?.client_id;
-        let aspect = if matches!(asked.format, Format::Story | Format::Reel) { "9:16" } else { "4:5" };
-        let order = format!(", {:?}, {aspect}: {} {:?}", asked.kind, asked.prompt, asked.references);
-        if let Some(name) = self.made_before("картинка", &order)? {
-            let seen = self.pictures(client_id, std::slice::from_ref(&name)).await?;
-            let ready = Done::Look(format!("Уже готово, файл «{name}»."), seen);
-            return Ok(Done::Reused("Взял готовую картинку", Box::new(ready)));
-        }
         let paths = asked
             .references
             .iter()
@@ -1966,6 +1961,19 @@ impl Work {
         })
         .await
         .map_err(anyhow::Error::from)??;
+        let aspect = if matches!(asked.format, Format::Story | Format::Reel) { "9:16" } else { "4:5" };
+        let about = format!(": {} {:?}", asked.prompt, asked.references);
+        let order = format!(", {:?}, {aspect}, {}{about}", asked.kind, print_of(&references));
+        // Без вида, формата и отпечатка картинки записывала прежняя версия приложения.
+        let ready = match self.made_before("картинка", &order)? {
+            None => self.made_before("картинка", &about)?,
+            ready => ready,
+        };
+        if let Some(name) = ready {
+            let seen = self.pictures(client_id, std::slice::from_ref(&name)).await?;
+            let ready = Done::Look(format!("Уже готово, файл «{name}»."), seen);
+            return Ok(Done::Reused("Взял готовую картинку", Box::new(ready)));
+        }
         let question =
             if asked.kind == ImageKind::Edit { texts::EDIT_QUESTION } else { texts::IMAGE_QUESTION };
         let ask = order_of(call, &llm, question, &references);
@@ -2078,17 +2086,21 @@ impl Work {
     }
 }
 
-fn order_of(call: &Call, llm: &Llm, question: &str, sources: &[Vec<u8>]) -> Asked {
+fn print_of(sources: &[Vec<u8>]) -> String {
     let mut print = Sha256::new();
     for source in sources {
         print.update(Sha256::digest(source));
     }
+    BASE64_URL_SAFE_NO_PAD.encode(print.finalize())
+}
+
+fn order_of(call: &Call, llm: &Llm, question: &str, sources: &[Vec<u8>]) -> Asked {
     Asked {
         question: question.into(),
         tool: call.name.clone(),
         arguments: call.arguments.clone(),
         model: llm.name(),
-        sources: BASE64_URL_SAFE_NO_PAD.encode(print.finalize()),
+        sources: print_of(sources),
         is_agreed: false,
     }
 }

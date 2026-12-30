@@ -220,6 +220,10 @@ impl Workspace {
                     crate::release::sync(cx);
                 } else {
                     view.keep_text(cx);
+                    // Другое окно могло закрыть чат: вопрос увидят, когда вернутся.
+                    if let Some((_, _, since)) = view.painted.get_mut() {
+                        *since = None;
+                    }
                 }
             }),
             cx.on_app_quit(|view, cx| {
@@ -1431,7 +1435,7 @@ impl Render for Workspace {
         self.composer_shown.set(false);
         let before = self.painted.take();
         let body = self.body(window, cx);
-        let sees_end = self.sees_end();
+        let sees_end = self.sees_end() && window.is_window_active();
         if let Some((id, asked, since)) = self.painted.get_mut()
             && sees_end
         {
