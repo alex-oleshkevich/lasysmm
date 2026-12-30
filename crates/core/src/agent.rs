@@ -2113,7 +2113,7 @@ mod tests {
     fn neither_text_of_a_section_is_lost_when_it_is_taken_back() {
         let root = std::env::temp_dir().join(format!("lasysmm-section-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let store = Store::open(root.clone()).unwrap();
+        let store = Store::open(root.join("data")).unwrap();
         let client = add_client(&store, "Петля", &root.join("Петля")).unwrap();
         let chat = store.about_chat(client).unwrap();
         let write = |body: &str| {
