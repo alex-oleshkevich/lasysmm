@@ -186,26 +186,26 @@ impl Llm {
     ) -> Result<(Response, Charge), LlmError> {
         let mut attempt = 1;
         loop {
-            // До отправки: остановленный на полпути запрос сервис мог уже выполнить.
-            let charge = self.charge(kind);
             let request = self.http.post(format!("{}/{path}", self.base)).bearer_auth(&self.key).json(body);
             // Запрос со снимками собирается не сразу: согласие тратим, когда осталось только отправить.
             if self.consent.as_ref().is_some_and(|consent| !consent.take()) {
-                charge.free();
                 return Err(LlmError::Unwanted);
             }
+            // До отправки: остановленный на полпути запрос сервис мог уже выполнить.
+            let charge = self.charge(kind);
             let (error, wait) = match timeout(MEDIA_LIMIT, request.send()).await {
                 Err(_) => return Err(LlmError::Timeout),
                 Ok(Ok(response)) if response.status().is_success() => return Ok((response, charge)),
+                // Тело не читаем: оно может задержаться, а согласие уже пора вернуть.
+                Ok(Ok(response)) if response.status() == StatusCode::TOO_MANY_REQUESTS => {
+                    charge.free();
+                    (LlmError::Rate, retry_after(&response))
+                }
                 Ok(Ok(response)) => {
-                    let wait = retry_after(&response);
                     if was_free(response.status()) {
                         charge.free();
                     }
-                    match refusal(response).await {
-                        LlmError::Rate => (LlmError::Rate, wait),
-                        error => return Err(error),
-                    }
+                    return Err(refusal(response).await);
                 }
                 Ok(Err(error)) if error.is_connect() => {
                     charge.free();
