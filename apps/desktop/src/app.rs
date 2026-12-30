@@ -26,7 +26,7 @@ use crate::theme::{self, colors};
 use crate::timeline::{Pull, Track};
 use crate::ui;
 
-actions!(lasysmm, [OpenSettings, NewChat, SendAll, Escape, TogglePlay, CloseSettings]);
+actions!(lasysmm, [OpenSettings, NewChat, SendAll, Escape, TogglePlay, CloseSettings, Quit]);
 
 pub const BAR: f32 = 52.0;
 
