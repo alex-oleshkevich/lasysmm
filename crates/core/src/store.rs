@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::watch;
 
-use crate::model::{Chat, ChatKind, Client, Fix, Layer, Message, Status, Version};
+use crate::model::{Chat, ChatKind, Client, Draft, Fix, Layer, Message, Status, Version};
 
 const NEW: &str = "new-";
 /// Чаты, версии и превью внутри папки клиента. Агент туда не смотрит.
@@ -129,6 +129,8 @@ impl Store {
         let saved: Option<Client> = read_json(&folder.join(OWN).join("client.json"))?;
         let mut client = saved.unwrap_or(Client { name, color: self.next_color()?, ..Client::default() });
         client.folder = folder;
+        // Папку могли прислать: чужой текст не должен ждать в поле сообщения.
+        client.draft = Draft::default();
         let chats = client.folder.join(OWN).join("chats");
         fs::create_dir_all(&chats)?;
         if has_links(&client.folder.join(OWN))? {
@@ -910,7 +912,12 @@ mod tests {
         fs::write(folder.join("фото.jpg"), "x").unwrap();
         let store = Store::open(root.clone()).unwrap();
         let id = store.open_folder(&folder).unwrap();
-        store.edit_client(id, |client| client.name = "Петля и спица".into()).unwrap();
+        store
+            .edit_client(id, |client| {
+                client.name = "Петля и спица".into();
+                client.draft.text = "недописанное".into();
+            })
+            .unwrap();
         let chats: Vec<i64> = ["Шарф", "Шапка"]
             .iter()
             .map(|title| {
@@ -934,6 +941,7 @@ mod tests {
         }
         let id = store.open_folder(&folder).unwrap();
         assert_eq!(store.client(id).unwrap().name, "Петля и спица");
+        assert!(store.client(id).unwrap().draft.is_empty());
         let back: Vec<Chat> =
             store.chats().unwrap().into_iter().filter(|chat| chat.client_id == id).collect();
         assert_eq!(back.len(), 2);

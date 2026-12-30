@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -29,8 +29,6 @@ use crate::ui;
 actions!(lasysmm, [OpenSettings, NewChat, SendAll, Escape, TogglePlay, CloseSettings, Quit]);
 
 pub const BAR: f32 = 52.0;
-
-static EMPTY: Draft = Draft { text: String::new(), marks: Vec::new(), files: Vec::new(), parked: Vec::new() };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -67,8 +65,8 @@ pub struct Workspace {
     pub chats: Vec<Chat>,
     pub client: Option<Client>,
     pub versions: Vec<Version>,
-    /// Черновики новых чатов по клиентам: в базе таких чатов ещё нет. Новый клиент — под номером 0.
-    fresh: HashMap<i64, Draft>,
+    /// Сообщение, с которого начнётся новый клиент.
+    fresh: Draft,
     pub composer: Entity<TextareaState>,
     pub menu: Option<Menu>,
     pub field: Option<Field>,
@@ -180,7 +178,7 @@ impl Workspace {
             chats: Vec::new(),
             client: None,
             versions: Vec::new(),
-            fresh: HashMap::new(),
+            fresh: Draft::default(),
             composer,
             menu: None,
             field: None,
@@ -210,7 +208,7 @@ impl Workspace {
             _watch: watch,
             _subscriptions: subscriptions,
         };
-        view.reload(window, cx);
+        view.arrive(Place::New, window, cx);
         if view.clients.is_empty() && hub(cx).settings.agent.is_none() {
             let welcome = cx.new(|cx| SettingsView::welcome(window, cx));
             cx.subscribe_in(&welcome, window, |view, _, _: &Welcomed, window, cx| {
@@ -221,8 +219,6 @@ impl Workspace {
             view.welcome = Some(welcome);
             // Поле ключа ещё не на экране: с фокусом в нём молчит Tab.
             view.focus.focus(window, cx);
-        } else {
-            view.composer.update(cx, |input, cx| input.focus(window, cx));
         }
         view
     }
@@ -290,9 +286,10 @@ impl Workspace {
     }
 
     pub fn draft(&self) -> &Draft {
-        match self.chat() {
-            Some(chat) => &chat.draft,
-            None => self.fresh.get(&self.fresh_key()).unwrap_or(&EMPTY),
+        match (self.chat(), &self.client) {
+            (Some(chat), _) => &chat.draft,
+            (None, Some(client)) if self.place != Place::NewClient => &client.draft,
+            _ => &self.fresh,
         }
     }
 
@@ -312,7 +309,17 @@ impl Workspace {
         edit: impl FnOnce(&mut Draft),
     ) {
         match place {
-            Place::New | Place::NewClient | Place::About => edit(self.fresh.entry(fresh).or_default()),
+            Place::New | Place::NewClient | Place::About if fresh == 0 => edit(&mut self.fresh),
+            Place::New | Place::NewClient | Place::About => {
+                let store = &hub(cx).store;
+                if let Err(error) = store.edit_client(fresh, |client| edit(&mut client.draft)) {
+                    self.notice = Some(format!("Черновик не сохранился: {error}"));
+                }
+                if let Ok(saved) = store.client(fresh) {
+                    let known = self.clients.iter_mut().chain(&mut self.client);
+                    known.filter(|client| client.id == fresh).for_each(|client| *client = saved.clone());
+                }
+            }
             Place::Chat(id) => {
                 let store = &hub(cx).store;
                 if let Err(error) = store.edit_chat(id, |chat| edit(&mut chat.draft)) {
@@ -359,7 +366,7 @@ impl Workspace {
 
     fn arrive(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         if place == Place::NewClient || self.place == Place::NewClient {
-            self.fresh.remove(&0);
+            self.fresh = Draft::default();
         }
         self.deleting = None;
         self.copied = None;
@@ -394,7 +401,6 @@ impl Workspace {
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_field(cx);
         self.keep_text(cx);
-        let fresh = self.fresh_key();
         let draft = self.draft().clone();
         if draft.is_empty() {
             return;
@@ -434,7 +440,9 @@ impl Workspace {
         })();
         match sent {
             Ok(id) => {
-                self.fresh.remove(&fresh);
+                if !matches!(self.place, Place::Chat(_)) {
+                    self.edit_draft(cx, |draft| *draft = Draft::default());
+                }
                 self.composer.update(cx, |input, cx| input.set_value("", window, cx));
                 self.notice = None;
                 self.place = Place::Chat(id);
@@ -762,7 +770,6 @@ impl Workspace {
             Ok(()) => {
                 self.schedule.reply = None;
                 if let Doomed::Client(id) = doomed {
-                    self.fresh.remove(&id);
                     self.schedule.only = self.schedule.only.filter(|only| *only != id);
                 }
                 if doomed == Doomed::Client(self.client.as_ref().map_or(0, |client| client.id)) {
