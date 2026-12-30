@@ -2897,7 +2897,11 @@ mod tests {
         for is_old in [false, true] {
             media::lock(&service).orders.clear();
             let film = wants(&[("make_video", "v")]);
-            is(ask(&agents, &both, Some("ещё"), &[film.clone()]).await, texts::VIDEO_QUESTION, "");
+            is(
+                ask(&agents, &both, Some("ещё"), std::slice::from_ref(&film)).await,
+                texts::VIDEO_QUESTION,
+                "",
+            );
             media::lock(&service).troubles =
                 vec![(200, json!({ "id": "v1" }).to_string()), (401, "{}".into())];
             is(ask(&agents, &both, Some("да"), &[]).await, "ошибка", "v /videos/v1");
