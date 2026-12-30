@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, Div, Entity, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, RenderImage,
-    ScrollWheelEvent, Subscription, Window, actions, deferred, div, img, prelude::*, px,
+    ScrollEvent, Subscription, Window, actions, deferred, div, img, prelude::*, px,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::slider::{Slider, SliderEvent, SliderState, SliderValue};
@@ -275,7 +275,7 @@ impl Workspace {
         self.can_hand() && self.hand.of.is_some() && self.hand.of == now
     }
 
-    fn undo(&mut self, is_back: bool, cx: &mut Context<Self>) {
+    fn step_history(&mut self, is_back: bool, cx: &mut Context<Self>) {
         if !self.can_undo() {
             return;
         }
@@ -298,7 +298,7 @@ impl Workspace {
                           cx: &mut Context<Self>| {
                 ui::square_button(name, name, label, cx)
                     .when(!is_on, |button| button.opacity(0.4))
-                    .on_click(cx.listener(move |view, _, _, cx| view.undo(is_back, cx)))
+                    .on_click(cx.listener(move |view, _, _, cx| view.step_history(is_back, cx)))
             };
             let is_here = self.can_undo();
             div()
@@ -598,7 +598,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn crop_wheel(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn crop_wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(crop) = &mut self.hand.crop else { return };
         let turned = f32::from(event.delta.pixel_delta(px(20.0)).y);
         crop.slide.zoom = (crop.slide.zoom * (turned / 600.0).exp()).clamp(1.0, 6.0);
@@ -1008,8 +1008,8 @@ impl Workspace {
             .on_action(cx.listener(|view, _: &FarDown, _, cx| view.nudge(0.0, FAR, cx)))
             .on_action(cx.listener(|view, _: &Remove, _, cx| view.remove_picked(cx)))
             .on_action(cx.listener(|view, _: &Double, _, cx| view.double_picked(cx)))
-            .on_action(cx.listener(|view, _: &Undo, _, cx| view.undo(true, cx)))
-            .on_action(cx.listener(|view, _: &Redo, _, cx| view.undo(false, cx)))
+            .on_action(cx.listener(|view, _: &Undo, _, cx| view.step_history(true, cx)))
+            .on_action(cx.listener(|view, _: &Redo, _, cx| view.step_history(false, cx)))
             .on_action(cx.listener(|view, _: &NewText, window, cx| {
                 if !view.can_hand() || view.hand.crop.is_some() {
                     return cx.propagate();

@@ -590,7 +590,7 @@ impl Workspace {
                     }
                 }),
             )
-            .on_scroll_wheel(cx.listener(|view, event, window, cx| view.crop_wheel(event, window, cx)))
+            .on_scroll(cx.listener(|view, event, window, cx| view.crop_wheel(event, window, cx)))
             .children(boxes)
             .children(over)
             .children(pins)
