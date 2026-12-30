@@ -2114,7 +2114,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("lasysmm-section-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let store = Store::open(root.clone()).unwrap();
-        let client = add_client(&store, "Петля").unwrap();
+        let client = add_client(&store, "Петля", &root.join("Петля")).unwrap();
         let chat = store.about_chat(client).unwrap();
         let write = |body: &str| {
             store.edit_about(client, |about| Ok(about::set_section(about, "Бизнес", body))).unwrap();
