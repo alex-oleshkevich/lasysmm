@@ -165,7 +165,7 @@ pub fn found<'a>(
         let name = format!("{} {}", info.name, info.id).to_lowercase();
         kind.suits(info) && words.split_whitespace().all(|word| name.contains(word))
     })
-    .map(|(service, info)| {
+    .map(move |(service, info)| {
         let model = Model { service: service.url.clone(), id: info.id.clone(), name: info.name.clone() };
         (model, info, model_note(services, service, info.price.as_deref()))
     })

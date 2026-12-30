@@ -236,7 +236,9 @@ impl Workspace {
         let before = rows.len();
         for (model, info, note) in found(&self.catalog.known, settings.services.len(), kind, &words).take(60)
         {
-            let is_on = chosen.as_ref() == Some(&model);
+            let is_on = chosen
+                .as_ref()
+                .is_some_and(|chosen| (&chosen.service, &chosen.id) == (&model.service, &model.id));
             let takes_images = info.takes_images;
             rows.push(
                 row(format!("{} {}", model.service, model.id).into(), model.name.clone(), note, is_on, cx)

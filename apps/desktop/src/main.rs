@@ -71,10 +71,8 @@ fn start(cx: &mut App) -> Result<()> {
     let settings = Settings::load(store.root());
     let choice = settings.theme;
     let releases = Releases::new(store.clone());
-    let agents = Agents::new(store.clone(), release::notify_updated);
-    agents.pin_orders(&settings)?;
     cx.set_global(Hub {
-        agents,
+        agents: Agents::new(store.clone(), release::notify_updated),
         planner: Planner::new(store.clone(), releases.clone()),
         releases,
         store,

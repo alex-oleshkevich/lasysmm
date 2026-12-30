@@ -153,15 +153,6 @@ impl Agents {
         self.put(chat_id, message, None, false, settings)
     }
 
-    /// Прежний выпуск не записывал, кто снимает: тогда это была модель из настроек. Звать, пока их не поменяли.
-    pub fn pin_orders(&self, settings: &Settings) -> Result<()> {
-        for chat in self.store.chats()?.iter().filter(|chat| chat.video_by.is_none() && has_open_order(chat))
-        {
-            self.store.edit_chat(chat.id, |chat| chat.video_by = settings.video.clone())?;
-        }
-        Ok(())
-    }
-
     fn running(&self) -> MutexGuard<'_, HashMap<i64, Running>> {
         self.running.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -2077,8 +2068,12 @@ impl Work {
 
     async fn make_video(&self, call: &Call, asked: AskedVideo) -> Result<Done, Failed> {
         let chat = self.store.chat(self.chat_id)?;
-        // Начатый заказ знает только тот сервис, что его принял.
-        let by = if has_open_order(&chat) { &chat.video_by } else { &self.settings.video };
+        // Начатый заказ знает только тот сервис, что его принял. Прежний выпуск брал его из общих настроек.
+        let by = if has_open_order(&chat) {
+            chat.video_by.or_else(|| media::lock(&self.agents.settings).video.clone())
+        } else {
+            self.settings.video.clone()
+        };
         let llm = match Llm::of(by.as_ref(), &self.meter()) {
             Err(LlmError::NoModel) => {
                 self.offer("Видео снимает отдельная модель, её можно выбрать.", Fix::Settings);
@@ -3059,7 +3054,6 @@ mod tests {
                 }
             };
             agents.store.edit_chat(chat, choose).unwrap();
-            agents.pin_orders(&both).unwrap();
             is(ask(&agents, &both, None, &[film]).await, "Понял.", "v /videos/v1 /videos/v1");
             let left = agents.store.edit_chat(chat, |chat| std::mem::take(&mut chat.draft.models)).unwrap();
             assert_eq!(left.video, Some(dear.clone()));
