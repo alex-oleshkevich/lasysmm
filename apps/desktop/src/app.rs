@@ -31,7 +31,7 @@ use crate::settings::{SettingsView, Welcomed};
 use crate::theme::{self, colors};
 use crate::timeline::{Pull, Track};
 use crate::ui;
-use crate::voice::{Trouble, Voice};
+use crate::voice::{Target, Trouble, Voice};
 
 actions!(lasysmm, [OpenSettings, NewChat, SendAll, Escape, TogglePlay, CloseSettings, Quit]);
 
@@ -127,6 +127,8 @@ pub struct Workspace {
     /// Сколько записей отдано на разбор.
     pub asked_voice: u64,
     pub troubles: HashMap<(i64, i64), Trouble>,
+    /// Расшифровки, которые не записались в черновик.
+    pub unsaved: HashMap<(i64, i64), (Target, String)>,
     /// Есть ли на экране поле сообщения: его ставит сама отрисовка поля.
     pub composer_shown: Cell<bool>,
     pub copied: Option<&'static str>,
@@ -276,6 +278,7 @@ impl Workspace {
             voice: None,
             asked_voice: 0,
             troubles: HashMap::new(),
+            unsaved: HashMap::new(),
             composer_shown: Cell::new(false),
             copied: None,
             about_edit: None,
@@ -491,13 +494,12 @@ impl Workspace {
 
     /// Правка не записалась — окно остаётся. Второй раз подряд закрывается и без неё: диск мог не вернуться.
     fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.keep_all(cx) {
+        if !self.keep_all(cx) || !self.unsaved.is_empty() {
             if std::mem::replace(&mut self.is_closing, true) {
                 return true;
             }
-            self.close_warning = Some(
-                "Текст поста не сохранился. Закройте окно ещё раз, чтобы выйти без последней правки".into(),
-            );
+            self.close_warning =
+                Some("Не всё сохранилось. Закройте окно ещё раз, чтобы выйти без последней правки".into());
         } else if self.warn_of_reading() {
             // Оплаченный текст пропал бы вместе с программой.
             self.close_warning =
@@ -775,8 +777,16 @@ impl Workspace {
             return cx.notify();
         }
         self.drop_topic(&title, false, cx);
-        self.composer.update(cx, |input, cx| input.set_value(title, window, cx));
-        self.send(window, cx);
+        // Набранное не пропадает: тема дописывается, а отправляет человек.
+        let typed = self.composer.read(cx).value().trim().to_string();
+        let is_empty = typed.is_empty();
+        let text = if is_empty { title } else { format!("{typed} {title}") };
+        self.composer.update(cx, |input, cx| input.set_value(text, window, cx));
+        if is_empty {
+            self.send(window, cx);
+        } else {
+            self.keep_text(cx);
+        }
     }
 
     pub fn drop_topic(&mut self, title: &str, is_rejected: bool, cx: &mut Context<Self>) {
@@ -1034,11 +1044,6 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let client = match doomed {
-            Doomed::Client(id) => Some((0, id)),
-            Doomed::Chat(_) => None,
-        };
-        self.forget_voice(|key| Some(key) == client || doomed_chats.iter().any(|chat| key == (chat.id, 0)));
         if self.chat().is_some_and(is_here) {
             self.go(Place::New, window, cx);
         }
@@ -1051,6 +1056,13 @@ impl Workspace {
         };
         match deleted {
             Ok(()) => {
+                let client = match doomed {
+                    Doomed::Client(id) => Some((0, id)),
+                    Doomed::Chat(_) => None,
+                };
+                self.forget_voice(|key| {
+                    Some(key) == client || doomed_chats.iter().any(|chat| key == (chat.id, 0))
+                });
                 self.schedule.reply = None;
                 if let Doomed::Client(id) = doomed {
                     self.schedule.only = self.schedule.only.filter(|only| *only != id);

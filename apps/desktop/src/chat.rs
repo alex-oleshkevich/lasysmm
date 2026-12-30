@@ -615,6 +615,7 @@ impl Workspace {
             .flex_col()
             .gap(px(8.0))
             .children(self.notice.clone().map(|notice| div().px(px(8.0)).text_color(c.bad).child(notice)))
+            .children(self.voice_unsaved(cx))
             .children(self.voice_trouble(cx))
             .child(
                 div()

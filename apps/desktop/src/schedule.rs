@@ -155,8 +155,11 @@ impl Workspace {
             return cx.notify();
         }
         let name = dates::holiday(date).unwrap_or("праздник");
-        let text = format!("Пост к {}, {name}. Предложи темы", dates::day_month(date));
+        let asked = format!("Пост к {}, {name}. Предложи темы", dates::day_month(date));
+        let typed = self.composer.read(cx).value().trim().to_string();
+        let text = if typed.is_empty() { asked } else { format!("{typed} {asked}") };
         self.composer.update(cx, |input, cx| input.set_value(text, window, cx));
+        self.keep_text(cx);
         cx.notify();
     }
 

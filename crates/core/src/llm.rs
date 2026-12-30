@@ -393,7 +393,8 @@ pub async fn models(base: &str, key: &str) -> Result<Vec<ModelInfo>, LlmError> {
                 makes_images: has("image"),
                 makes_audio: has("audio"),
                 makes_video: has("video"),
-                makes_transcripts: has("transcription"),
+                // «:batch» принимает только пачки, на запрос расшифровки они не отвечают.
+                makes_transcripts: has("transcription") && !item.id.ends_with(":batch"),
                 takes_images: takes.is_empty() || takes.iter().any(|taken| taken == "image"),
                 price: if has("transcription") && !makes.is_empty() {
                     hour_price(&item.pricing)
