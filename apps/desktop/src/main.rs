@@ -87,7 +87,6 @@ fn start(cx: &mut App) -> Result<()> {
     ]);
     if cfg!(target_os = "macos") {
         cx.bind_keys([KeyBinding::new("cmd-q", app::Quit, None)]);
-        cx.on_action(|_: &app::Quit, cx| cx.quit());
         // Системное окно выбора папки вставляет по Cmd+V только через это меню.
         cx.set_menus([
             Menu::new("lasysmm").items([MenuItem::action("Завершить lasysmm", app::Quit)]),
