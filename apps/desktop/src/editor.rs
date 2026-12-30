@@ -44,6 +44,9 @@ impl Workspace {
             self.show_picture(self.dir(cx).join(format!("{}.jpg", self.slide + 1)), window, cx);
         } else if self.player.is_none() {
             self.show_picture(self.dir(cx).join("cover.jpg"), window, cx);
+        } else {
+            self.shown = None;
+            self.under = None;
         }
         let is_carousel = scene.format == Format::Carousel;
 
