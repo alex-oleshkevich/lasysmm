@@ -155,6 +155,8 @@ pub struct Chat {
     pub foreign: usize,
     /// На столько первых сообщений человека агент уже ответил.
     pub answered: usize,
+    /// До какого сообщения человека согласия на платный заказ уже потрачены.
+    pub spent: usize,
     pub caption: String,
     pub comment: String,
     pub version: Option<u32>,

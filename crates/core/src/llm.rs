@@ -54,6 +54,11 @@ impl LlmError {
         matches!(self, Self::NoModel | Self::Key | Self::Money | Self::Keychain(_))
     }
 
+    /// Сервис отказал сразу или связи не было: денег он точно не взял.
+    pub fn is_free(&self) -> bool {
+        matches!(self, Self::Refused(_) | Self::Key | Self::Money | Self::Rate | Self::Offline)
+    }
+
     fn is_passing(&self) -> bool {
         matches!(self, Self::Rate | Self::Offline | Self::Network | Self::Timeout | Self::Server(500..))
     }

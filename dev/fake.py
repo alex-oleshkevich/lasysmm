@@ -62,6 +62,10 @@ def is_said(message):
     return message["role"] == "user" and bool(text_of(message).strip()) and not text_of(message).startswith(("«", "Уже готово"))
 
 
+def is_paid_question(message):
+    return message["role"] == "assistant" and text_of(message).endswith("Это платно.")
+
+
 def files_of(system):
     return [line.split(" — ")[0] for line in system.split("# Файлы клиента, новые сверху\n")[-1].splitlines() if "." in line]
 
@@ -100,6 +104,11 @@ def answer(messages):
     """Возвращает (текст, вызовы)."""
     last = max(i for i, m in enumerate(messages) if is_said(m))
     said, after = text_of(messages[last]), messages[last + 1:]
+    # Короткое «да» на вопрос приложения о деньгах: человек согласился на то, о чём просил раньше.
+    if said.split("\n\n")[0].lower().strip() == "да" and is_paid_question(messages[last - 1]):
+        asked = [text_of(m) for m in messages[:last] if is_said(m)]
+        wish = next((text for text in reversed(asked) if text.split("\n\n")[0].lower().strip() != "да"), "")
+        said = wish + "\n\n" + said
     results = [m for m in after if m["role"] == "tool"]
     files = files_of(text_of(messages[0]))
     stills = [f for f in files if f.endswith(".jpg")]
@@ -262,13 +271,21 @@ def answer(messages):
         if not results:
             return "Ищу по описаниям.", [("list_files", {"query": words.split("библиотеке")[1].strip()})]
         return "Нашёл: " + text_of(results[0]), []
+    if "нарисуй две" in words:
+        # Каждая картинка — свой заказ и свой вопрос; готовую берёт из «Уже готово».
+        ready = "\n".join(text_of(m) for m in messages[last:] if text_of(m).startswith("Уже готово"))
+        left = [name for name in ("первая", "вторая") if name not in ready][len(results):]
+        if left:
+            return "Рисую.", [("make_image", {"kind": "photo", "prompt": f"scarf, {name}", "name": name, "format": "post",
+                                              "about": name}) for name in left]
+        return "Обе картинки в материалах.", []
     if "нарисуй" in words:
         if not results:
             kind = "poster" if "постер" in words else "photo"
             return "Рисую.", [("make_image", {"kind": kind, "prompt": "winter scarf", "name": kind, "format": "post",
                                               "about": "синий шарф на снегу"})]
         return "Нарисовал, файл в материалах.", []
-    if ("оживи" in words or words == "да") and stills:
+    if "оживи" in words and stills:
         if not results:
             return "Оживляю снимок.", [("make_video", {
                 "prompt": "slow push-in, soft snow", "image": stills[0], "seconds": 5, "name": "живой шарф",

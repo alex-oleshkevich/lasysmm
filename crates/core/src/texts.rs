@@ -6,8 +6,12 @@ const MAX_CAPTION: usize = 2200;
 const MAX_HASHTAGS: usize = 30;
 const MAX_MENTIONS: usize = 20;
 
-/// Задаёт код, а не модель: «да» на её собственные слова согласием не считается.
+/// Вопросы задаёт код, а не модель: «да» на её собственные слова согласием не считается.
 pub const VIDEO_QUESTION: &str = "Снять видео? Это платно.";
+pub const IMAGE_QUESTION: &str = "Нарисовать картинку? Это платно.";
+pub const EDIT_QUESTION: &str = "Изменить картинку? Это платно.";
+pub const MUSIC_QUESTION: &str = "Сочинить музыку? Это платно.";
+pub const NOT_ORDERED: &str = "Заказа не было, деньги не списаны.";
 
 static TELLS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
@@ -67,30 +71,37 @@ pub fn limits(caption: &str) -> Vec<String> {
     found
 }
 
-/// Согласие на платное видео — только короткое «да» на вопрос приложения. По словам просьбы его не угадать:
+pub fn is_paid_question(text: &str) -> bool {
+    [VIDEO_QUESTION, IMAGE_QUESTION, EDIT_QUESTION, MUSIC_QUESTION].contains(&text)
+}
+
+/// Согласие на платный заказ — только короткое «да» на вопрос приложения. По словам просьбы его не угадать:
 /// «оживи подпись» — не про видео, а уговорить модель на трату могла и чужая страница.
-pub fn agrees_to_video(said: &str, question: &str) -> bool {
+pub fn agrees_to_pay(said: &str, question: &str) -> bool {
     let said = said.to_lowercase();
     let mut words = said.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).peekable();
-    let agrees = ["да", "ага", "угу", "давай", "ок", "конечно", "снимай"];
-    question == VIDEO_QUESTION && words.peek().is_some() && words.all(|word| agrees.contains(&word))
+    let agrees = ["да", "ага", "угу", "давай", "ок", "конечно", "снимай", "рисуй", "меняй", "сочиняй"];
+    is_paid_question(question) && words.peek().is_some() && words.all(|word| agrees.contains(&word))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{VIDEO_QUESTION, agrees_to_video, problems};
+    use super::{IMAGE_QUESTION, MUSIC_QUESTION, VIDEO_QUESTION, agrees_to_pay, problems};
 
     #[test]
-    fn a_paid_video_needs_a_plain_yes_to_the_apps_question() {
-        assert!(agrees_to_video("Да, давай!", VIDEO_QUESTION));
+    fn a_paid_order_needs_a_plain_yes_to_the_apps_question() {
+        for question in [VIDEO_QUESTION, IMAGE_QUESTION, MUSIC_QUESTION] {
+            assert!(agrees_to_pay("Да, давай!", question));
+        }
         for (said, question) in [
             ("да", "Поправить подпись и снять видео?"),
+            ("да", "Нарисовать картинку?"),
             ("да, но сначала поправь подпись", VIDEO_QUESTION),
             ("не надо", VIDEO_QUESTION),
             ("оживи подпись", VIDEO_QUESTION),
             ("", VIDEO_QUESTION),
         ] {
-            assert!(!agrees_to_video(said, question), "{said}");
+            assert!(!agrees_to_pay(said, question), "{said}");
         }
     }
 
