@@ -9,7 +9,7 @@ use gpui::{
     ScrollHandle, Subscription, Task, Window, actions, div, prelude::*, px,
 };
 use gpui_component::TitleBar;
-use gpui_component::input::{InputEvent, TextareaState};
+use gpui_component::input::{InputEvent, RopeExt, TextareaState};
 use lasysmm_core::agent::{add_client, answer_proposal, choose_idea, open_folder};
 use lasysmm_core::model::{Chat, ChatKind, Client, Draft, Mark, Message, Version};
 use lasysmm_core::store::{Store, write_whole};
@@ -393,7 +393,8 @@ impl Workspace {
         let text = self.draft().text.clone();
         self.composer.update(cx, |input, cx| {
             input.set_value(text, window, cx);
-            input.focus(window, cx);
+            let end = input.text().offset_to_position(input.text().len());
+            input.set_cursor_position(end, window, cx);
         });
     }
 
@@ -405,10 +406,12 @@ impl Workspace {
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.notice = None;
         self.save_field(cx);
         self.keep_text(cx);
         let draft = self.draft().clone();
-        if draft.is_empty() {
+        // Не сохранилось — в черновике прежний текст, отправлять его нельзя.
+        if draft.is_empty() || self.notice.is_some() {
             return;
         }
         if draft.text.trim().to_lowercase() == "открой настройки" {
@@ -450,7 +453,6 @@ impl Workspace {
                     self.edit_draft(cx, |draft| *draft = Draft::default());
                 }
                 self.composer.update(cx, |input, cx| input.set_value("", window, cx));
-                self.notice = None;
                 self.place = Place::Chat(id);
                 self.reload(window, cx);
                 if let Some(client) = self.chat().map(|chat| chat.client_id) {
@@ -568,7 +570,6 @@ impl Workspace {
     pub fn open_folder(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         match open_folder(&hub(cx).store, &folder) {
             Ok((id, is_new)) => {
-                self.reload(window, cx);
                 self.open_client(id, window, cx);
                 if is_new {
                     self.go(Place::About, window, cx);
