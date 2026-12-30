@@ -176,6 +176,12 @@ impl Workspace {
                         .child("О клиенте")
                         .on_click(cx.listener(|view, _, window, cx| view.open_about(window, cx))),
                 )
+                .child(
+                    row("library", self.place == Place::Library, cx)
+                        .child(ui::icon("grid", 18.0, c.ink))
+                        .child("Библиотека")
+                        .on_click(cx.listener(|view, _, window, cx| view.open_library(window, cx))),
+                )
                 .children(lists),
         )
         .child(Edge::Side.handle())

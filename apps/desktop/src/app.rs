@@ -15,13 +15,15 @@ use gpui_component::{TitleBar, window_paddings};
 use lasysmm_core::agent::{
     add_client, answer_proposal, choose_idea, folder_for, hand_over, open_folder, swap_section,
 };
+use lasysmm_core::library::{kind, make_poster};
 use lasysmm_core::model::{Chat, ChatKind, Client, Draft, Mark, Message, Version};
-use lasysmm_core::store::{Store, write_whole};
+use lasysmm_core::store::Store;
 use lasysmm_core::{media, render, search};
 
 use crate::about::AboutEdit;
 use crate::editor::Field;
 use crate::hub::{Hub, edit_settings, hub};
+use crate::library::Library;
 use crate::player::PlayerView;
 use crate::release::{Login, ReleaseForm};
 use crate::schedule::Schedule;
@@ -52,6 +54,7 @@ pub enum Place {
     New,
     NewClient,
     About,
+    Library,
     Chat(i64),
 }
 
@@ -144,6 +147,7 @@ pub struct Workspace {
     pub page: Page,
     turns: usize,
     pub shift: f32,
+    pub library: Library,
     pub focus: FocusHandle,
     welcome: Option<Entity<SettingsView>>,
     said: Option<(usize, usize)>,
@@ -279,6 +283,7 @@ impl Workspace {
             page: Page::List,
             turns: 0,
             shift: 0.0,
+            library: Library::new(window, cx),
             focus: cx.focus_handle(),
             welcome: None,
             said: Some((0, 0)),
@@ -319,6 +324,9 @@ impl Workspace {
             Place::Chat(id) => hub.store.versions(id).unwrap_or_default(),
             _ => Vec::new(),
         };
+        if self.place == Place::Library {
+            self.refresh_library(cx);
+        }
         self.refresh_stage(window, cx);
         self.refresh_release(window, cx);
         let (messages, lines) = self.lines(cx);
@@ -412,8 +420,10 @@ impl Workspace {
         edit: impl FnOnce(&mut Draft),
     ) {
         match place {
-            Place::New | Place::NewClient | Place::About if fresh == 0 => edit(&mut self.fresh),
-            Place::New | Place::NewClient | Place::About => {
+            Place::New | Place::NewClient | Place::About | Place::Library if fresh == 0 => {
+                edit(&mut self.fresh)
+            }
+            Place::New | Place::NewClient | Place::About | Place::Library => {
                 let saved = hub(cx).store.edit_client(fresh, |client| {
                     edit(&mut client.draft);
                     Client { id: fresh, ..client.clone() }
@@ -539,6 +549,10 @@ impl Workspace {
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Поля сообщения здесь не видно: сочетание клавиш отправило бы забытый черновик.
+        if self.place == Place::Library {
+            return;
+        }
         self.notice = None;
         self.save_field(cx);
         self.close_caption(cx);
@@ -847,13 +861,20 @@ impl Workspace {
         };
         let (place, fresh, attempt) = (self.place, self.fresh_key(), self.attempt);
         let key = self.draft_key();
-        self.importing.push(key);
+        if place != Place::Library {
+            self.importing.push(key);
+        }
         cx.spawn_in(window, async move |view, cx| {
             let copied = cx
                 .background_spawn(async move {
                     paths
                         .iter()
                         .map(|path| {
+                            // Библиотека узнаёт файлы по имени: неизвестное имя в ней потерялось бы.
+                            if kind(&path.to_string_lossy()).is_none() {
+                                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                                anyhow::bail!("«{name}» не подойдёт: нужны снимки, видео или музыка");
+                            }
                             if render::open(path).is_ok() {
                                 return store.import_file(client, path);
                             }
@@ -861,12 +882,12 @@ impl Workspace {
                                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                                 anyhow::bail!("«{name}» не подойдёт: нужны снимки, видео или музыка");
                             };
+                            if info.width == 0 {
+                                return store.import_sound(client, path);
+                            }
                             let name = store.import_file(client, path)?;
-                            if info.width > 0
-                                && let Ok(frame) = media::still(path, info.duration_ms / 5, 640)
-                            {
-                                let small = frame.thumbnail(640, 640).into_rgb8();
-                                write_whole(&store.poster(client, &name), &render::jpeg(&small, 85)?)?;
+                            if let Err(error) = make_poster(&store, client, &name) {
+                                tracing::warn!(error = format!("{error:#}"), name, "миниатюра");
                             }
                             Ok(name)
                         })
@@ -887,6 +908,10 @@ impl Workspace {
                         Ok(name) => names.push(name),
                         Err(error) => view.notice = Some(error.to_string()),
                     }
+                }
+                if place == Place::Library {
+                    view.refresh_library(cx);
+                    return cx.notify();
                 }
                 view.edit_draft_of(place, fresh, cx, |draft| draft.files.extend(names));
             });
@@ -1218,6 +1243,7 @@ impl Workspace {
         let main = match self.place {
             Place::New | Place::NewClient => self.new_chat(cx),
             Place::About => self.about_page(cx),
+            Place::Library => self.library_page(window, cx),
             Place::Chat(_) => self.wide_chat(cx),
         };
         row.child(self.steady("side", c.side, side))

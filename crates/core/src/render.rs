@@ -93,12 +93,22 @@ fn draw(
     Ok((picture, layers))
 }
 
+const MAX_FILE_BYTES: u64 = 256 << 20;
+const MAX_DECODED_BYTES: u64 = 512 << 20;
+
 pub fn open(path: &Path) -> Result<DynamicImage> {
     let name = || path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if path.metadata()?.len() > MAX_FILE_BYTES {
+        bail!("«{}» слишком большой", name());
+    }
     let mut decoder = ImageReader::open(path)?
         .with_guessed_format()?
         .into_decoder()
         .with_context(|| format!("«{}» не открывается как картинка", name()))?;
+    // Маленький файл может обещать картинку на десятки гигабайт.
+    if decoder.total_bytes() > MAX_DECODED_BYTES {
+        bail!("«{}» слишком большой", name());
+    }
     let turn = decoder.orientation()?;
     let mut picture = DynamicImage::from_decoder(decoder)
         .with_context(|| format!("«{}» не открывается как картинка", name()))?;

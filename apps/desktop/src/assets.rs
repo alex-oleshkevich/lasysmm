@@ -28,6 +28,7 @@ icons!(
     "comment",
     "dots",
     "file",
+    "grid",
     "heart",
     "music",
     "pause",

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -22,7 +22,7 @@ use crate::model::{
 use crate::release::Server;
 use crate::settings::{ImageKind, Settings};
 use crate::store::{Store, write_whole};
-use crate::{about, dates, media, prompt, reel, render, search, skills, texts};
+use crate::{about, dates, library, media, prompt, reel, render, search, skills, texts};
 
 const MAX_STEPS: usize = 40;
 const MAX_TITLE: usize = 40;
@@ -179,6 +179,7 @@ impl Agents {
             base: Mutex::default(),
             seen: Mutex::default(),
             has_video: AtomicBool::default(),
+            looked: Mutex::default(),
         };
         let task = RUNTIME.spawn(async move {
             let outcome = work.run().await;
@@ -327,15 +328,6 @@ pub fn answer_proposal(store: &Store, chat_id: i64, message: usize, is_accepted:
     })
 }
 
-fn has_ext(name: &str, known: &[&str]) -> bool {
-    let ext = Path::new(name).extension().unwrap_or_default().to_string_lossy().to_lowercase();
-    known.contains(&ext.as_str())
-}
-
-fn is_picture(name: &str) -> bool {
-    has_ext(name, &["jpg", "jpeg", "png", "webp"])
-}
-
 /// Те же куски в другом порядке — это один заход, а не два. Отрывки одной съёмки считаются разными кусками.
 fn check_pieces<'a>(
     scenes: impl Iterator<Item = &'a Scene>,
@@ -343,14 +335,18 @@ fn check_pieces<'a>(
     place: impl Fn(&str) -> PathBuf,
 ) -> Result<()> {
     // У снимка время внутри файла ничего не меняет.
-    let start = |clip: &Clip| if is_picture(&clip.file) { 0 } else { clip.from_ms / 1000 };
+    let start = |clip: &Clip| {
+        if library::kind(&clip.file) == Some(library::Kind::Picture) { 0 } else { clip.from_ms / 1000 }
+    };
     let sets: Vec<BTreeSet<_>> = scenes
         .filter(|scene| scene.is_video())
         .map(|scene| scene.clips.iter().map(|clip| (place(&clip.file), start(clip))).collect())
         .collect();
     let clips = sets.iter().flatten();
     let has_choice = material > 1
-        || clips.clone().any(|(file, _)| !is_picture(&file.to_string_lossy()))
+        || clips
+            .clone()
+            .any(|(file, _)| library::kind(&file.to_string_lossy()) != Some(library::Kind::Picture))
         || clips.clone().collect::<BTreeSet<_>>().len() > 1;
     if has_choice && (1..sets.len()).any(|i| sets[..i].contains(&sets[i])) {
         bail!(
@@ -564,6 +560,8 @@ struct Work {
     /// Сколько она видела и с какой версией работала, когда просила нынешние инструменты.
     seen: Mutex<(usize, Option<u32>)>,
     has_video: AtomicBool,
+    /// Файлы, которые модель правда видела, и их размер: только им она может дать описание.
+    looked: Mutex<HashMap<PathBuf, u64>>,
 }
 
 enum Outcome {
@@ -691,7 +689,7 @@ impl Work {
                 &client,
                 &self.store.about(client.id),
                 &self.store.shared(),
-                &self.store.files(client.id),
+                &self.lines(client.id),
                 &captions,
                 &dates::now_line(Local::now()),
             )
@@ -714,7 +712,14 @@ impl Work {
 
         for _ in 0..MAX_STEPS {
             let reply = self.ask(&llm, &messages, &tools).await?;
-            let text = reply.text.trim().to_owned();
+            let (text, notes) = library::split_notes(&reply.text);
+            for (file, about) in notes {
+                self.describe_seen(file, about)?;
+            }
+            // До новых сообщений: приложенное в них эта модель ещё не видела.
+            for call in &reply.calls {
+                self.note(call)?;
+            }
             let before = self.read.load(Ordering::Relaxed);
             *media::lock(&self.seen) = (before, *media::lock(&self.base));
             let (news, is_asked) = self.news().await?;
@@ -1024,10 +1029,76 @@ impl Work {
             .take(SEEN)
             .filter_map(|name| Some((name.clone(), self.store.file(client_id, name).ok()?)))
             .collect();
-        Ok(spawn_blocking(move || {
-            paths.iter().flat_map(|(name, path)| file_parts(name, path)).collect::<Vec<_>>()
+        let shown = spawn_blocking(move || {
+            let show = |(name, path): (String, PathBuf)| {
+                let size = path.metadata().map_or(0, |info| info.len());
+                (file_parts(&name, &path), path, size)
+            };
+            paths.into_iter().map(show).collect::<Vec<_>>()
         })
-        .await?)
+        .await?;
+        let mut looked = self.looked.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(shown
+            .into_iter()
+            .flat_map(|(parts, path, size)| {
+                // Без картинки в ответе одни технические данные: описывать по ним нечего.
+                if parts.len() > 1 {
+                    looked.insert(path, size);
+                }
+                parts
+            })
+            .collect())
+    }
+
+    fn lines(&self, client_id: i64) -> Vec<String> {
+        let notes = self.store.notes(client_id);
+        self.store.files(client_id).iter().map(|name| library::line(name, &notes)).collect()
+    }
+
+    /// Описания идут вместе с основным ответом: отдельный запрос ради них был бы платным.
+    fn note(&self, call: &Call) -> Result<()> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Noted {
+            seen: Vec<Note>,
+        }
+        #[derive(Deserialize)]
+        struct Note {
+            file: String,
+            about: String,
+        }
+        let noted: Noted = arguments(call).unwrap_or_default();
+        for note in noted.seen.into_iter().take(SEEN * 2) {
+            self.describe_seen(&note.file, &note.about)?;
+        }
+        Ok(())
+    }
+
+    fn describe_seen(&self, name: &str, about: &str) -> Result<()> {
+        let path = self.store.file(self.client_id()?, name);
+        let looked = self.looked.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Файл могли заменить, пока модель отвечала.
+        let is_seen = path.is_ok_and(|path| {
+            looked.get(&path).is_some_and(|size| path.metadata().is_ok_and(|info| info.len() == *size))
+        });
+        drop(looked);
+        if is_seen {
+            self.describe(name, about);
+        }
+        Ok(())
+    }
+
+    /// Агент забыл описание — по словам заказа файл тоже найдётся.
+    fn describe_made(&self, name: &str, about: &str, prompt: &str) {
+        self.describe(name, if about.trim().is_empty() { prompt } else { about });
+    }
+
+    /// Файл уже готов и оплачен: без описания он только хуже ищется.
+    fn describe(&self, name: &str, about: &str) {
+        let described = self.client_id().and_then(|id| self.store.describe(id, name, about));
+        if let Err(error) = described {
+            tracing::warn!(error = format!("{error:#}"), "описание файла");
+        }
     }
 
     async fn call(&self, call: &Call) -> Result<Done, Failed> {
@@ -1048,8 +1119,9 @@ impl Work {
             "list_files" => {
                 let ListFiles { query } = arguments(call)?;
                 let (store, id) = (self.store.clone(), self.client_id()?);
-                let files = spawn_blocking(move || store.files(id)).await.map_err(anyhow::Error::from)?;
-                Ok(Done::Text(listing(&files, &query)))
+                let files = spawn_blocking(move || (store.files(id), store.notes(id)));
+                let (files, notes) = files.await.map_err(anyhow::Error::from)?;
+                Ok(Done::Text(listing(&files, &notes, &query)))
             }
             "read_file" => {
                 let ReadFile { file, from } = arguments(call)?;
@@ -1471,6 +1543,7 @@ impl Work {
                 let ext = if sound.starts_with(b"RIFF") { "wav" } else { "mp3" };
                 let name = self.store.save_file(client_id, &format!("{}.{ext}", asked.name), &sound)?;
                 self.remember_made(format!("музыка «{name}»{order}"))?;
+                self.describe_made(&name, &asked.about, &asked.prompt);
                 name
             }
         };
@@ -1524,7 +1597,9 @@ impl Work {
     /// Сколько снимков и видео есть для поста: приложенные к чату, а без них все у клиента.
     fn material(&self) -> Result<usize> {
         let chat = self.store.chat(self.chat_id)?;
-        let is_media = |name: &&String| is_picture(name) || has_ext(name, &["mp4", "mov", "m4v", "webm"]);
+        let is_media = |name: &&String| {
+            matches!(library::kind(name), Some(library::Kind::Picture | library::Kind::Video))
+        };
         let files = chat.messages.iter().filter_map(|message| match message {
             Message::User { files, .. } => Some(files),
             _ => None,
@@ -1630,6 +1705,7 @@ impl Work {
         .await
         .map_err(anyhow::Error::from)??;
         self.remember_made(format!("картинка «{name}»{order}"))?;
+        self.describe_made(&name, &asked.about, &asked.prompt);
         let seen = self.pictures(client_id, std::slice::from_ref(&name)).await?;
         Ok(Done::Look(format!("Готово, файл «{name}». Он ниже, проверь."), seen))
     }
@@ -1720,6 +1796,7 @@ impl Work {
                 };
                 let name = self.store.save_file(client_id, &format!("{}.mp4", asked.name), &made)?;
                 self.remember_made(format!("видео «{name}»{order}"))?;
+                self.describe_made(&name, &asked.about, &asked.prompt);
                 forget()?;
                 name
             }
@@ -1750,10 +1827,13 @@ fn refused(error: LlmError) -> Failed {
     }
 }
 
-fn listing(files: &[String], query: &str) -> String {
-    let query = query.trim().to_lowercase();
-    let found: Vec<&str> =
-        files.iter().filter(|name| name.to_lowercase().contains(&query)).map(String::as_str).collect();
+fn listing(files: &[String], notes: &BTreeMap<String, String>, query: &str) -> String {
+    let about = |name: &str| notes.get(name).map_or("", String::as_str);
+    let found: Vec<String> = files
+        .iter()
+        .filter(|name| library::is_match(query, name, about(name)))
+        .map(|name| library::line(name, notes))
+        .collect();
     if found.is_empty() {
         return "Таких файлов нет.".into();
     }
@@ -1893,6 +1973,8 @@ struct Compose {
     prompt: String,
     bpm: u32,
     name: String,
+    #[serde(default)]
+    about: String,
 }
 
 #[derive(Deserialize)]
@@ -2016,6 +2098,8 @@ struct AskedVideo {
     image: Option<String>,
     seconds: u32,
     name: String,
+    #[serde(default)]
+    about: String,
 }
 
 #[derive(Deserialize)]
@@ -2025,6 +2109,8 @@ struct AskedImage {
     #[serde(default)]
     references: Vec<String>,
     name: String,
+    #[serde(default)]
+    about: String,
     #[serde(default)]
     format: Format,
 }
