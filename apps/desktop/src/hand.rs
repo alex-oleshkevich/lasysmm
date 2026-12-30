@@ -125,7 +125,7 @@ impl Hand {
 
 // GPUI читает байты как BGRA.
 fn picture(mut pixels: RgbaImage) -> Arc<RenderImage> {
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Arc::new(RenderImage::new(vec![Frame::new(pixels)]))
@@ -166,19 +166,20 @@ impl Workspace {
         matches!(self.place, Place::Chat(id) if self.hand.working.contains_key(&id))
     }
 
+    /// Сборка той версии, что сейчас на экране.
+    fn working(&self) -> Option<&Working> {
+        let chat = self.chat()?;
+        self.hand.working.get(&chat.id).filter(|working| Some(working.from) == chat.version)
+    }
+
     /// Кадр с ещё не собранными правками.
     fn hand_scene(&self) -> Option<Scene> {
-        let working = match self.place {
-            Place::Chat(id) => self.hand.working.get(&id),
-            _ => None,
-        };
-        working.map(|working| working.scene.clone()).or_else(|| self.scene().cloned())
+        self.working().map(|working| working.scene.clone()).or_else(|| self.scene().cloned())
     }
 
     /// Пока версия собирается, рамки стоят по новым местам, а не по прежним.
     pub fn hand_layers(&self) -> Option<Vec<Layer>> {
-        let Place::Chat(id) = self.place else { return None };
-        let scene = &self.hand.working.get(&id)?.scene;
+        let scene = &self.working()?.scene;
         let slide = scene.slides.get(self.slide)?;
         let texts = slide.texts.iter().filter(|text| !text.text.trim().is_empty());
         Some(texts.map(|text| Layer { slide: self.slide as u32, ..layer_of(text, scene.format) }).collect())
@@ -627,12 +628,12 @@ impl Workspace {
     /// Esc: сначала закрывается самое верхнее.
     pub fn hand_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let hand = &mut self.hand;
-        if std::mem::take(&mut hand.is_picking_font)
+        let is_closed = std::mem::take(&mut hand.is_picking_font)
             || hand.writing.take().is_some()
             || hand.drag.take().is_some()
-        {
-        } else if hand.crop.take().is_some() {
-        } else if hand.picked.take().is_none() {
+            || hand.crop.take().is_some()
+            || hand.picked.take().is_some();
+        if !is_closed {
             return false;
         }
         if hand.crop.is_none() {
