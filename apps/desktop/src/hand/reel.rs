@@ -176,11 +176,12 @@ impl Workspace {
 
     /// Узнаёт длину файлов ролика: дальше неё кусок не тянется.
     pub fn load_lengths(&mut self, cx: &mut Context<Self>) {
-        let (Some(scene), Some(chat)) = (self.scene(), self.chat()) else { return };
-        if self.hand.reel.client != chat.client_id {
-            self.hand.reel.client = chat.client_id;
+        let Some(client) = self.chat().map(|chat| chat.client_id) else { return };
+        if self.hand.reel.client != client {
+            self.hand.reel.client = client;
             self.hand.reel.lengths.clear();
         }
+        let Some(scene) = self.scene() else { return };
         let music = scene.music.iter().map(|music| &music.file);
         let names: Vec<String> = scene
             .clips
@@ -193,7 +194,7 @@ impl Workspace {
         if names.is_empty() {
             return;
         }
-        let (client, store) = (chat.client_id, hub(cx).store.clone());
+        let store = hub(cx).store.clone();
         let work = cx.background_spawn(async move {
             let length = |name: &String| {
                 if kind(name) == Some(Kind::Picture) {
