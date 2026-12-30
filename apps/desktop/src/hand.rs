@@ -932,7 +932,9 @@ impl Workspace {
         };
         let has_box = text.box_color.is_some();
         // Плашка контрастна буквам.
-        let box_color = if text.color.eq_ignore_ascii_case(COLORS[1]) { COLORS[0] } else { COLORS[1] };
+        let is_dark = render::rgb(&text.color)
+            .is_some_and(|[r, g, b]| 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) < 128_000);
+        let box_color = if is_dark { COLORS[0] } else { COLORS[1] };
         let panel = ui::menu(cx)
             .relative()
             .w(px(panel_w))
