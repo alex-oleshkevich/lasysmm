@@ -2,9 +2,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Div, ElementId, Entity, FontWeight, ImgResourceLoader,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, Stateful, Subscription, Window,
-    canvas, deferred, div, prelude::*, px,
+    Animation, AnimationExt, AnyElement, Context, Div, ElementId, Entity, FontWeight, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, Stateful, Subscription, Window, canvas, deferred,
+    div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::window_paddings;
@@ -113,7 +113,7 @@ impl Workspace {
         if self.shown.as_ref() == Some(&path) {
             return;
         }
-        let read = window.use_asset::<ImgResourceLoader>(&path.clone().into(), cx);
+        let read = ui::read(&path, window, cx);
         if read.is_none() && self.shown.is_some() {
             return;
         }
