@@ -12,7 +12,9 @@ use gpui::{
 use gpui_component::input::{InputEvent, RopeExt, TextareaState};
 use gpui_component::resizable::{HandleEdge, resize_handle};
 use gpui_component::{TitleBar, window_paddings};
-use lasysmm_core::agent::{add_client, answer_proposal, choose_idea, folder_for, hand_over, open_folder};
+use lasysmm_core::agent::{
+    add_client, answer_proposal, choose_idea, folder_for, hand_over, open_folder, swap_section,
+};
 use lasysmm_core::library::kind;
 use lasysmm_core::model::{Chat, ChatKind, Client, Draft, Mark, Message, Version};
 use lasysmm_core::store::{Store, write_whole};
@@ -146,7 +148,7 @@ pub struct Workspace {
     pub library: Library,
     pub focus: FocusHandle,
     welcome: Option<Entity<SettingsView>>,
-    said: usize,
+    said: Option<(usize, usize)>,
     hint: &'static str,
     keep_widths: Option<Task<()>>,
     _watch: Task<()>,
@@ -275,7 +277,7 @@ impl Workspace {
             library: Library::new(window, cx),
             focus: cx.focus_handle(),
             welcome: None,
-            said: 0,
+            said: Some((0, 0)),
             hint: "",
             keep_widths: None,
             _watch: watch,
@@ -319,14 +321,17 @@ impl Workspace {
         self.refresh_stage(window, cx);
         self.refresh_release(window, cx);
         let (messages, lines) = self.lines(cx);
-        if self.said == usize::MAX {
+        let said = Some((messages, lines));
+        if self.said.is_none() {
             self.seen = (messages, lines);
         }
         self.seen.1 = self.seen.1.min(lines);
-        let said = messages + lines;
         if said != self.said {
+            let is_at_end = self.scroll.max_offset().y + self.scroll.offset().y < px(8.0);
+            if self.said.is_none() || is_at_end {
+                self.scroll.scroll_to_bottom();
+            }
             self.said = said;
-            self.scroll.scroll_to_bottom();
         }
         cx.notify();
     }
@@ -492,7 +497,7 @@ impl Workspace {
         self.shown = None;
         self.under = None;
         self.open_steps.clear();
-        self.said = usize::MAX;
+        self.said = None;
         if let Some(client_id) = self.chat().map(|chat| chat.client_id) {
             self.pick_client(client_id, cx);
         }
@@ -569,6 +574,7 @@ impl Workspace {
                 }
                 self.composer.update(cx, |input, cx| input.set_value("", window, cx));
                 self.place = Place::Chat(id);
+                self.scroll.scroll_to_bottom();
                 self.reload(window, cx);
                 if let Some(client) = self.chat().map(|chat| chat.client_id) {
                     self.pick_client(client, cx);
@@ -680,6 +686,15 @@ impl Workspace {
                 Some("В этой карточке есть адрес сайта. Если он нужен, напишите его в чат сами".into());
         }
         hides
+    }
+
+    pub fn swap_section(&mut self, nth: usize, cx: &mut Context<Self>) {
+        let Place::Chat(id) = self.place else { return };
+        self.save_about(cx);
+        if let Err(error) = swap_section(&hub(cx).store, id, nth) {
+            self.notice = Some(format!("Документ не сохранился: {error}"));
+        }
+        cx.notify();
     }
 
     pub fn take_topic(&mut self, title: String, window: &mut Window, cx: &mut Context<Self>) {
