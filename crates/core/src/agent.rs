@@ -499,6 +499,10 @@ fn tools_for(kind: ChatKind, silent: bool) -> Vec<Value> {
     }
 }
 
+fn is_offered(tools: &[Value], name: &str) -> bool {
+    tools.iter().any(|tool| tool["function"]["name"] == name)
+}
+
 fn edited(part: Part, version: Option<u32>, was: &str, now: &str) -> Value {
     let of = version.map(|n| format!(", версия {n}")).unwrap_or_default();
     let said = format!("{}{of} — моя правка, без тебя.\nБыло: {was}\nСтало: {now}", part.title());
@@ -739,7 +743,7 @@ impl Work {
             *media::lock(&self.seen) = (before, *media::lock(&self.base));
             let (news, is_asked) = self.news().await?;
             // Пока агент работал, человек мог написать, что делать: тогда со следующего шага собирать можно.
-            let was_silent = silent;
+            let offered = tools.clone();
             if silent {
                 silent = is_silent(&self.store.chat(self.chat_id)?, self.read.load(Ordering::Relaxed));
                 tools = tools_for(chat.kind, silent);
@@ -762,8 +766,11 @@ impl Work {
 
             let results = join_all(reply.calls.iter().map(|call| async move {
                 // Модель может позвать и то, чего ей не давали.
-                if was_silent && prompt::MAKING.contains(&call.name.as_str()) {
-                    return Err(Failed::Tool(anyhow!("сначала спроси человека, что сделать с файлами")));
+                if !is_offered(&offered, &call.name) {
+                    return Err(Failed::Tool(anyhow!(
+                        "{} сейчас недоступен: если не ясно, что нужно, спроси человека",
+                        call.name
+                    )));
                 }
                 self.call(call).await
             }))
@@ -2322,6 +2329,11 @@ mod tests {
         assert!(!is_silent(&made, 1));
         let recon = Chat { messages: vec![said("")], kind: ChatKind::About, ..Chat::default() };
         assert!(!is_silent(&recon, 1));
+        for name in ["ideas", "build", "make_image", "make_video", "compose"] {
+            assert!(!is_offered(&tools_for(ChatKind::Post, true), name), "{name}");
+            assert!(!is_offered(&tools_for(ChatKind::About, false), name), "{name}");
+            assert!(is_offered(&tools_for(ChatKind::Post, false), name), "{name}");
+        }
     }
 
     #[test]

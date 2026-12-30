@@ -335,7 +335,7 @@ pub fn post_tools() -> Vec<Value> {
     tools
 }
 
-pub const MAKING: [&str; 5] = ["ideas", "build", "make_image", "make_video", "compose"];
+const MAKING: [&str; 5] = ["ideas", "build", "make_image", "make_video", "compose"];
 
 /// Пока человек не сказал ни слова, собирать нечего, а заказы стоят денег.
 pub fn silent_tools() -> Vec<Value> {
