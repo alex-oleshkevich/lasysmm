@@ -59,7 +59,7 @@ def text_of(message):
 
 def is_said(message):
     """Слова человека, а не снимки после look: у тех первой идёт подпись «имя файла»."""
-    return message["role"] == "user" and bool(text_of(message).strip()) and not text_of(message).startswith(("«", "Уже готово"))
+    return message["role"] == "user" and bool(text_of(message).strip()) and not text_of(message).startswith(("«", "Уже готово", "Приписка приложения"))
 
 
 def files_of(system):
@@ -565,6 +565,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(202, {"id": "job", "status": "pending"})
             return
         messages = body["messages"]
+        # Как Gemini: запрос, который кончается репликой модели, не принимает.
+        if messages[-1]["role"] == "assistant":
+            self.send_json(400, {"error": {"message": "This Gemini model does not support assistant prefill", "code": 400}})
+            return
         if any(tool.get("type") == "openrouter:web_search" for tool in body.get("tools", [])):
             time.sleep(DELAY)
             found = f"Петля — отзывы\n{SITE}/reviews\nМягкий, не колется\n\nТёплый дом\n{SITE}\nВязаные вещи, видео каждый день"

@@ -759,6 +759,10 @@ impl Work {
                 format!("Уже готово с прошлого раза, второй раз не заказывай:\n{}", chat.made.join("\n"));
             messages.push(json!({ "role": "user", "content": made }));
         }
+        // Так бывает, когда дописанное встало перед вопросом агента или ход повторяют после карточки.
+        if messages.last().is_some_and(|last| last["role"] == "assistant") {
+            messages.push(json!({ "role": "user", "content": prompt::GO_ON }));
+        }
         self.read.store(from_person(&chat).count(), Ordering::Relaxed);
         *media::lock(&self.base) = base(&chat);
         let mut silent = is_silent(&chat, self.read.load(Ordering::Relaxed));
