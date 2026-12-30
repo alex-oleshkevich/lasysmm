@@ -429,8 +429,11 @@ impl Store {
         Ok(())
     }
 
+    /// Прежняя запись с тем же номером остаётся под другим: цена придёт уже новой.
     pub fn rename_spend(&self, reference: &str, new: &str) -> Result<()> {
-        self.db().execute("UPDATE OR IGNORE spend SET ref = ?2 WHERE ref = ?1", params![reference, new])?;
+        let db = self.db();
+        db.execute("UPDATE spend SET ref = ref || ' ' || rowid WHERE ref = ?1", [new])?;
+        db.execute("UPDATE spend SET ref = ?2 WHERE ref = ?1", params![reference, new])?;
         Ok(())
     }
 

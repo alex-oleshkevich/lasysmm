@@ -289,8 +289,9 @@ impl Llm {
         let (response, mut charge) = self.post(Kind::Video, "videos", &body).await?;
         let job: Value = read_json(response, MAX_TEXT_BYTES).await?;
         let id = job["id"].as_str().filter(|id| is_order(id)).ok_or(LlmError::Unreadable)?;
-        // Цена придёт с готовым заказом под тем же номером.
+        // Цена приходит сразу или с готовым заказом под тем же номером.
         charge.name(self.video_reference(id));
+        charge.price(cost(&job["usage"]["cost"]));
         Ok(id.to_owned())
     }
 
@@ -601,11 +602,11 @@ async fn read_stream(
                 return Ok(());
             }
             let chunk: Value = serde_json::from_slice(data).map_err(|_| LlmError::Unreadable)?;
+            // Цену присылают последним куском, бывает и вместе с ошибкой.
+            charge.price(cost(&chunk["usage"]["cost"]));
             if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
                 return Err(body_error(error["code"].as_u64().unwrap_or(502) as u16, error));
             }
-            // Цену присылают последним куском.
-            charge.price(cost(&chunk["usage"]["cost"]));
             let choice = &chunk["choices"][0];
             on_delta(&choice["delta"]);
             finished |= choice["finish_reason"].is_string();

@@ -32,6 +32,8 @@ pub struct View {
     /// Месяц первой записи: раньше листать нечего.
     first: NaiveDate,
     report: Report,
+    /// Журнал не прочитался: ноль вместо суммы был бы неправдой.
+    is_broken: bool,
     open: BTreeSet<String>,
     full: BTreeSet<String>,
 }
@@ -39,7 +41,14 @@ pub struct View {
 impl View {
     pub fn now() -> Self {
         let month = this_month();
-        Self { month, first: month, report: Report::default(), open: BTreeSet::new(), full: BTreeSet::new() }
+        Self {
+            month,
+            first: month,
+            report: Report::default(),
+            is_broken: false,
+            open: BTreeSet::new(),
+            full: BTreeSet::new(),
+        }
     }
 }
 
@@ -54,7 +63,12 @@ fn this_month() -> NaiveDate {
 impl SettingsView {
     pub(super) fn refresh_spend(&mut self, cx: &mut Context<Self>) {
         let store = &hub(cx).store;
-        let entries = store.spent().unwrap_or_default();
+        let spent = store.spent();
+        self.spend.is_broken = spent.is_err();
+        let entries = spent.unwrap_or_else(|error| {
+            tracing::warn!(error = format!("{error:#}"), "расходы не прочитались");
+            Vec::new()
+        });
         let first = entries.first().and_then(|entry| Local.timestamp_opt(entry.at, 0).single());
         self.spend.first = first.map_or_else(this_month, |at| start_of(at.date_naive()));
         self.spend.report = spend::report(
@@ -80,6 +94,9 @@ impl SettingsView {
 
     pub(super) fn spend_page(&self, cx: &mut Context<Self>) -> Div {
         let c = colors(cx);
+        if self.spend.is_broken {
+            return div().text_color(c.dim).child("Расходы не прочитались.");
+        }
         let report = &self.spend.report;
         let month = self.spend.month;
         let is_now = month == this_month();

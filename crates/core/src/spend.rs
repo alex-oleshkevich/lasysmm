@@ -330,13 +330,16 @@ mod tests {
         for usd in [None, Some(1.0), None] {
             meter.settle("video:job", Kind::Video, "Omni", "url", usd);
         }
+        // Сервис повторил номер заказа: первый заказ и его цена не пропадают.
+        meter.charge(Kind::Video, "Omni", "url").name("video:job".into());
+        meter.settle("video:job", Kind::Video, "Omni", "url", Some(1.0));
         store.delete_chat(chat).unwrap();
 
         let entries = store.spent().unwrap();
         let today = Local::now().date_naive();
         let report = report(&entries, &[], &store.clients().unwrap(), today, today);
-        assert_eq!(report.total, Sum { usd: 1.25, count: 3, unknown: 1 });
-        assert_eq!(report.total.money(), "от $1.25");
+        assert_eq!(report.total, Sum { usd: 2.25, count: 4, unknown: 1 });
+        assert_eq!(report.total.money(), "от $2.25");
         assert_eq!(report.owners[0].name, "Петля");
         assert_eq!(report.owners[0].chats[0].0, "Удалённые чаты");
         std::fs::remove_dir_all(root).unwrap();
