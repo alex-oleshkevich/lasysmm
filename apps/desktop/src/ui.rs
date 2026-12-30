@@ -9,6 +9,7 @@ use gpui::{
     ease_out_quint, img, prelude::*, px, svg,
 };
 use gpui_component::text::TextView;
+use gpui_component::tooltip::Tooltip;
 use lasysmm_core::library::{Kind, kind};
 use lasysmm_core::model::Client;
 use lasysmm_core::store::Store;
@@ -109,6 +110,27 @@ pub fn icon_button(
         .hover(|style| style.bg(c.hover))
         .focus_visible(|style| style.bg(c.hover))
         .child(icon(name, 18.0, c.ink))
+}
+
+/// Кнопка-значок в рамке, в высоту с соседними кнопками.
+pub fn square_button(
+    id: impl Into<ElementId>,
+    name: &str,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    let label = label.into();
+    let c = colors(cx);
+    base(id, &label)
+        .size(px(34.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(c.border)
+        .bg(c.paper)
+        .hover(|style| style.bg(c.stage))
+        .focus_visible(|style| style.border_color(c.ink))
+        .child(icon(name, 18.0, c.ink))
+        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
 }
 
 pub fn round_button(
