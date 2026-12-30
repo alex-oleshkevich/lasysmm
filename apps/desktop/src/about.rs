@@ -120,6 +120,8 @@ impl Workspace {
                 .min_w(px(200.0))
                 .children(items)
                 .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                    // Нажатие, что закрыло список, до кнопки не доходит: иначе она открыла бы его снова.
+                    cx.stop_propagation();
                     view.menu = None;
                     cx.notify();
                 }));

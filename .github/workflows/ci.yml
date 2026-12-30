@@ -53,9 +53,11 @@ jobs:
           cargo build --workspace --locked
           mkdir window && cp target/debug/lasysmm target/debug/lasysmm-server window/
           strip window/*
+          # Архив хранит права на запуск, а загрузка артефакта их теряет.
+          tar -C window -cf window.tar lasysmm lasysmm-server
       - if: runner.os == 'Linux' && github.event_name == 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: window
-          path: window
+          path: window.tar
           retention-days: 3
