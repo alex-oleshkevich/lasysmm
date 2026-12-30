@@ -123,17 +123,6 @@ do the curiosity gap.
   b-roll) acts as a micro pattern interrupt and resets the
   habituation curve.
 
-## Repeat the hook in the on-screen text, compressed
-
-If the verbal hook is "I spent four hundred dollars on coffee gear so
-you can skip to the $39 one," the on-screen text isn't the same
-sentence. It's "$400 -> $39." Three or four words that sharpen the
-spoken line.
-
-- Drop the articles.
-- Keep the numbers.
-- Keep the contrast (the "vs," the arrow, the before/after).
-
 ## Tactics to layer on a weak draft
 
 When a hook is technically fine but lifeless, try one of these

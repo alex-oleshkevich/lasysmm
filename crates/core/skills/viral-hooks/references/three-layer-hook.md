@@ -46,10 +46,6 @@ is the face, your visual hook isn't doing work yet.
 
 - **Three to seven words.** Long captions don't read in the first
   second.
-- **Sharpens, doesn't repeat.** If the voice says "I spent four
-  hundred dollars on coffee gear," the text doesn't repeat the
-  sentence. It says "$400 burned." It compresses, escalates, or
-  states the stake.
 - **One idea, big and bold.** High contrast against the background.
   Center or upper-third placement so the platform UI doesn't sit on
   top of it.
@@ -72,8 +68,6 @@ Practical order for drafting:
    frame either shows the payoff, the conflict, or the stake. If
    the voice has to explain what we're looking at, the visual
    isn't pulling weight.
-3. **Write the text last, as a sharpener.** Compress the verbal
-   line. Don't repeat it.
 4. **Pressure-test alignment.** If a viewer watches muted, do they
    get the hook? If they look away, does the voice still pull them
    back? If they're glancing while scrolling, does the text alone

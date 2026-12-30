@@ -20,8 +20,7 @@ LAST LINE     THE LOOP    echo one word from the hook so the replay lands clean.
 ## The loop
 
 **Pick three hooks, not one.** Choose
-three formulas that genuinely fit it, and write the spoken line plus the
-on-screen line for each. Different formulas, not three rewrites of one.
+three formulas that genuinely fit it. Different formulas, not three rewrites of one.
 
 **Write the script** on the winning hook. Plain spoken language, the way the
 user actually talks. Contractions. Short lines. No sentence they would have to
@@ -63,11 +62,8 @@ It is read before it is heard.
 ```
 HOOKS
   #5  Time Collapse   "Proposals used to take me five hours. Twenty minutes now."
-                                  on screen: 5 HOURS -> 20 MIN
   #1  Cost Confession "I billed four hours a week for formatting. For two years."
-                                  on screen: 2 YEARS WASTED
   #9  The Steal       "Steal the proposal template that did it."
-                                  on screen: STEAL THIS
 
 Shooting #5: the ratio is believable, it reads in one glance on screen,
 and the number is yours.

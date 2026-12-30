@@ -26,7 +26,6 @@ Never ask an AI music generator or composer for a track "like" a named living ar
 A good AI music prompt is a score brief with constraints. Include:
 
 - deliverable: duration, instrumental, loop/sting/full cue;
-- edit function: where it enters/exits and what it must hit;
 - structure: sections with approximate timestamps;
 - instrumentation: lead, rhythm, bass, texture, percussion, vocals/no vocals;
 - performance: live, programmed, intimate, aggressive, restrained, imperfect, polished;
