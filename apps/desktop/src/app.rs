@@ -1145,7 +1145,7 @@ impl Workspace {
     }
 }
 
-fn room(window: &Window) -> f32 {
+pub fn room(window: &Window) -> f32 {
     let shadow = window_paddings(window);
     f32::from(window.viewport_size().width - shadow.left - shadow.right)
 }

@@ -1,4 +1,4 @@
-use gpui::{AnyElement, Context, Div, FontWeight, Stateful, deferred, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, FontWeight, Stateful, Window, deferred, div, prelude::*, px};
 use lasysmm_core::model::{Chat, ChatKind, Message, Status};
 
 use crate::app::{Doomed, Edge, Menu, Place, Workspace};

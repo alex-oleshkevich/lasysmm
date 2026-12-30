@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use chrono::{Days, Local, Timelike};
 use gpui::{
-    AnyElement, App, Context, Div, Entity, Focusable, FontWeight, Stateful, Subscription, Window, deferred,
-    div, prelude::*, px,
+    AnyElement, App, Context, Div, Entity, Focusable, FontWeight, Subscription, Window, deferred, div,
+    prelude::*, px,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use lasysmm_core::RUNTIME;
@@ -203,38 +203,47 @@ impl Workspace {
     }
 
     /// Подпись целиком и первый комментарий поверх кадра, их правят прямо здесь.
-    pub fn caption_form(&self, height: f32, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub fn caption_form(&self, height: f32, cx: &mut Context<Self>) -> Option<Div> {
         let c = colors(cx);
         let form = self.release.as_ref().filter(|_| self.is_caption_open)?;
-        Some(
-            div()
-                .id("caption-form")
-                .occlude()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .max_h(px(height * 0.8))
-                .overflow_y_scroll()
-                .p(px(14.0))
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .rounded_b(px(10.0))
-                .border_t_1()
-                .border_color(c.line)
-                .bg(c.paper)
-                .text_color(c.ink)
-                .child(text_field("Подпись", &form.caption, false, cx))
-                .child(text_field("Первый комментарий", &form.comment, false, cx))
-                .child(
-                    div().flex().justify_end().child(
-                        ui::outlined("caption-done", "Готово", cx)
-                            .on_click(cx.listener(|view, _, _, cx| _ = view.close_caption(cx))),
-                    ),
-                )
-                .on_mouse_down_out(cx.listener(|view, _, _, cx| _ = view.close_caption(cx))),
-        )
+        let form = div()
+            .id("caption-form")
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .max_h(px(height * 0.8))
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .rounded_b(px(10.0))
+            .border_t_1()
+            .border_color(c.line)
+            .bg(c.paper)
+            .text_color(c.ink)
+            .child(
+                div()
+                    .id("caption-fields")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(14.0))
+                    .mx(px(-14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(text_field("Подпись", &form.caption, false, cx).flex_none())
+                    .child(text_field("Первый комментарий", &form.comment, false, cx).flex_none()),
+            )
+            .child(
+                div().flex_none().flex().justify_end().child(
+                    ui::outlined("caption-done", "Готово", cx)
+                        .on_click(cx.listener(|view, _, _, cx| _ = view.close_caption(cx))),
+                ),
+            )
+            .on_mouse_down_out(cx.listener(|view, _, _, cx| _ = view.close_caption(cx)));
+        // Клик мимо только закрывает правку: без заслона он ещё и поставил бы метку на кадре.
+        Some(div().absolute().inset_0().occlude().child(form))
     }
 
     pub fn open_release(&mut self, cx: &mut Context<Self>) {
@@ -982,7 +991,7 @@ fn copy_as(files: &[std::path::PathBuf], first: &std::path::Path) -> std::io::Re
 fn text_field(label: &'static str, input: &Entity<TextareaState>, is_elsewhere: bool, cx: &App) -> Div {
     let field = div().child(div().text_size(px(12.0)).text_color(colors(cx).dim).child(label));
     if is_elsewhere {
-        return field.child(input.read(cx).value());
+        return field.child(div().py(px(8.0)).child(input.read(cx).value()));
     }
     field.child(
         Textarea::new(input)
