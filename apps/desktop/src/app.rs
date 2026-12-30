@@ -112,6 +112,7 @@ pub struct Workspace {
     pub menu: Option<Menu>,
     pub field: Option<Field>,
     pub open_steps: HashSet<usize>,
+    pub open_groups: HashSet<String>,
     pub scroll: ScrollHandle,
     pub picture: Rc<Cell<Bounds<Pixels>>>,
     pub player: Option<Entity<PlayerView>>,
@@ -266,6 +267,7 @@ impl Workspace {
             menu: None,
             field: None,
             open_steps: HashSet::new(),
+            open_groups: HashSet::new(),
             scroll: ScrollHandle::new(),
             picture: Rc::default(),
             player: None,
@@ -548,6 +550,7 @@ impl Workspace {
         self.shown = None;
         self.under = None;
         self.open_steps.clear();
+        self.open_groups.clear();
         self.said = None;
         if let Some(client_id) = self.chat().map(|chat| chat.client_id) {
             self.pick_client(client_id, cx);

@@ -16,8 +16,8 @@ use tokio::time::sleep;
 use crate::RUNTIME;
 use crate::llm::{Call, Llm, LlmError, Reply, audio_part, image_part};
 use crate::model::{
-    Chat, ChatKind, Client, Clip, Fix, Format, Idea, Mark, Message, Part, Reference, Scene, Status, Topic,
-    Version,
+    Chat, ChatKind, Client, Clip, Fix, Format, Idea, Line, Mark, Message, Part, Reference, Scene, Status,
+    Topic, Version,
 };
 use crate::release::Server;
 use crate::settings::{ImageKind, Settings};
@@ -93,7 +93,7 @@ pub fn open_folder(store: &Store, folder: &Path) -> Result<(i64, bool)> {
 /// Ход работы, который видит человек.
 #[derive(Clone, Debug)]
 pub struct Live {
-    pub lines: Vec<String>,
+    pub lines: Vec<Line>,
     pub now: String,
     pub since: Instant,
 }
@@ -528,7 +528,7 @@ fn has_refusal(chat: &Chat, is_refusal: fn(&str) -> bool) -> bool {
     })
 }
 
-fn push_steps(chat: &mut Chat, lines: Vec<String>) {
+fn push_steps(chat: &mut Chat, lines: Vec<Line>) {
     if !lines.is_empty() {
         chat.messages.push(Message::Steps { lines });
     }
@@ -597,6 +597,17 @@ impl Work {
             live.now = now.into();
             live.since = Instant::now();
         });
+    }
+
+    /// Сделанное остаётся в чате строкой: следующее действие её не затирает.
+    fn did(&self, (doing, done): (String, String), result: &Result<Done, Failed>) {
+        let line = match result {
+            // Это вопрос человеку: видео ещё не снимали.
+            Ok(Done::Over(say)) if say == texts::VIDEO_QUESTION => return,
+            Ok(_) => Line::Did { did: done, failed: false },
+            Err(_) => Line::Did { did: format!("{doing} — не вышло"), failed: true },
+        };
+        self.edit_live(|live| live.lines.push(line));
     }
 
     fn show(&self, message: Message) {
@@ -734,12 +745,28 @@ impl Work {
                 continue;
             }
             if !text.is_empty() {
-                self.edit_live(|live| live.lines.push(text.clone()));
+                self.edit_live(|live| live.lines.push(Line::Said(text.clone())));
             }
             messages.push(assistant(&text, &reply.calls));
-            self.now(&label(&reply.calls, self.store.next_version(self.chat_id)?));
+            let next_version = self.store.next_version(self.chat_id)?;
+            let labels: Vec<_> = reply
+                .calls
+                .iter()
+                .map(|call| {
+                    let is_many = reply.calls.iter().filter(|other| other.name == call.name).count() > 1;
+                    label(&call.name, next_version, is_many)
+                })
+                .collect();
+            self.now(labels.iter().flatten().next().map_or("Думаю", |(doing, _)| doing));
 
-            let results = join_all(reply.calls.iter().map(|call| self.call(call))).await;
+            let results = join_all(reply.calls.iter().zip(labels).map(|(call, label)| async move {
+                let result = self.call(call).await;
+                if let Some(label) = label {
+                    self.did(label, &result);
+                }
+                result
+            }))
+            .await;
             let mut pictures = Vec::new();
             for (call, result) in reply.calls.iter().zip(results) {
                 // В ошибках и прочих ответах бывает текст самой модели: он не делает адрес знакомым.
@@ -779,9 +806,7 @@ impl Work {
                 messages.push(json!({ "role": "user", "content": pictures }));
             }
             messages.extend(news);
-            if reply.calls.iter().any(|call| call.name != "open_skill") {
-                self.now("Думаю");
-            }
+            self.now("Думаю");
         }
         Err(anyhow!("слишком много шагов, остановился").into())
     }
@@ -2134,27 +2159,31 @@ pub(crate) fn assistant(text: &str, calls: &[Call]) -> Value {
     json!({ "role": "assistant", "content": text, "tool_calls": calls })
 }
 
-fn label(calls: &[Call], next_version: u32) -> String {
-    match calls.first().map(|call| call.name.as_str()) {
-        Some("ideas") => "Собираю три захода".into(),
-        Some("build") => format!("Собираю версию {next_version}"),
-        Some("make_image") if calls.len() > 1 => "Рисую картинки".into(),
-        Some("make_image") => "Рисую картинку".into(),
-        Some("make_video") => "Снимаю видео, это несколько минут".into(),
-        Some("look") => "Смотрю материалы".into(),
-        Some("list_files") => "Смотрю папку".into(),
-        Some("read_file") => "Читаю файл".into(),
-        Some("open_skill") => "Вспоминаю приёмы".into(),
-        Some("listen") => "Слушаю речь".into(),
-        Some("compose") => "Сочиняю музыку".into(),
-        Some("find_references") => "Ищу референсы".into(),
-        Some("search") => "Ищу в сети".into(),
-        Some("insta") => "Смотрю посты в Инстаграме".into(),
-        Some("read_page") => "Читаю страницу".into(),
-        Some("save_picture") => "Сохраняю снимок".into(),
-        Some("about" | "set_client" | "remember") => "Записываю".into(),
-        _ => "Думаю".into(),
-    }
+/// Что пишем, пока инструмент работает, и что остаётся после.
+fn label(name: &str, next_version: u32, is_many: bool) -> Option<(String, String)> {
+    let (doing, done) = match name {
+        "ideas" => ("Собираю три захода", "Собрал три захода"),
+        "build" => {
+            return Some((format!("Собираю версию {next_version}"), format!("Собрал версию {next_version}")));
+        }
+        "make_image" if is_many => ("Рисую картинки", "Нарисовал картинку"),
+        "make_image" => ("Рисую картинку", "Нарисовал картинку"),
+        "make_video" => ("Снимаю видео, это несколько минут", "Снял видео"),
+        "look" => ("Смотрю материалы", "Посмотрел материалы"),
+        "list_files" => ("Смотрю папку", "Посмотрел папку"),
+        "read_file" => ("Читаю файл", "Прочитал файл"),
+        "open_skill" => ("Вспоминаю приёмы", "Вспомнил приёмы"),
+        "listen" => ("Слушаю речь", "Послушал речь"),
+        "compose" => ("Сочиняю музыку", "Сочинил музыку"),
+        "find_references" => ("Ищу референсы", "Поискал референсы"),
+        "search" => ("Ищу в сети", "Поискал в сети"),
+        "insta" => ("Смотрю посты в Инстаграме", "Посмотрел посты в Инстаграме"),
+        "read_page" => ("Читаю страницу", "Прочитал страницу"),
+        "save_picture" => ("Сохраняю снимок", "Сохранил снимок"),
+        "about" | "set_client" | "remember" => ("Записываю", "Записал"),
+        _ => return None,
+    };
+    Some((doing.into(), done.into()))
 }
 
 #[cfg(test)]

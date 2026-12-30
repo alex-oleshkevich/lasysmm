@@ -2,7 +2,7 @@ use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Window, div, prel
 use gpui_component::input::Textarea;
 use gpui_component::text::TextView;
 use lasysmm_core::agent::Live;
-use lasysmm_core::model::{Fix, Idea, Mark, Message, Part, Reference, Topic};
+use lasysmm_core::model::{Fix, Idea, Line, Mark, Message, Part, Reference, Topic};
 
 use crate::app::{Edge, Place, Workspace};
 use crate::hub::hub;
@@ -280,9 +280,7 @@ impl Workspace {
                             })),
                     )
                     .when(is_open, |steps| {
-                        steps.children(
-                            lines.iter().enumerate().map(|(n, line)| self.words(format!("{i}-{n}"), line)),
-                        )
+                        steps.children(self.steps(&i.to_string(), lines, cx).into_iter().map(|(_, row)| row))
                     })
                     .into_any_element()
             }
@@ -537,6 +535,60 @@ impl Workspace {
         }))
     }
 
+    /// Действия подряд сворачиваются в одну строку, слова агента их разделяют. Номер — первой строки.
+    fn steps(&self, id: &str, lines: &[Line], cx: &mut Context<Self>) -> Vec<(usize, AnyElement)> {
+        let mut start = 0;
+        lines
+            .chunk_by(|a, b| matches!((a, b), (Line::Did { .. }, Line::Did { .. })))
+            .map(|group| {
+                let first = start;
+                start += group.len();
+                let row = match group {
+                    [Line::Said(text)] => self.words(format!("{id}-{first}"), text).into_any_element(),
+                    [Line::Did { did, failed }] => action(did.clone(), *failed, cx).into_any_element(),
+                    _ => self.group(format!("{id}-{first}"), group, cx),
+                };
+                (first, row)
+            })
+            .collect()
+    }
+
+    fn group(&self, id: String, lines: &[Line], cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let actions = lines.iter().filter_map(|line| match line {
+            Line::Did { did, failed } => Some((did.as_str(), *failed)),
+            Line::Said(_) => None,
+        });
+        let actions: Vec<(&str, bool)> = actions.collect();
+        let is_open = self.open_groups.contains(&id);
+        let is_failed = actions.last().is_some_and(|(_, failed)| *failed);
+        let chevron = if is_open { "chevron-down" } else { "chevron-right" };
+        let key = id.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                action(summary(&actions), is_failed, cx)
+                    .id(SharedString::from(id))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(c.ink))
+                    .child(ui::icon(chevron, 16.0, c.dim))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if !view.open_groups.remove(&key) {
+                            view.open_groups.insert(key.clone());
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(is_open, |group| {
+                group.children(
+                    actions.iter().map(|(did, failed)| action((*did).to_owned(), *failed, cx).pl(px(25.0))),
+                )
+            })
+            .into_any_element()
+    }
+
     fn live_lines(&self, live: &Live, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let seconds = live.since.elapsed().as_secs();
@@ -545,9 +597,9 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(9.0))
-            .children(live.lines.iter().enumerate().map(|(i, line)| {
-                let line = div().text_color(c.dim).child(self.words(format!("live-{i}"), line));
-                self.fresh_line(("line", i), i >= self.seen.1, line.into_any_element())
+            .children(self.steps("live", &live.lines, cx).into_iter().map(|(i, row)| {
+                let row = div().text_color(c.dim).child(row);
+                self.fresh_line(("line", i), i >= self.seen.1, row.into_any_element())
             }))
             .child(
                 div().h(px(30.0)).flex().items_center().gap(px(9.0)).child(ui::spinner(16.0, cx)).child(now),
@@ -705,4 +757,44 @@ fn place_of(mark: &Mark) -> String {
         (Some(at), None) => clock(at),
         _ => mark.slide.map_or(String::new(), |slide| format!("кадр {}", slide + 1)),
     }
+}
+
+fn action(text: String, failed: bool, cx: &gpui::App) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(9.0))
+        .child(ui::icon(if failed { "close" } else { "check" }, 16.0, colors(cx).dim))
+        .child(div().min_w_0().child(text))
+}
+
+/// Перечень группы: одинаковые действия со счётчиком, из многих видов названы два.
+fn summary(actions: &[(&str, bool)]) -> String {
+    let mut kinds: Vec<(&str, usize)> = Vec::new();
+    for &(did, _) in actions {
+        match kinds.iter_mut().find(|(kind, _)| *kind == did) {
+            Some((_, count)) => *count += 1,
+            None => kinds.push((did, 1)),
+        }
+    }
+    let shown = if kinds.len() > 3 { 2 } else { kinds.len() };
+    let rest: usize = kinds[shown..].iter().map(|(_, count)| count).sum();
+    let mut parts: Vec<String> = kinds[..shown]
+        .iter()
+        .enumerate()
+        .map(|(i, &(did, count))| {
+            let mut letters = did.chars();
+            let first = letters.next().into_iter();
+            let mut part: String =
+                if i == 0 { did.into() } else { first.flat_map(char::to_lowercase).chain(letters).collect() };
+            if count > 1 {
+                part += &format!(" ×{count}");
+            }
+            part
+        })
+        .collect();
+    if rest > 0 {
+        parts.push(format!("ещё действий: {rest}"));
+    }
+    parts.join(", ")
 }
