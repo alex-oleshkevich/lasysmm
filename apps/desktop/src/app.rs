@@ -121,6 +121,8 @@ pub struct Workspace {
     /// Открытый кадр карусели.
     pub slide: usize,
     pub notice: Option<String>,
+    /// Почему окно не закрылось: видно на любом экране, в отличие от notice.
+    pub close_warning: Option<String>,
     pub voice: Option<Voice>,
     /// Сколько записей отдано на разбор.
     pub asked_voice: u64,
@@ -270,6 +272,7 @@ impl Workspace {
             pull: None,
             slide: 0,
             notice: None,
+            close_warning: None,
             voice: None,
             asked_voice: 0,
             troubles: HashMap::new(),
@@ -486,12 +489,12 @@ impl Workspace {
             if std::mem::replace(&mut self.is_closing, true) {
                 return true;
             }
-            self.notice = Some(
+            self.close_warning = Some(
                 "Текст поста не сохранился. Закройте окно ещё раз, чтобы выйти без последней правки".into(),
             );
         } else if self.warn_of_reading() {
             // Оплаченный текст пропал бы вместе с программой.
-            self.notice =
+            self.close_warning =
                 Some("Запись ещё разбирается. Закройте окно ещё раз, чтобы выйти без её текста".into());
         } else {
             return true;
@@ -523,6 +526,7 @@ impl Workspace {
             self.attempt += 1;
             self.drop_adopted(cx);
         }
+        self.close_warning = None;
         self.deleting = None;
         self.copied = None;
         self.is_caption_open = false;
@@ -757,6 +761,11 @@ impl Workspace {
 
     pub fn take_topic(&mut self, title: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.hides_site(&title) {
+            return cx.notify();
+        }
+        // Тема встаёт на место набранного, а отправить её сейчас нельзя.
+        if self.is_dictating() {
+            self.notice = Some("Голос ещё не стал текстом. Выберите тему, когда он появится в поле".into());
             return cx.notify();
         }
         self.drop_topic(&title, false, cx);
@@ -1342,6 +1351,9 @@ impl Render for Workspace {
                     }))
             })
             .child(self.bar(window, cx))
+            .children(self.close_warning.clone().map(|warning| {
+                div().flex_none().px(px(16.0)).py(px(8.0)).bg(c.bad_soft).text_color(c.bad).child(warning)
+            }))
             .child(body)
     }
 }

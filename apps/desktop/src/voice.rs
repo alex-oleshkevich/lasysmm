@@ -125,8 +125,11 @@ impl Workspace {
         at: Target,
         cx: &mut Context<Self>,
     ) {
-        // Запись, оставшуюся от прошлого раза, отказ без записи не стирает.
-        let wav = wav.or_else(|| self.troubles.remove(&at.key).and_then(|old| old.wav));
+        // Прежняя запись ждёт «Повторить» со своей причиной, новый отказ без записи встаёт отдельной строкой.
+        if wav.is_none() && self.troubles.get(&at.key).is_some_and(|old| old.wav.is_some()) {
+            self.notice = Some(text);
+            return cx.notify();
+        }
         self.troubles.insert(at.key, Trouble { wav, text, needs_settings, at });
         cx.notify();
     }
@@ -172,6 +175,7 @@ impl Workspace {
                     return;
                 }
                 view.voice = None;
+                view.close_warning = None;
                 match answered {
                     Ok((Ok(said), _)) => view.put_said(&said, at, window, cx),
                     Ok((Err(error), wav)) => {
