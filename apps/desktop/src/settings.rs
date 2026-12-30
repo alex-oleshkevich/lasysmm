@@ -10,7 +10,7 @@ use lasysmm_core::release::{Server, key_name, waits_on_server};
 use lasysmm_core::settings::{ImageKind, Model, Search, Service, Settings, Theme, openrouter, service_url};
 use lasysmm_core::{RUNTIME, keys};
 
-use crate::app::{CloseSettings, titlebar};
+use crate::app::{CloseSettings, Escape, titlebar};
 use crate::hub::{edit_settings, hub};
 use crate::theme::{self, colors};
 use crate::ui;
@@ -662,6 +662,11 @@ impl SettingsView {
         self.picking = Some((kind, filter, listen));
     }
 
+    fn close_models(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        self.picking = None;
+        cx.notify();
+    }
+
     fn model_list(&self, kind: Use, filter: &Entity<InputState>, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let words = filter.read(cx).value().to_lowercase();
@@ -1005,6 +1010,7 @@ impl Render for SettingsView {
         };
         div()
             .track_focus(&self.focus)
+            .on_action(cx.listener(Self::close_models))
             .on_action(cx.listener(|view, _: &CloseSettings, window, cx| {
                 view.save_search_key(window, cx);
                 window.remove_window();

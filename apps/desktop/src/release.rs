@@ -898,7 +898,14 @@ impl Workspace {
                         }
                     }
                 }
-                Ok(Err(error)) => view.no_dialog(&error, cx),
+                Ok(Err(error)) => {
+                    let dir = hub(cx).store.version_dir(id, n);
+                    let otherwise = format!(
+                        "Окно сохранения не открылось. Возьмите готовые файлы в папке {}",
+                        dir.display()
+                    );
+                    view.no_dialog(&error, otherwise, cx);
+                }
                 _ => {}
             });
         })
