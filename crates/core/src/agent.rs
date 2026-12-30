@@ -17,7 +17,7 @@ use tokio::task::{AbortHandle, spawn_blocking};
 use tokio::time::sleep;
 
 use crate::RUNTIME;
-use crate::llm::{Call, Llm, LlmError, Reply, audio_part, image_part};
+use crate::llm::{Call, Consent, Llm, LlmError, Reply, audio_part, image_part};
 use crate::memory::{SECTION, Watch};
 use crate::model::{
     Asked, Chat, ChatKind, Client, Clip, Fix, Format, Idea, Line, Mark, Message, Part, Reference, Scene,
@@ -273,10 +273,13 @@ impl Agents {
         }
         let _ = self.store.edit_chat(chat_id, |chat| {
             chat.busy = false;
-            chat.asked = None;
+            let was_agreed = chat.asked.take().is_some();
             push_steps(chat, running.live.lines);
             chat.answered = users(chat).count();
             chat.messages.push(Message::Agent { text: "Остановил.".into() });
+            if was_agreed {
+                chat.messages.push(Message::Agent { text: texts::NOT_ORDERED.into() });
+            }
         });
         self.tell_updated(chat_id, &running.updated);
     }
@@ -592,6 +595,45 @@ fn hear(chat: &mut Chat, message: &Message, shown: Option<&Asked>) -> bool {
 /// После того самого «да» человек больше ничего не написал.
 fn is_agreed(chat: &Chat, asked: &Asked) -> bool {
     asked.agreed_at == Some(users(chat).count())
+}
+
+fn is_yes_to(chat: &Chat, order: &Asked) -> bool {
+    chat.asked
+        .as_ref()
+        .is_some_and(|asked| Asked { agreed_at: None, ..asked.clone() } == *order && is_agreed(chat, asked))
+}
+
+/// Пока запрос в пути, согласия в чате нет: ни обрыв, ни «Остановить», ни перезапуск не закажут по нему снова.
+struct OrderConsent {
+    store: Arc<Store>,
+    chat_id: i64,
+    asked: Asked,
+    taken: Mutex<Option<Asked>>,
+}
+
+impl Consent for OrderConsent {
+    fn take(&self) -> bool {
+        let taken = self.store.edit_chat(self.chat_id, |chat| {
+            if is_yes_to(chat, &self.asked) { chat.asked.take() } else { None }
+        });
+        let taken = taken.ok().flatten();
+        media::lock(&self.taken).clone_from(&taken);
+        taken.is_some()
+    }
+
+    fn give_back(&self) -> bool {
+        let Some(taken) = media::lock(&self.taken).take() else { return false };
+        let given = self.store.edit_chat(self.chat_id, |chat| {
+            let is_kept = is_agreed(chat, &taken);
+            if is_kept {
+                chat.asked = Some(taken);
+            } else {
+                chat.messages.push(Message::Agent { text: texts::NOT_ORDERED.into() });
+            }
+            is_kept
+        });
+        given.unwrap_or(false)
+    }
 }
 
 fn push_steps(chat: &mut Chat, lines: Vec<Line>) {
@@ -1574,39 +1616,23 @@ impl Work {
         asked: &Asked,
         order: impl Future<Output = Result<T, LlmError>>,
     ) -> Result<Option<Result<T, LlmError>>> {
-        // Согласие тратится до запроса: ни обрыв, ни «Остановить», ни перезапуск не закажут по нему ещё раз.
-        let agreed = self.take_consent(asked)?;
-        if agreed.is_none() {
+        let is_agreed = is_yes_to(&self.store.chat(self.chat_id)?, asked);
+        if !is_agreed {
             return Ok(None);
         }
-        let made = order.await;
-        if made.as_ref().is_err_and(LlmError::is_unsent) {
-            let is_kept = self.store.edit_chat(self.chat_id, |chat| {
-                chat.asked = agreed.filter(|asked| is_agreed(chat, asked));
-                chat.asked.is_some()
-            })?;
-            if !is_kept {
-                self.show(Message::Agent { text: texts::NOT_ORDERED.into() });
-                return Ok(None);
-            }
+        match order.await {
+            Err(LlmError::Unwanted) => Ok(None),
+            made => Ok(Some(made)),
         }
-        Ok(Some(made))
     }
 
-    fn take_consent(&self, asked: &Asked) -> Result<Option<Asked>> {
-        self.store.edit_chat(self.chat_id, |chat| {
-            let agreed = chat.asked.take_if(|kept| Asked { agreed_at: None, ..kept.clone() } == *asked);
-            agreed.filter(|agreed| is_agreed(chat, agreed))
+    fn for_order(&self, llm: &Llm, asked: &Asked) -> Llm {
+        llm.with_consent(OrderConsent {
+            store: self.store.clone(),
+            chat_id: self.chat_id,
+            asked: asked.clone(),
+            taken: Mutex::default(),
         })
-    }
-
-    /// Пока сервис просит подождать, человек может передумать: тогда заказ больше не отправляем.
-    fn for_order(&self, llm: Llm) -> Result<Llm> {
-        let (store, id) = (self.store.clone(), self.chat_id);
-        let agreed = store.chat(id)?.asked;
-        Ok(llm.wanted_while(move || {
-            agreed.as_ref().is_some_and(|agreed| store.chat(id).is_ok_and(|chat| is_agreed(&chat, agreed)))
-        }))
     }
 
     async fn save_picture(&self, asked: SavePicture) -> Result<Done, Failed> {
@@ -1804,8 +1830,8 @@ impl Work {
         let name = match ready {
             Some(name) => name,
             None => {
-                let llm = self.for_order(llm)?;
                 let ask = order_of(call, &llm, texts::MUSIC_QUESTION, &[]);
+                let llm = self.for_order(&llm, &ask);
                 let Some(sound) = self.paid(&ask, llm.music(&prompt)).await? else {
                     return Ok(Done::Ask(ask));
                 };
@@ -1980,8 +2006,8 @@ impl Work {
         let order = format!("{head}{request}: {about}");
         let question =
             if asked.kind == ImageKind::Edit { texts::EDIT_QUESTION } else { texts::IMAGE_QUESTION };
-        let llm = self.for_order(llm)?;
         let ask = order_of(call, &llm, question, &references);
+        let llm = self.for_order(&llm, &ask);
         let Some(drawn) = self.paid(&ask, llm.image(&asked.prompt, &references, aspect)).await? else {
             return Ok(Done::Ask(ask));
         };
@@ -2019,8 +2045,9 @@ impl Work {
             }
             None => None,
         };
-        let ordered = llm.order_video(&asked.prompt, first_frame.as_deref(), asked.seconds);
         let ask = order_of(call, llm, texts::VIDEO_QUESTION, first_frame.as_slice());
+        let llm = self.for_order(llm, &ask);
+        let ordered = llm.order_video(&asked.prompt, first_frame.as_deref(), asked.seconds);
         let Some(id) = self.paid(&ask, ordered).await? else { return Ok(Err(ask)) };
         let id = id.map_err(refused)?;
         self.remember_made(format!("{ORDERED} «{id}»{order}"))?;
@@ -2036,7 +2063,7 @@ impl Work {
                 )
                 .into());
             }
-            llm => self.for_order(llm?)?,
+            llm => llm?,
         };
         let client_id = self.client_id()?;
         let image = asked.image.as_deref().unwrap_or("нет");
@@ -2903,18 +2930,45 @@ mod tests {
             is(ask(&agents, settings, None, &[]).await, text, ordered);
         }
 
-        // Передумал, пока заказ готовился: согласия больше нет, и отказ виден.
+        // Согласие тратится у самой отправки. Отказ виден сразу, работа могла и не закончиться.
         media::lock(&service).orders.clear();
-        let agreed = Asked { agreed_at: Some(1), ..Asked::default() };
-        let mut working = Chat { busy: true, asked: Some(agreed), ..Chat::default() };
         let no = Message::User { text: "нет".into(), marks: vec![], version: None, files: vec![] };
-        assert!(hear(&mut working, &no, None));
-        assert_eq!(working.asked, None);
-        assert!(!hear(&mut working, &no, None));
-        // И между согласием и отправкой: запрос уже собран, но не уходит.
+        let asked = Asked { question: "Заказать?".into(), ..Asked::default() };
+        let consent = || OrderConsent {
+            store: agents.store.clone(),
+            chat_id: chat,
+            asked: asked.clone(),
+            taken: Mutex::default(),
+        };
+        let agree = || {
+            let agree = |chat: &mut Chat| {
+                chat.asked = Some(Asked { agreed_at: Some(users(chat).count()), ..asked.clone() });
+            };
+            agents.store.edit_chat(chat, agree).unwrap();
+        };
+        agree();
+        let first = consent();
+        assert!(first.take() && !first.take() && !consent().take());
+        agree();
+        assert!(first.take() && first.give_back());
+        // Сервис просит подождать: согласие снова в чате, и «нет» его снимает.
+        let refused = agents.store.edit_chat(chat, |chat| {
+            chat.busy = true;
+            let is_refused = hear(chat, &no, None);
+            chat.busy = false;
+            is_refused
+        });
+        assert!(refused.unwrap() && !first.take());
+        // «Нет» пришло, пока запрос был в пути, а сервис его не принял.
+        agree();
+        assert!(first.take());
+        agents.store.edit_chat(chat, |chat| chat.messages.push(no)).unwrap();
+        assert!(!first.give_back());
+        let told = Message::Agent { text: texts::NOT_ORDERED.into() };
+        assert_eq!(agents.store.chat(chat).unwrap().messages.last(), Some(&told));
         let llm = Llm::of(settings.images.as_ref(), &Meter::chat(&agents.store, chat)).unwrap();
         let before = counted(&agents);
-        let made = llm.wanted_while(|| false).image("r", &[], "4:5").await;
+        let made = llm.with_consent(consent()).image("r", &[], "4:5").await;
         assert!(matches!(made, Err(LlmError::Unwanted)));
         assert_eq!((counted(&agents), media::lock(&service).orders.len()), (before, 0));
         // Пока сервис просил подождать, человек передумал: второй раз заказ не уходит, и отказ виден.

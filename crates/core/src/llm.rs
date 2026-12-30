@@ -60,7 +60,7 @@ impl LlmError {
 
     /// Заказ не приняли: денег он точно не стоил, и «Повторить» может отправить тот же самый.
     pub fn is_unsent(&self) -> bool {
-        matches!(self, Self::Rate | Self::Offline | Self::Unwanted)
+        matches!(self, Self::Rate | Self::Offline)
     }
 
     fn is_passing(&self) -> bool {
@@ -74,6 +74,14 @@ impl From<reqwest::Error> for LlmError {
     }
 }
 
+/// Согласие на один заказ: тратится у самой отправки и возвращается, если сервис заказ не принял.
+pub trait Consent: Send + Sync {
+    fn take(&self) -> bool;
+    /// `false` — за это время человек передумал.
+    fn give_back(&self) -> bool;
+}
+
+#[derive(Clone)]
 pub struct Llm {
     http: Client,
     base: String,
@@ -82,8 +90,7 @@ pub struct Llm {
     /// Название модели и счётчик расходов; без счётчика только тесты.
     name: String,
     meter: Option<Meter>,
-    /// Нужен ли ещё заказ: спрашиваем перед каждой отправкой.
-    is_wanted: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    consent: Option<Arc<dyn Consent>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -149,12 +156,12 @@ impl Llm {
             model: model.id.clone(),
             name: model.name.clone(),
             meter: Some(meter.clone()),
-            is_wanted: None,
+            consent: None,
         })
     }
 
-    pub fn wanted_while(self, is_wanted: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        Self { is_wanted: Some(Arc::new(is_wanted)), ..self }
+    pub fn with_consent(&self, consent: impl Consent + 'static) -> Self {
+        Self { consent: Some(Arc::new(consent)), ..self.clone() }
     }
 
     fn charge(&self, kind: Kind) -> Charge {
@@ -182,8 +189,8 @@ impl Llm {
             // До отправки: остановленный на полпути запрос сервис мог уже выполнить.
             let charge = self.charge(kind);
             let request = self.http.post(format!("{}/{path}", self.base)).bearer_auth(&self.key).json(body);
-            // Запрос со снимками собирается не сразу: спрашиваем, когда осталось только отправить.
-            if self.is_wanted.as_ref().is_some_and(|is_wanted| !is_wanted()) {
+            // Запрос со снимками собирается не сразу: согласие тратим, когда осталось только отправить.
+            if self.consent.as_ref().is_some_and(|consent| !consent.take()) {
                 charge.free();
                 return Err(LlmError::Unwanted);
             }
@@ -206,6 +213,9 @@ impl Llm {
                 }
                 Ok(Err(error)) => return Err(error.into()),
             };
+            if self.consent.as_ref().is_some_and(|consent| !consent.give_back()) {
+                return Err(LlmError::Unwanted);
+            }
             if attempt >= attempts {
                 return Err(error);
             }
@@ -740,7 +750,7 @@ mod tests {
             model: "model".into(),
             name: "model".into(),
             meter: None,
-            is_wanted: None,
+            consent: None,
         };
         let serve = async {
             let mut asked = Vec::new();
