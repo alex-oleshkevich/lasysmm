@@ -128,9 +128,7 @@ impl Llm {
     }
 
     fn charge(&self, kind: Kind) -> Charge {
-        // Поиск в отчёте идёт одной строкой, без модели.
-        let name = if kind == Kind::Search { "" } else { &self.name };
-        self.meter.as_ref().map_or_else(Charge::none, |meter| meter.charge(kind, name, &self.base))
+        self.meter.as_ref().map_or_else(Charge::none, |meter| meter.charge(kind, &self.name, &self.base))
     }
 
     /// Платный запрос повторяется сам, только если отказ точно ничего не стоил.
@@ -146,7 +144,9 @@ impl Llm {
                 Ok(Ok(response)) if response.status().is_success() => return Ok((response, charge)),
                 Ok(Ok(response)) => {
                     let wait = retry_after(&response);
-                    charge.free();
+                    if was_free(response.status()) {
+                        charge.free();
+                    }
                     match refusal(response).await {
                         LlmError::Rate => (LlmError::Rate, wait),
                         error => return Err(error),
@@ -228,7 +228,9 @@ impl Llm {
             Ok(sent) => sent?,
         };
         if !response.status().is_success() {
-            charge.free();
+            if was_free(response.status()) {
+                charge.free();
+            }
             return Err(refusal(response).await);
         }
         let answer: Value = read_json(response, MAX_TEXT_BYTES).await?;
@@ -297,9 +299,9 @@ impl Llm {
     }
 
     fn price_video(&self, id: &str, usd: Option<f64>) {
-        let mut charge = self.charge(Kind::Video);
-        charge.name(self.video_reference(id));
-        charge.price(usd);
+        if let Some(meter) = &self.meter {
+            meter.settle(&self.video_reference(id), Kind::Video, &self.name, &self.base, usd);
+        }
     }
 
     /// Заказ уже оплачен, поэтому обрыв связи ожидание не прерывает.
@@ -326,8 +328,8 @@ impl Llm {
                     done => return done,
                 },
                 Some("failed" | "cancelled" | "expired") => {
-                    // За несделанное видео сервис денег не берёт.
-                    self.price_video(id, cost(&job["usage"]["cost"]).or(Some(0.0)));
+                    // Неудачное видео тоже могли посчитать: без цены в ответе она неизвестна.
+                    self.price_video(id, cost(&job["usage"]["cost"]));
                     let error = &job["error"];
                     let reason =
                         error.as_str().or(error["message"].as_str()).unwrap_or("видео не получилось");
@@ -567,6 +569,11 @@ impl Streamed {
             calls: self.calls.into_values().filter(|call| !call.name.is_empty()).collect(),
         }
     }
+}
+
+/// После ошибки сервера запрос всё ещё могли выполнить и посчитать.
+pub(crate) fn was_free(status: StatusCode) -> bool {
+    status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT
 }
 
 async fn read_stream(

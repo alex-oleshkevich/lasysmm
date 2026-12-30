@@ -131,12 +131,30 @@ impl Meter {
     }
 
     pub(crate) fn charge(&self, kind: Kind, model: &str, service: &str) -> Charge {
-        let entry = Entry { kind, model: model.into(), service: service.into(), ..self.entry.clone() };
-        Charge(Some((self.store.clone(), new_id(0), entry)))
+        let reference = new_id(0);
+        let entry = self.entry(kind, model, service);
+        record(&self.store, &reference, &entry);
+        Charge(Some((self.store.clone(), reference, entry)))
+    }
+
+    /// Дописывает цену заказа, сделанного раньше.
+    pub(crate) fn settle(&self, reference: &str, kind: Kind, model: &str, service: &str, usd: Option<f64>) {
+        record(&self.store, reference, &Entry { usd, ..self.entry(kind, model, service) });
+    }
+
+    fn entry(&self, kind: Kind, model: &str, service: &str) -> Entry {
+        let at = Local::now().timestamp();
+        Entry { at, kind, model: model.into(), service: service.into(), ..self.entry.clone() }
     }
 }
 
-/// Записывается, когда пропадает: оборванный и остановленный запрос тоже мог стоить денег.
+fn record(store: &Store, reference: &str, entry: &Entry) {
+    if let Err(error) = store.record_spend(reference, entry) {
+        tracing::warn!(error = format!("{error:#}"), "расход не записался");
+    }
+}
+
+/// Записан без цены ещё до отправки: закрытое приложение и оборванный запрос из счёта не выпадают.
 pub(crate) struct Charge(Option<(Arc<Store>, String, Entry)>);
 
 impl Charge {
@@ -146,30 +164,28 @@ impl Charge {
     }
 
     pub(crate) fn price(&mut self, usd: Option<f64>) {
-        if let Some((.., entry)) = &mut self.0 {
-            entry.usd = usd.or(entry.usd);
+        if let (Some((store, reference, entry)), Some(usd)) = (&mut self.0, usd) {
+            entry.usd = Some(usd);
+            record(store, reference, entry);
         }
     }
 
     /// Повторная запись под тем же номером только дописывает цену.
     pub(crate) fn name(&mut self, reference: String) {
-        if let Some((_, own, _)) = &mut self.0 {
+        if let Some((store, own, _)) = &mut self.0 {
+            if let Err(error) = store.rename_spend(own, &reference) {
+                tracing::warn!(error = format!("{error:#}"), "расход не переименовался");
+            }
             *own = reference;
         }
     }
 
     /// Отказ, который точно ничего не стоил.
-    pub(crate) fn free(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for Charge {
-    fn drop(&mut self) {
-        let Some((store, reference, mut entry)) = self.0.take() else { return };
-        entry.at = Local::now().timestamp();
-        if let Err(error) = store.record_spend(&reference, &entry) {
-            tracing::warn!(error = format!("{error:#}"), "расход не записался");
+    pub(crate) fn free(self) {
+        if let Some((store, reference, _)) = self.0
+            && let Err(error) = store.forget_spend(&reference)
+        {
+            tracing::warn!(error = format!("{error:#}"), "расход не убрался");
         }
     }
 }
@@ -305,17 +321,14 @@ mod tests {
         let chat = store.add_chat(client.id, Default::default(), "Шарф").unwrap();
         let meter = Meter::chat(&store, chat);
 
-        let mut paid = meter.charge(Kind::Images, "Nano", "url");
-        paid.price(Some(0.25));
-        drop(paid);
+        meter.charge(Kind::Images, "Nano", "url").price(Some(0.25));
         // Остановили посреди ответа: цена так и не пришла.
-        drop(meter.charge(Kind::Agent, "Gemini", "url"));
+        let _stopped = meter.charge(Kind::Agent, "Gemini", "url");
         meter.charge(Kind::Agent, "Gemini", "url").free();
         // Видео: цена приходит позже под тем же номером и не заводит второй строки.
+        meter.charge(Kind::Video, "Omni", "url").name("video:job".into());
         for usd in [None, Some(1.0), None] {
-            let mut video = meter.charge(Kind::Video, "Omni", "url");
-            video.name("video:job".into());
-            video.price(usd);
+            meter.settle("video:job", Kind::Video, "Omni", "url", usd);
         }
         store.delete_chat(chat).unwrap();
 

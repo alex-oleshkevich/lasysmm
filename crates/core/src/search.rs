@@ -12,7 +12,7 @@ use reqwest::{Client, Url};
 use serde_json::{Value, json};
 
 use crate::keys;
-use crate::llm::Llm;
+use crate::llm::{Llm, was_free};
 use crate::settings::{Search, Settings, address};
 use crate::spend::{Kind, Meter, cost};
 
@@ -168,7 +168,9 @@ async fn ask(
         status => Some(format!("поиск ответил ошибкой {status}")),
     };
     if let Some(refused) = refused {
-        charge.free();
+        if was_free(response.status()) {
+            charge.free();
+        }
         bail!(refused);
     }
     let answer: Value = response.json().await.map_err(|_| anyhow!("поиск ответил непонятно"))?;

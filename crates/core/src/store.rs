@@ -242,6 +242,7 @@ impl Store {
         saved.sort_by_key(|(chat, _)| chat.id);
         let mut known: Vec<String> =
             self.chats()?.into_iter().map(|chat| chat.post_id).filter(|id| !id.is_empty()).collect();
+        let mut tags: Vec<String> = self.chats()?.into_iter().map(|chat| chat.tag).collect();
         {
             let mut db = self.db();
             let tx = db.transaction()?;
@@ -251,6 +252,11 @@ impl Store {
                 chat.client_id = client.id;
                 interrupt(&mut chat);
                 distrust(&mut chat, &known)?;
+                // У копии чата расходы свои.
+                if tags.contains(&chat.tag) {
+                    chat.tag.clear();
+                }
+                tags.extend(Some(chat.tag.clone()).filter(|tag| !tag.is_empty()));
                 known.extend(Some(chat.post_id.clone()).filter(|id| !id.is_empty()));
                 chat.id = insert_chat(&tx, &chat)?;
                 let mut versions = Vec::new();
@@ -419,6 +425,17 @@ impl Store {
              WHERE excluded.data ->> '$.usd' IS NOT NULL",
             params![reference, serde_json::to_string(entry)?],
         )?;
+        self.touch();
+        Ok(())
+    }
+
+    pub fn rename_spend(&self, reference: &str, new: &str) -> Result<()> {
+        self.db().execute("UPDATE OR IGNORE spend SET ref = ?2 WHERE ref = ?1", params![reference, new])?;
+        Ok(())
+    }
+
+    pub fn forget_spend(&self, reference: &str) -> Result<()> {
+        self.db().execute("DELETE FROM spend WHERE ref = ?1", [reference])?;
         self.touch();
         Ok(())
     }
