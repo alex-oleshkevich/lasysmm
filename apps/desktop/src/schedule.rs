@@ -614,6 +614,10 @@ impl Workspace {
     }
 
     pub fn show_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        // С расписания поля указаний не видно: незаписанное осталось бы там без объяснения.
+        if tab == Tab::Schedule && !self.keep_instructions(cx) {
+            return;
+        }
         self.tab = tab;
         self.notice = None;
         if self.page() != self.page {
