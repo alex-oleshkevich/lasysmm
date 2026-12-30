@@ -18,6 +18,7 @@ use crate::model::{Chat, ChatKind, Client, Draft, Fix, Format, Layer, Message, S
 use crate::reel::{THUMBS_PER_SECOND, max_ms};
 use crate::release::new_id;
 use crate::render::MAX_SLIDES;
+use crate::search::MAX_PICTURES;
 
 const NEW: &str = "new-";
 /// Превью, черновые сборки и служебные копии чатов. Агент туда не смотрит.
@@ -1032,7 +1033,9 @@ fn clear_draft(dir: &Path) {
         if is_found {
             // Время поиска в секундах и номер снимка.
             let parts = name.strip_suffix(".jpg").and_then(|stem| stem.split_once('-'));
-            return parts.is_some_and(|(set, n)| set.len() == 10 && is_number(set) && is_number(n));
+            return parts.is_some_and(|(set, n)| {
+                set.len() == 10 && is_number(set) && (1..=MAX_PICTURES).any(|own| n == own.to_string())
+            });
         }
         let is_slide = (1..=MAX_SLIDES).any(|n| name == format!("{n}.jpg") || name == format!("s{n}.jpg"));
         let last = max_ms(Format::Reel) * THUMBS_PER_SECOND / 1000 + 2;
@@ -1654,6 +1657,7 @@ mod tests {
             ("ideas-1-1", "s1.jpg"),
             ("references", "1798631228-1.jpg"),
             ("references", "2026.jpg"),
+            ("references", "1798631228-11.jpg"),
             ("references", "video.mp4"),
         ] {
             fs::create_dir_all(old.with_file_name(dir)).unwrap();
@@ -1689,9 +1693,15 @@ mod tests {
             fs::read_dir(chats_dir).unwrap().flatten().find(|entry| entry.path().join("v1/1.jpg").exists());
         assert!(left.is_some_and(|left| {
             left.path() != old.parent().unwrap()
-                && ["v1-копия/1.jpg", "new-logo.jpg", "references/2026.jpg", "references/video.mp4"]
-                    .iter()
-                    .all(|own| left.path().join(own).exists())
+                && [
+                    "v1-копия/1.jpg",
+                    "new-logo.jpg",
+                    "references/2026.jpg",
+                    "references/1798631228-11.jpg",
+                    "references/video.mp4",
+                ]
+                .iter()
+                .all(|own| left.path().join(own).exists())
                 && ["ideas-1-1", "references/1798631228-1.jpg"]
                     .iter()
                     .all(|made| !left.path().join(made).exists())
