@@ -37,6 +37,8 @@ MODELS = [
     ("google/gemini-omni-1.2-flash", "Gemini Omni 1.2 Flash", ["text", "image"], ["text", "video"], {"prompt": "0.0000015", "completion": "0.000009"}),
     ("google/veo-3.1", "Veo 3.1", ["text", "image"], ["video"], {"prompt": "0", "completion": "0"}),
     ("black-forest-labs/flux-video-upscale", "FLUX Video Upscale", ["text", "video"], ["video"], {}),
+    ("elevenlabs/scribe-v3", "Scribe v3", ["audio"], ["transcription"], {"prompt": "0.0000555555555556", "completion": "0"}),
+    ("openai/whisper-large-v3-turbo", "Whisper Large V3 Turbo", ["audio"], ["transcription"], {"prompt": "0.00000333", "completion": "0"}),
 ]
 VIDEO_PRICES = {
     "google/gemini-omni-1.2-flash": {"duration_seconds_with_audio": "0.104256", "duration_seconds_with_audio_720p": "0.069504"},
@@ -522,7 +524,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"data": [{"id": i, "pricing_skus": p} for i, p in VIDEO_PRICES.items()]})
 
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        # Надиктованное приходит файлом, а не JSON.
+        if self.path == "/v1/audio/transcriptions":
+            if self.allowed():
+                time.sleep(DELAY)
+                ORDERS.append(("transcriptions", len(raw)))
+                self.send_json(200, {"text": "сделай подпись короче and add a call to action"})
+            return
+        body = json.loads(raw)
         if self.path.startswith("/v27.0/"):
             self.graph("POST", body)
             return

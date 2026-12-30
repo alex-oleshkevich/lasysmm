@@ -18,6 +18,8 @@ pub struct Settings {
     pub images_by: BTreeMap<ImageKind, Model>,
     pub video: Option<Model>,
     pub music: Option<Model>,
+    /// Разбирает надиктованное.
+    pub voice: Option<Model>,
     pub search: Search,
     /// Выключено — в расписании напоминания, посты человек выкладывает сам.
     pub publishes: bool,

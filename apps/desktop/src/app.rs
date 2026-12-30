@@ -31,6 +31,7 @@ use crate::settings::{SettingsView, Welcomed};
 use crate::theme::{self, colors};
 use crate::timeline::{Pull, Track};
 use crate::ui;
+use crate::voice::Voice;
 
 actions!(lasysmm, [OpenSettings, NewChat, SendAll, Escape, TogglePlay, CloseSettings, Quit]);
 
@@ -120,12 +121,13 @@ pub struct Workspace {
     /// Открытый кадр карусели.
     pub slide: usize,
     pub notice: Option<String>,
+    pub voice: Option<Voice>,
     pub copied: Option<&'static str>,
     pub about_edit: Option<AboutEdit>,
     /// Клиент, заведённый под брошенный файл ещё до первого сообщения.
     pub adopted: Option<i64>,
     /// Какой по счёту новый клиент: файлы, приложенные к прежнему, в этот не попадут.
-    attempt: i64,
+    pub attempt: i64,
     /// Черновики, для которых ещё копируются файлы.
     importing: Vec<(i64, i64)>,
     pub is_closing: bool,
@@ -225,14 +227,14 @@ impl Workspace {
                 cx.background_executor().timer(Duration::from_millis(60)).await;
             }
         });
-        // Строка с секундами у долгого шага.
+        // Строки с секундами: долгий шаг и запись голоса.
         cx.spawn(async move |view, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let ticked = view.update(cx, |view: &mut Self, cx| {
-                    if let Place::Chat(id) = view.place
-                        && hub(cx).agents.live(id).is_some()
-                    {
+                    let is_working =
+                        matches!(view.place, Place::Chat(id) if hub(cx).agents.live(id).is_some());
+                    if is_working || view.is_recording() {
                         cx.notify();
                     }
                 });
@@ -263,6 +265,7 @@ impl Workspace {
             pull: None,
             slide: 0,
             notice: None,
+            voice: None,
             copied: None,
             about_edit: None,
             adopted: None,
@@ -395,12 +398,12 @@ impl Workspace {
         }
     }
 
-    fn fresh_key(&self) -> i64 {
+    pub fn fresh_key(&self) -> i64 {
         self.client.as_ref().filter(|_| self.place != Place::NewClient).map_or(0, |client| client.id)
     }
 
     /// Чей сейчас черновик: чата, клиента или ещё не заведённого клиента.
-    fn draft_key(&self) -> (i64, i64) {
+    pub fn draft_key(&self) -> (i64, i64) {
         match (self.place, self.fresh_key()) {
             (Place::Chat(id), _) => (id, 0),
             (_, 0) => (0, -self.attempt),
@@ -412,7 +415,7 @@ impl Workspace {
         self.edit_draft_of(self.place, self.fresh_key(), cx, edit);
     }
 
-    fn edit_draft_of(
+    pub fn edit_draft_of(
         &mut self,
         place: Place,
         fresh: i64,
@@ -560,11 +563,15 @@ impl Workspace {
         self.keep_text(cx);
         let mut draft = self.draft().clone();
         // Не сохранилось — в черновике прежний текст, отправлять его нельзя.
-        if draft.is_empty() || self.notice.is_some() {
+        if (draft.is_empty() && !self.is_dictating()) || self.notice.is_some() {
             return;
         }
         if self.importing.contains(&self.draft_key()) {
             self.notice = Some("Файлы ещё копируются. Отправьте, когда они появятся".into());
+            return cx.notify();
+        }
+        if self.is_dictating() {
+            self.notice = Some("Голос ещё не стал текстом. Отправьте, когда он появится в поле".into());
             return cx.notify();
         }
         if draft.text.trim().to_lowercase() == "открой настройки" {
@@ -971,6 +978,9 @@ impl Workspace {
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_recording() {
+            return self.cancel_voice(cx);
+        }
         if self.menu.take().is_none() && (self.field.take().is_some() || self.close_caption(cx)) {
             self.composer.update(cx, |input, cx| input.focus(window, cx));
         }
@@ -1277,6 +1287,7 @@ impl Render for Workspace {
         if std::mem::replace(&mut self.hint, hint) != hint {
             self.composer.update(cx, |input, cx| input.set_placeholder(hint, window, cx));
         }
+        self.watch_voice(window, cx);
         let body = self.body(window, cx);
         div()
             .id("workspace")

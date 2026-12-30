@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use reqwest::multipart::{Form, Part};
 use reqwest::{Client, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -42,6 +43,8 @@ pub enum LlmError {
     Refused(String),
     #[error("Сервис ответил непонятно")]
     Unreadable,
+    #[error("В записи не разобрать слов. Скажите ещё раз")]
+    Unheard,
     #[error("{0}")]
     Keychain(String),
 }
@@ -90,6 +93,7 @@ pub struct ModelInfo {
     pub makes_images: bool,
     pub makes_audio: bool,
     pub makes_video: bool,
+    pub makes_transcripts: bool,
     pub takes_images: bool,
     pub price: Option<String>,
 }
@@ -181,6 +185,25 @@ impl Llm {
             Some(text) if is_found => Ok((text.into(), citations(message))),
             _ => Err(LlmError::Refused("поиск не сработал".into())),
         }
+    }
+
+    /// Речь в текст, язык модель узнаёт сама. Формат запроса OpenAI: его знают и совместимые сервисы.
+    pub async fn transcribe(&self, wav: &[u8]) -> Result<String, LlmError> {
+        let file = Part::bytes(wav.to_vec()).file_name("voice.wav").mime_str("audio/wav")?;
+        let form = Form::new().text("model", self.model.clone()).part("file", file);
+        let url = format!("{}/audio/transcriptions", self.base);
+        let sent = self.http.post(url).bearer_auth(&self.key).multipart(form).send();
+        let response = match timeout(IDLE_LIMIT, sent).await {
+            Err(_) => return Err(LlmError::Timeout),
+            Ok(Err(error)) if error.is_connect() => return Err(LlmError::Offline),
+            Ok(sent) => sent?,
+        };
+        if !response.status().is_success() {
+            return Err(refusal(response).await);
+        }
+        let answer: Value = read_json(response, MAX_TEXT_BYTES).await?;
+        let said = answer["text"].as_str().ok_or(LlmError::Unreadable)?;
+        Ok(said.trim().chars().filter(|c| !c.is_control() || *c == '\n').take(20_000).collect())
     }
 
     pub async fn image(
@@ -367,8 +390,11 @@ pub async fn models(base: &str, key: &str) -> Result<Vec<ModelInfo>, LlmError> {
                 makes_images: has("image"),
                 makes_audio: has("audio"),
                 makes_video: has("video"),
+                makes_transcripts: has("transcription"),
                 takes_images: takes.is_empty() || takes.iter().any(|taken| taken == "image"),
-                price: if has("video") && !makes.is_empty() {
+                price: if has("transcription") && !makes.is_empty() {
+                    hour_price(&item.pricing)
+                } else if has("video") && !makes.is_empty() {
                     videos.get(&item.id).cloned()
                 } else {
                     let is_unknown = |kind, own| has(kind) && number(&item.pricing[own]).is_none();
@@ -414,6 +440,16 @@ fn second_price(skus: &Value) -> Option<String> {
 }
 
 const FREE: &str = "бесплатно";
+
+/// Речь считают по секундам. У кого счёт по словам или другая единица, цену не угадываем.
+fn hour_price(pricing: &Value) -> Option<String> {
+    let (second, answered) = (number(&pricing["prompt"])?, number(&pricing["completion"])?);
+    if second == 0.0 && answered == 0.0 {
+        return Some(FREE.into());
+    }
+    (answered == 0.0 && second > 0.0 && second < 0.001)
+        .then(|| format!("${} за час", dollars(second * 3600.0)))
+}
 
 fn price(pricing: &Value) -> Option<String> {
     let of = |name: &str| number(&pricing[name]);
@@ -610,6 +646,10 @@ mod tests {
         assert_eq!(second_price(&seconds).unwrap(), "$0.07–0.1 за секунду");
         assert_eq!(second_price(&json!({ "cents_per_second_output": "40" })).unwrap(), "$0.4 за секунду");
         assert_eq!(second_price(&json!({ "video_tokens": "0.0000047" })), None);
+        let speech = json!({ "prompt": "0.0000555555555556", "completion": "0" });
+        assert_eq!(hour_price(&speech).unwrap(), "$0.2 за час");
+        assert_eq!(hour_price(&json!({ "prompt": "0.1", "completion": "0" })), None);
+        assert_eq!(hour_price(&json!({ "prompt": "0.0000025", "completion": "0.00001" })), None);
     }
 
     #[tokio::test]

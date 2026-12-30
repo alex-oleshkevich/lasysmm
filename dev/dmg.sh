@@ -7,7 +7,7 @@ app=dist/lasysmm.app
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
 sign() {
     if [ -n "${SIGN_AS:-}" ]; then
-        codesign --force --options runtime --timestamp --sign "$SIGN_AS" "$1"
+        codesign --force --options runtime --timestamp --entitlements dev/entitlements.plist --sign "$SIGN_AS" "$1"
     else
         codesign --force --sign - "$1"
     fi
@@ -36,6 +36,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>Чтобы надиктовать сообщение.</string>
 </dict></plist>
 PLIST
 for binary in ffmpeg ffprobe lasysmm; do
