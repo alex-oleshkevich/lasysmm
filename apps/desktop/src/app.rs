@@ -1,8 +1,8 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnimationExt, AnyElement, App, Axis, Bounds, Context, Div, DragMoveEvent, Entity, ExternalPaths,
@@ -17,7 +17,7 @@ use lasysmm_core::agent::{
     add_client, answer_proposal, choose_idea, folder_for, hand_over, open_folder, swap_section,
 };
 use lasysmm_core::library::{kind, make_poster};
-use lasysmm_core::model::{Chat, ChatKind, Client, Draft, Mark, Message, Version};
+use lasysmm_core::model::{Asked, Chat, ChatKind, Client, Draft, Mark, Message, Version};
 use lasysmm_core::spend::{self, Entry, Kind};
 use lasysmm_core::store::Store;
 use lasysmm_core::{media, render, search};
@@ -28,11 +28,12 @@ use crate::editor::Field;
 use crate::hand::Hand;
 use crate::hub::{Hub, edit_settings, hub};
 use crate::library::Library;
+use crate::models::Catalog;
 use crate::player::PlayerView;
 use crate::release::Download;
 use crate::release::{Login, ReleaseForm};
 use crate::schedule::Schedule;
-use crate::settings::{SettingsView, Welcomed};
+use crate::settings::{SettingsView, Use, Welcomed};
 use crate::theme::{self, colors};
 use crate::timeline::{Pull, Track};
 use crate::ui;
@@ -88,6 +89,8 @@ pub enum Menu {
     Slide(u32, usize, gpui::Point<gpui::Pixels>),
     Day,
     Time,
+    /// Модели чата, открытая вкладка.
+    Models(Use),
     /// Разбор расходов чата.
     Price,
 }
@@ -118,6 +121,9 @@ impl Render for Edge {
     }
 }
 
+/// Чат, вопрос о заказе на экране и с какого времени он виден.
+type Painted = (i64, Asked, Option<Instant>);
+
 pub struct Workspace {
     pub tab: Tab,
     pub place: Place,
@@ -135,6 +141,8 @@ pub struct Workspace {
     pub open_steps: HashSet<usize>,
     pub open_groups: HashSet<String>,
     pub scroll: ScrollHandle,
+    /// В базе уже может стоять новый вопрос.
+    pub painted: Rc<RefCell<Option<Painted>>>,
     pub picture: Rc<Cell<Bounds<Pixels>>>,
     pub player: Option<Entity<PlayerView>>,
     pub track: Option<Track>,
@@ -185,6 +193,7 @@ pub struct Workspace {
     turns: usize,
     pub shift: f32,
     pub library: Library,
+    pub catalog: Catalog,
     pub focus: FocusHandle,
     welcome: Option<Entity<SettingsView>>,
     said: Option<(usize, usize)>,
@@ -224,6 +233,10 @@ impl Workspace {
                     crate::release::sync(cx);
                 } else {
                     view.keep_text(cx);
+                    // Другое окно могло закрыть чат: вопрос увидят, когда вернутся.
+                    if let Some((_, _, since)) = &mut *view.painted.borrow_mut() {
+                        *since = None;
+                    }
                 }
             }),
             cx.on_app_quit(|view, cx| {
@@ -296,6 +309,7 @@ impl Workspace {
             open_steps: HashSet::new(),
             open_groups: HashSet::new(),
             scroll: ScrollHandle::new(),
+            painted: Rc::default(),
             picture: Rc::default(),
             player: None,
             track: None,
@@ -333,6 +347,7 @@ impl Workspace {
             turns: 0,
             shift: 0.0,
             library: Library::new(window, cx),
+            catalog: Catalog::new(window, cx),
             focus: cx.focus_handle(),
             welcome: None,
             said: Some((0, 0)),
@@ -358,6 +373,7 @@ impl Workspace {
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hub = hub(cx).clone();
+        self.catalog.known.retain(|known| hub.settings.services.contains(&known.service));
         self.clients = hub.store.clients().unwrap_or_default();
         let before = std::mem::replace(&mut self.chats, hub.store.chats().unwrap_or_default());
         if self.tab == Tab::Schedule {
@@ -637,6 +653,16 @@ impl Workspace {
         if matches!(self.place, Place::Library | Place::ClientSettings) {
             return;
         }
+        if matches!(self.menu, Some(Menu::Models(_))) {
+            self.close_models(window, cx);
+        }
+        // «Да», набранное до вопроса, могло уйти, едва он появился: так быстро его не прочитать.
+        let is_long = |since: Instant| since.elapsed() > Duration::from_millis(500);
+        let painted = self
+            .painted
+            .borrow()
+            .clone()
+            .filter(|(id, _, since)| self.place == Place::Chat(*id) && since.is_some_and(is_long));
         self.notice = None;
         // Агент взял бы кадр без последней правки.
         if !self.settle_hand(cx) {
@@ -677,6 +703,10 @@ impl Workspace {
                     hub.store.about_chat(id)?
                 }
             };
+            // Агент начинает сразу: выбор из нового чата должен лежать в нём раньше.
+            if !matches!(self.place, Place::Chat(_)) {
+                hub.store.edit_chat(id, |chat| chat.draft.models = draft.models)?;
+            }
             let version = hub.store.chat(id)?.version;
             let message = Message::User {
                 text: draft.text.trim().into(),
@@ -684,11 +714,7 @@ impl Workspace {
                 version,
                 files: draft.files,
             };
-            hub.agents.send(id, message, &hub.settings)?;
-            hub.store.edit_chat(id, |chat| {
-                let parked = std::mem::take(&mut chat.draft.parked);
-                chat.draft = Draft { parked, ..Draft::default() };
-            })?;
+            hub.agents.send(id, message, painted.as_ref().map(|(_, asked, _)| asked), &hub.settings)?;
             self.adopted = None;
             self.folder = None;
             Ok(id)
@@ -1114,6 +1140,9 @@ impl Workspace {
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.menu, Some(Menu::Models(_))) {
+            return self.close_models(window, cx);
+        }
         if self.is_recording() {
             return self.cancel_voice(cx);
         }
@@ -1515,7 +1544,13 @@ impl Render for Workspace {
             self.composer.update(cx, |input, cx| input.set_placeholder(hint, window, cx));
         }
         self.composer_shown.set(false);
+        let before = self.painted.take();
         let body = self.body(window, cx);
+        if let (Some((id, asked, since)), Some(before)) = (&mut *self.painted.borrow_mut(), before)
+            && (*id, &*asked) == (before.0, &before.1)
+        {
+            *since = before.2;
+        }
         self.watch_voice(window, cx);
         div()
             .id("workspace")

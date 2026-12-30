@@ -7,6 +7,7 @@ mod editor;
 mod hand;
 mod hub;
 mod library;
+mod models;
 mod motion;
 mod player;
 mod release;

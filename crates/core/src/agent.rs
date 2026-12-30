@@ -1,27 +1,30 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use chrono::Local;
 use futures::future::join_all;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::task::{AbortHandle, spawn_blocking};
 use tokio::time::sleep;
 
 use crate::RUNTIME;
-use crate::llm::{Call, Llm, LlmError, Reply, audio_part, image_part};
+use crate::llm::{Call, Consent, Llm, LlmError, Reply, audio_part, image_part};
 use crate::memory::{SECTION, Watch};
 use crate::model::{
-    Chat, ChatKind, Client, Clip, Fix, Format, Idea, Line, Mark, Message, Part, Reference, Scene, Status,
-    Topic, Version,
+    Asked, Chat, ChatKind, Client, Clip, Draft, Fix, Format, Idea, Line, Mark, Message, Part, Reference,
+    Scene, Status, Topic, Version,
 };
 use crate::release::Server;
-use crate::settings::{ImageKind, Settings};
+use crate::settings::{ImageKind, Model, Settings};
 use crate::spend::Meter;
 use crate::store::{Store, write_whole};
 use crate::{about, dates, hand, library, media, prompt, render, search, skills, texts};
@@ -116,6 +119,8 @@ pub struct Agents {
     running: Mutex<HashMap<i64, Running>>,
     runs: Mutex<u64>,
     preparing: Mutex<HashSet<i64>>,
+    /// Настройки последнего запуска: пока агент работал, их могли поменять.
+    settings: Mutex<Settings>,
     watch: Watch,
     /// Имя клиента и что поменялось в документе о нём.
     on_update: fn(&str, &str),
@@ -128,6 +133,7 @@ impl Agents {
             running: Mutex::default(),
             runs: Mutex::default(),
             preparing: Mutex::default(),
+            settings: Mutex::default(),
             watch: Watch::default(),
             on_update,
         })
@@ -144,7 +150,7 @@ impl Agents {
     /// То же, что `send`, но слова написало приложение: в память они не идут.
     pub fn send_auto(self: &Arc<Self>, chat_id: i64, message: Message, settings: &Settings) -> Result<()> {
         self.store.edit_chat(chat_id, |chat| chat.auto.push(message.clone()))?;
-        self.send(chat_id, message, settings)
+        self.put(chat_id, message, None, false, settings)
     }
 
     fn running(&self) -> MutexGuard<'_, HashMap<i64, Running>> {
@@ -155,8 +161,26 @@ impl Agents {
         self.running().get(&chat_id).map(|running| running.live.clone())
     }
 
-    /// Сообщение ложится в чат сразу. Если агент уже работает, он прочтёт его на следующем шаге.
-    pub fn send(self: &Arc<Self>, chat_id: i64, message: Message, settings: &Settings) -> Result<()> {
+    /// Сообщение ложится в чат сразу и уходит из черновика. Если агент уже работает, он прочтёт его на следующем шаге.
+    /// `shown` — вопрос о заказе, который человек видел, когда отвечал.
+    pub fn send(
+        self: &Arc<Self>,
+        chat_id: i64,
+        message: Message,
+        shown: Option<&Asked>,
+        settings: &Settings,
+    ) -> Result<()> {
+        self.put(chat_id, message, shown, true, settings)
+    }
+
+    fn put(
+        self: &Arc<Self>,
+        chat_id: i64,
+        message: Message,
+        shown: Option<&Asked>,
+        is_typed: bool,
+        settings: &Settings,
+    ) -> Result<()> {
         self.store.edit_chat(chat_id, |chat| {
             if chat.title.is_empty()
                 && let Message::User { text, .. } = &message
@@ -166,12 +190,21 @@ impl Agents {
                 chat.title = letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
             }
             chat.stamp();
+            if is_typed {
+                let Draft { parked, models, .. } = std::mem::take(&mut chat.draft);
+                chat.draft = Draft { parked, models, ..Draft::default() };
+            }
+            let is_refused = hear(chat, &message, shown);
             chat.messages.push(message);
+            if is_refused {
+                chat.messages.push(Message::Agent { text: texts::NOT_ORDERED.into() });
+            }
         })?;
         self.start(chat_id, settings)
     }
 
     pub fn start(self: &Arc<Self>, chat_id: i64, settings: &Settings) -> Result<()> {
+        *media::lock(&self.settings) = settings.clone();
         let run = {
             let mut running = self.running();
             if running.contains_key(&chat_id) {
@@ -184,14 +217,16 @@ impl Agents {
             running.insert(chat_id, Running { live, updated: Vec::new(), abort: None, run: *runs });
             *runs
         };
-        self.store.edit_chat(chat_id, |chat| {
+        let chosen = self.store.edit_chat(chat_id, |chat| {
             chat.busy = true;
             chat.drop_messages(|message| matches!(message, Message::Failure { .. }));
+            chat.draft.models.clone()
         })?;
         let work = Work {
             agents: self.clone(),
             store: self.store.clone(),
-            settings: settings.clone(),
+            settings: settings.with(&chosen),
+            common_video: settings.video.clone(),
             chat_id,
             run,
             shown: Mutex::default(),
@@ -200,17 +235,18 @@ impl Agents {
             read: AtomicUsize::default(),
             base: Mutex::default(),
             seen: Mutex::default(),
-            has_video: AtomicBool::default(),
             looked: Mutex::default(),
+            asking: Mutex::default(),
         };
         let task = RUNTIME.spawn(async move {
             let outcome = work.run().await;
             let (is_recon, has_late) = work.finish(outcome);
+            let common = media::lock(&work.agents.settings).clone();
             if is_recon {
-                work.agents.prepare_topics(&work.settings);
+                work.agents.prepare_topics(&common);
             }
             // Человек написал, когда ответ уже был готов: это новый ход.
-            if has_late && let Err(error) = work.agents.start(chat_id, &work.settings) {
+            if has_late && let Err(error) = work.agents.start(chat_id, &common) {
                 tracing::warn!(error = format!("{error:#}"), "поздние сообщения");
             }
         });
@@ -259,9 +295,13 @@ impl Agents {
         }
         let _ = self.store.edit_chat(chat_id, |chat| {
             chat.busy = false;
+            let was_agreed = chat.asked.take().is_some();
             push_steps(chat, running.live.lines);
             chat.answered = users(chat).count();
             chat.messages.push(Message::Agent { text: "Остановил.".into() });
+            if was_agreed {
+                chat.messages.push(Message::Agent { text: texts::NOT_ORDERED.into() });
+            }
         });
         self.tell_updated(chat_id, &running.updated);
     }
@@ -437,6 +477,8 @@ pub fn choose_idea(store: &Store, chat_id: i64, message: usize, index: usize) ->
         if let Some(Message::Ideas { chosen, .. }) = chat.messages.get_mut(message) {
             *chosen = Some(index);
         }
+        // Вопрос о заказе был о прежней работе, и последним в чате он больше не стоит.
+        chat.asked = None;
         chat.caption = idea.caption;
         chat.comment = idea.comment;
         chat.messages.push(Message::Version { n, note, by_hand: false });
@@ -547,6 +589,75 @@ fn has_refusal(chat: &Chat, is_refusal: fn(&str) -> bool) -> bool {
     })
 }
 
+/// Ответ человека на вопрос о платном заказе. Любое другое сообщение вопрос снимает.
+fn hear(chat: &mut Chat, message: &Message, shown: Option<&Asked>) -> bool {
+    // Пока агент работает, вопроса на экране ещё нет: «да» из этого времени — о другом.
+    // А согласие, по которому заказ ещё не ушёл, снимает любое слово.
+    if chat.busy {
+        return chat.asked.take_if(|asked| asked.agreed_at.is_some()).is_some();
+    }
+    let Some(mut asked) = chat.asked.take() else { return false };
+    let Message::User { text, marks, files, .. } = message else { return false };
+    // Ниже вопроса встало другое, например карточка выпуска: «да» относится уже к нему.
+    // Правки человека и новый порядок кадров вопроса не заслоняют.
+    let is_aside = |message: &&Message| matches!(message, Message::Edited { .. } | Message::Version { .. });
+    let is_last = chat.messages.iter().rfind(|message| !is_aside(message))
+        == Some(&Message::Agent { text: asked.question.clone() });
+    let is_agreed = is_last
+        && shown == Some(&asked)
+        && marks.is_empty()
+        && files.is_empty()
+        && texts::agrees_to_pay(text, &asked.question);
+    asked.agreed_at = is_agreed.then(|| users(chat).count() + 1);
+    let is_refused = !is_agreed;
+    chat.asked = (!is_refused).then_some(asked);
+    is_refused
+}
+
+/// После того самого «да» человек больше ничего не написал.
+fn is_agreed(chat: &Chat, asked: &Asked) -> bool {
+    asked.agreed_at == Some(users(chat).count())
+}
+
+fn is_yes_to(chat: &Chat, order: &Asked) -> bool {
+    chat.asked
+        .as_ref()
+        .is_some_and(|asked| Asked { agreed_at: None, ..asked.clone() } == *order && is_agreed(chat, asked))
+}
+
+/// Пока запрос в пути, согласия в чате нет: ни обрыв, ни «Остановить», ни перезапуск не закажут по нему снова.
+struct OrderConsent {
+    store: Arc<Store>,
+    chat_id: i64,
+    asked: Asked,
+    taken: Mutex<Option<Asked>>,
+}
+
+impl Consent for OrderConsent {
+    fn take(&self) -> bool {
+        let taken = self.store.edit_chat(self.chat_id, |chat| {
+            if is_yes_to(chat, &self.asked) { chat.asked.take() } else { None }
+        });
+        let taken = taken.ok().flatten();
+        media::lock(&self.taken).clone_from(&taken);
+        taken.is_some()
+    }
+
+    fn give_back(&self) -> bool {
+        let Some(taken) = media::lock(&self.taken).take() else { return false };
+        let given = self.store.edit_chat(self.chat_id, |chat| {
+            let is_kept = is_agreed(chat, &taken);
+            if is_kept {
+                chat.asked = Some(taken);
+            } else {
+                chat.messages.push(Message::Agent { text: texts::NOT_ORDERED.into() });
+            }
+            is_kept
+        });
+        given.unwrap_or(false)
+    }
+}
+
 fn push_steps(chat: &mut Chat, lines: Vec<Line>) {
     if !lines.is_empty() {
         chat.messages.push(Message::Steps { lines });
@@ -566,6 +677,8 @@ struct Work {
     agents: Arc<Agents>,
     store: Arc<Store>,
     settings: Settings,
+    /// Без выбора в чате: по ней ищут заказ прежнего выпуска.
+    common_video: Option<Model>,
     chat_id: i64,
     run: u64,
     /// Карточки этой работы: встают в чат после текста ответа.
@@ -578,9 +691,10 @@ struct Work {
     base: Mutex<Option<u32>>,
     /// Сколько она видела и с какой версией работала, когда просила нынешние инструменты.
     seen: Mutex<(usize, Option<u32>)>,
-    has_video: AtomicBool,
     /// Файлы, которые модель правда видела, и их размер: только им она может дать описание.
     looked: Mutex<HashMap<PathBuf, u64>>,
+    /// Заказ, о котором эта работа закончится вопросом.
+    asking: Mutex<Option<Asked>>,
 }
 
 enum Outcome {
@@ -621,8 +735,8 @@ impl Work {
     /// Сделанное остаётся в чате строкой: следующее действие её не затирает.
     fn did(&self, (doing, done): (String, String), result: &Result<Done, Failed>) {
         let line = match result {
-            // Это вопрос человеку: видео ещё не снимали.
-            Ok(Done::Over(say)) if say == texts::VIDEO_QUESTION => return,
+            // Это вопрос человеку: заказа ещё не было.
+            Ok(Done::Ask(_)) => return,
             // Параллельные сборки получают разные номера: пишем тот, что вышел.
             Ok(Done::Built(n, _)) => {
                 Line::Did { did: format!("Собрал версию {n}"), failed: false }
@@ -661,6 +775,8 @@ impl Work {
         };
         let shown = std::mem::take(&mut *self.shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
         let is_answer = matches!(outcome, Outcome::Answer(_));
+        let asking = media::lock(&self.asking).take();
+        let is_question = asking.is_some();
         let done = self.store.edit_chat(self.chat_id, |chat| {
             // Сколько переставляемых после ответа сообщений память уже прошла: по каждой из двух границ.
             let (bounds, mut passed) = ([chat.noted, chat.noting], [0, 0]);
@@ -670,11 +786,18 @@ impl Work {
             chat.busy = false;
             let mut late: Vec<Message> = Vec::new();
             if is_answer {
+                // После ошибки согласие на неотправленный заказ ждёт «Повторить», ответ его гасит.
+                chat.asked = asking;
                 // Незабранное видео уже оплачено: ответ невпопад не должен его потерять.
-                chat.made.retain(|made| made.starts_with(ORDERED));
+                // Вопрос о следующем заказе работу не заканчивает: оплаченное до него ещё понадобится.
+                chat.made.retain(|made| is_question || made.starts_with(ORDERED));
                 let (read, mut seen) = (self.read.load(Ordering::Relaxed), 0);
-                let answered = from_person(chat).take(read);
-                chat.answered = answered.filter(|message| matches!(message, Message::User { .. })).count();
+                // Просьба ещё выполняется: её «не запоминай» действует и после «да».
+                if !is_question {
+                    let answered = from_person(chat).take(read);
+                    chat.answered =
+                        answered.filter(|message| matches!(message, Message::User { .. })).count();
+                }
                 let mut at = 0;
                 (late, chat.messages) = std::mem::take(&mut chat.messages).into_iter().partition(|message| {
                     let is_own = is_from_person(message);
@@ -689,19 +812,23 @@ impl Work {
             }
             // На одну правку текста агент сам не отвечает: это платный запрос.
             let has_late = late.iter().any(|message| matches!(message, Message::User { .. }));
-            // «Да», написанное до вопроса, не должно встать после него и сойти за согласие.
-            let mut late_at = None;
-            if matches!(&outcome, Outcome::Answer(text) if text == texts::VIDEO_QUESTION) {
-                late_at = Some(chat.messages.len());
-                chat.messages.append(&mut late);
+            // Дописанное может отменить заказ: спросим, когда агент это прочтёт.
+            let is_early = is_question && has_late;
+            if is_early {
+                chat.asked = None;
             }
             push_steps(chat, live.map(|live| live.lines).unwrap_or_default());
-            if let Outcome::Answer(text) = &outcome
-                && !text.is_empty()
-            {
-                chat.messages.push(Message::Agent { text: text.clone() });
-            }
+            let answer = match &outcome {
+                Outcome::Answer(text) if !text.is_empty() && !is_early => {
+                    Some(Message::Agent { text: text.clone() })
+                }
+                _ => None,
+            };
+            // Вопрос о заказе стоит ниже карточек: отвечают на последнее.
+            let (above, below) = if is_question { (None, answer) } else { (answer, None) };
+            chat.messages.extend(above);
             chat.messages.extend(shown);
+            chat.messages.extend(below);
             match outcome {
                 Outcome::Answer(_) => {}
                 Outcome::Failed(error) => {
@@ -716,7 +843,7 @@ impl Work {
                         });
                 }
             }
-            let late_at = late_at.unwrap_or(chat.messages.len());
+            let late_at = chat.messages.len();
             chat.messages.extend(late);
             // Пропущенное памятью переехало дальше: граница переезжает за ним.
             for (bound, passed) in [&mut chat.noted, &mut chat.noting].into_iter().zip(passed) {
@@ -775,8 +902,20 @@ impl Work {
         let mut silent = is_silent(&chat, self.read.load(Ordering::Relaxed));
         let mut tools = tools_for(chat.kind, silent, self.settings.publishes);
 
+        // На что человек согласился, заказывает само приложение: модель могла бы заказать другое.
+        let mut agreed = self.store.edit_chat(self.chat_id, |chat| {
+            chat.asked = chat.asked.take().filter(|asked| is_agreed(chat, asked));
+            chat.asked.clone()
+        })?;
+
         for _ in 0..MAX_STEPS {
-            let reply = self.ask(&llm, &messages, &tools).await?;
+            let reply = match agreed.take() {
+                Some(asked) => {
+                    let call = Call { id: "agreed".into(), name: asked.tool, arguments: asked.arguments };
+                    Reply { text: String::new(), calls: vec![call] }
+                }
+                None => self.ask(&llm, &messages, &tools).await?,
+            };
             let (text, notes) = library::split_notes(&reply.text);
             for (file, about) in notes {
                 self.describe_seen(file, about)?;
@@ -866,6 +1005,12 @@ impl Work {
                         }
                         pictures.extend(seen);
                         text
+                    }
+                    Ok(Done::Ask(asked)) => {
+                        self.read.store(before, Ordering::Relaxed);
+                        let question = asked.question.clone();
+                        *media::lock(&self.asking) = Some(asked);
+                        return Ok(question);
                     }
                     Ok(Done::Over(say)) => {
                         // Дописанное во время ответа модель не видела: пусть станет новым ходом.
@@ -1004,6 +1149,11 @@ impl Work {
                     history.push(edited(*part, *version, was, now));
                     continue;
                 }
+                // Последнее слово должно остаться за человеком: на своё модель не отвечает.
+                Message::Agent { text } if text == texts::NOT_ORDERED => {
+                    history.push(json!({ "role": "user", "content": text }));
+                    continue;
+                }
                 Message::Agent { text } => text.clone(),
                 Message::Ideas { ideas, chosen } => {
                     let mut said = String::from("Показал заходы:");
@@ -1113,11 +1263,13 @@ impl Work {
             let slides = current.scene.slides.len() as u32;
             let length = current.scene.duration_ms();
             // После правки руками агент видит все кадры, а не только отмеченные.
+            let is_answer =
+                |message: &Message| matches!(message, Message::Agent { text } if text != texts::NOT_ORDERED);
             let is_hand_edited = chat
                 .messages
                 .iter()
                 .rev()
-                .take_while(|message| !matches!(message, Message::Agent { .. }))
+                .take_while(|message| !is_answer(message))
                 .any(|message| matches!(message, Message::Version { by_hand: true, .. }));
             let (frames, shown) = spawn_blocking(move || {
                 if is_video {
@@ -1235,8 +1387,8 @@ impl Work {
         match call.name.as_str() {
             "ideas" => self.ideas(arguments(call)?).await,
             "build" => self.build(arguments(call)?).await,
-            "make_image" => self.make_image(arguments(call)?).await,
-            "make_video" => self.make_video(arguments(call)?).await,
+            "make_image" => self.make_image(call, arguments(call)?).await,
+            "make_video" => self.make_video(call, arguments(call)?).await,
             "look" => {
                 let Look { files } = arguments(call)?;
                 let client_id = self.store.chat(self.chat_id)?.client_id;
@@ -1274,7 +1426,7 @@ impl Work {
                 Ok(Done::Found(search::find(&self.settings, &query, &self.meter()).await?))
             }
             "listen" => self.listen(arguments(call)?).await,
-            "compose" => self.compose(arguments(call)?).await,
+            "compose" => self.compose(call, arguments(call)?).await,
             "find_references" => {
                 let Search { query } = arguments(call)?;
                 self.find_references(&query).await
@@ -1458,9 +1610,9 @@ impl Work {
 
     /// Деньги уже потрачены: файл не потеряется, даже если приложение сейчас закроют.
     /// Тот же заказ после обрыва второй раз не оплачиваем.
-    fn made_before(&self, kind: &str, order: &str) -> Result<Option<String>> {
+    fn made_before(&self, kind: &str, is_same: impl Fn(&str) -> bool) -> Result<Option<String>> {
         let chat = self.store.chat(self.chat_id)?;
-        let name = find_made(&chat.made, kind, order);
+        let name = find_made(&chat.made, kind, is_same);
         Ok(name.filter(|name| self.store.file(chat.client_id, name).is_ok_and(|path| path.is_file())))
     }
 
@@ -1480,6 +1632,31 @@ impl Work {
                 chat.messages.push(offer);
             }
         });
+    }
+
+    /// Все платные заказы идут только отсюда. Без согласия `order` не начинается и возвращается `None`.
+    async fn paid<T>(
+        &self,
+        asked: &Asked,
+        order: impl Future<Output = Result<T, LlmError>>,
+    ) -> Result<Option<Result<T, LlmError>>> {
+        let is_agreed = is_yes_to(&self.store.chat(self.chat_id)?, asked);
+        if !is_agreed {
+            return Ok(None);
+        }
+        match order.await {
+            Err(LlmError::Unwanted) => Ok(None),
+            made => Ok(Some(made)),
+        }
+    }
+
+    fn for_order(&self, llm: &Llm, asked: &Asked) -> Llm {
+        llm.with_consent(OrderConsent {
+            store: self.store.clone(),
+            chat_id: self.chat_id,
+            asked: asked.clone(),
+            taken: Mutex::default(),
+        })
     }
 
     async fn save_picture(&self, asked: SavePicture) -> Result<Done, Failed> {
@@ -1658,7 +1835,7 @@ impl Work {
         }
     }
 
-    async fn compose(&self, asked: Compose) -> Result<Done, Failed> {
+    async fn compose(&self, call: &Call, asked: Compose) -> Result<Done, Failed> {
         let llm = match Llm::of(self.settings.music.as_ref(), &self.meter()) {
             Err(LlmError::NoModel) => {
                 self.offer("Музыку сочиняет отдельная модель, её можно выбрать.", Fix::Settings);
@@ -1672,12 +1849,17 @@ impl Work {
         let prompt = format!("{}. Instrumental, steady {} BPM from the first beat.", asked.prompt, asked.bpm);
         let client_id = self.client_id()?;
         let order = format!(", bpm {}: {}", asked.bpm, asked.prompt);
-        let ready = self.made_before("музыка", &order)?;
+        let ready = self.made_before("музыка", |made| made == order)?;
         let is_ready = ready.is_some();
         let name = match ready {
             Some(name) => name,
             None => {
-                let sound = llm.music(&prompt).await?;
+                let ask = order_of(call, &llm, texts::MUSIC_QUESTION, &[]);
+                let llm = self.for_order(&llm, &ask);
+                let Some(sound) = self.paid(&ask, llm.music(&prompt)).await? else {
+                    return Ok(Done::Ask(ask));
+                };
+                let sound = sound?;
                 let ext = if sound.starts_with(b"RIFF") { "wav" } else { "mp3" };
                 let name = self.store.save_file(client_id, &format!("{}.{ext}", asked.name), &sound)?;
                 self.remember_made(format!("музыка «{name}»{order}"))?;
@@ -1806,36 +1988,61 @@ impl Work {
         Ok(())
     }
 
-    async fn make_image(&self, asked: AskedImage) -> Result<Done, Failed> {
+    async fn make_image(&self, call: &Call, asked: AskedImage) -> Result<Done, Failed> {
         if asked.kind == ImageKind::Edit && asked.references.is_empty() {
             return Err(anyhow!("для edit нужен исходный снимок в references").into());
         }
-        let llm = Llm::of(self.settings.image_model(asked.kind), &self.meter()).map_err(|error| match error {
+        let model = self.settings.image_model(asked.kind, !asked.references.is_empty());
+        if model.is_none() && self.settings.is_images_blind {
+            return Err(anyhow!(
+                "модель картинок, выбранная в этом чате, не принимает фото: скажи человеку, что под сообщением можно выбрать другую"
+            )
+            .into());
+        }
+        let llm = Llm::of(model, &self.meter()).map_err(|error| match error {
             LlmError::NoModel => Failed::Tool(anyhow!(
                 "модель для картинок не выбрана: скажи человеку, что её можно выбрать в настройках, и обойдись его снимками, образец вместо картинки не бери"
             )),
             error => Failed::Llm(error),
         })?;
         let client_id = self.store.chat(self.chat_id)?.client_id;
-        let order = format!(": {} {:?}", asked.prompt, asked.references);
-        if let Some(name) = self.made_before("картинка", &order)? {
+        let paths: Result<Vec<_>> =
+            asked.references.iter().take(4).map(|name| self.store.file(client_id, name)).collect();
+        let references = spawn_blocking(move || {
+            paths?.iter().map(|path| render::small_jpeg(path, 1536)).collect::<Result<Vec<_>>>()
+        })
+        .await
+        .map_err(anyhow::Error::from)?;
+        let aspect = if matches!(asked.format, Format::Story | Format::Reel) { "9:16" } else { "4:5" };
+        let head = format!(", {aspect}, ");
+        let print = match &references {
+            Ok(references) => Some(print_of(references)),
+            // Исходник пропал: каким он был, помнит согласованный заказ.
+            Err(_) => {
+                let agreed = self.store.chat(self.chat_id)?.asked;
+                agreed.filter(|agreed| agreed.arguments == call.arguments).map(|agreed| agreed.sources)
+            }
+        };
+        let print = print.map(|sources| request_of(&sources, &asked.prompt));
+        let about = format!("{} {:?}", asked.prompt, asked.references);
+        let ready =
+            self.made_before("картинка", |made| is_drawn(made, &head, print.as_deref(), &about))?;
+        if let Some(name) = ready {
             let seen = self.pictures(client_id, std::slice::from_ref(&name)).await?;
             let ready = Done::Look(format!("Уже готово, файл «{name}»."), seen);
             return Ok(Done::Reused("Взял готовую картинку", Box::new(ready)));
         }
-        let paths = asked
-            .references
-            .iter()
-            .take(4)
-            .map(|name| self.store.file(client_id, name))
-            .collect::<Result<Vec<_>>>()?;
-        let references = spawn_blocking(move || {
-            paths.iter().map(|path| render::small_jpeg(path, 1536)).collect::<Result<Vec<_>>>()
-        })
-        .await
-        .map_err(anyhow::Error::from)??;
-        let aspect = if matches!(asked.format, Format::Story | Format::Reel) { "9:16" } else { "4:5" };
-        let drawn = llm.image(&asked.prompt, &references, aspect).await.map_err(refused)?;
+        let references = references?;
+        let request = request_of(&print_of(&references), &asked.prompt);
+        let order = format!("{head}{request}: {about}");
+        let question =
+            if asked.kind == ImageKind::Edit { texts::EDIT_QUESTION } else { texts::IMAGE_QUESTION };
+        let ask = order_of(call, &llm, question, &references);
+        let llm = self.for_order(&llm, &ask);
+        let Some(drawn) = self.paid(&ask, llm.image(&asked.prompt, &references, aspect)).await? else {
+            return Ok(Done::Ask(ask));
+        };
+        let drawn = drawn.map_err(refused)?;
         let store = self.store.clone();
         let name = spawn_blocking(move || {
             let picture = image::load_from_memory(&drawn).context("картинка не открылась")?;
@@ -1850,21 +2057,14 @@ impl Work {
         Ok(Done::Look(format!("Готово, файл «{name}». Он ниже, проверь."), seen))
     }
 
-    fn agrees_to_video(&self) -> Result<bool> {
-        let chat = self.store.chat(self.chat_id)?;
-        let own = chat.messages.iter().skip(chat.foreign).rev();
-        let mut before = own.skip_while(|message| !matches!(message, Message::User { .. }));
-        let Some(Message::User { text: said, .. }) = before.next() else { return Ok(false) };
-        let question = before.find_map(|message| match message {
-            Message::Agent { text } => Some(text.as_str()),
-            Message::User { .. } => Some(""),
-            _ => None,
-        });
-        Ok(texts::agrees_to_video(said, question.unwrap_or_default()))
-    }
-
     /// Номер ложится в чат сразу: оплаченное заберём и после перезапуска.
-    async fn order_video(&self, llm: &Llm, asked: &AskedVideo, order: &str) -> Result<String, Failed> {
+    async fn order_video(
+        &self,
+        llm: &Llm,
+        call: &Call,
+        asked: &AskedVideo,
+        order: &str,
+    ) -> Result<Result<String, Asked>, Failed> {
         if !(1..=MAX_VIDEO_SECONDS).contains(&asked.seconds) {
             return Err(anyhow!("длина видео — от 1 до {MAX_VIDEO_SECONDS} секунд").into());
         }
@@ -1876,14 +2076,27 @@ impl Work {
             }
             None => None,
         };
-        let id =
-            llm.order_video(&asked.prompt, first_frame.as_deref(), asked.seconds).await.map_err(refused)?;
-        self.remember_made(format!("{ORDERED} «{id}»{order}"))?;
-        Ok(id)
+        let ask = order_of(call, llm, texts::VIDEO_QUESTION, first_frame.as_slice());
+        let llm = self.for_order(llm, &ask);
+        let ordered = llm.order_video(&asked.prompt, first_frame.as_deref(), asked.seconds);
+        let Some(id) = self.paid(&ask, ordered).await? else { return Ok(Err(ask)) };
+        let id = id.map_err(refused)?;
+        self.store.edit_chat(self.chat_id, |chat| {
+            chat.made.push(format!("{ORDERED} «{id}»{order}"));
+            chat.video_by = self.settings.video.clone();
+        })?;
+        Ok(Ok(id))
     }
 
-    async fn make_video(&self, asked: AskedVideo) -> Result<Done, Failed> {
-        let llm = match Llm::of(self.settings.video.as_ref(), &self.meter()) {
+    async fn make_video(&self, call: &Call, asked: AskedVideo) -> Result<Done, Failed> {
+        let chat = self.store.chat(self.chat_id)?;
+        // Начатый заказ знает только тот сервис, что его принял. Прежний выпуск брал его из общих настроек.
+        let by = if has_open_order(&chat) {
+            chat.video_by.or_else(|| self.common_video.clone())
+        } else {
+            self.settings.video.clone()
+        };
+        let llm = match Llm::of(by.as_ref(), &self.meter()) {
             Err(LlmError::NoModel) => {
                 self.offer("Видео снимает отдельная модель, её можно выбрать.", Fix::Settings);
                 return Err(anyhow!(
@@ -1896,12 +2109,13 @@ impl Work {
         let client_id = self.client_id()?;
         let image = asked.image.as_deref().unwrap_or("нет");
         let order = format!(", seconds {}, image {image}, prompt: {}", asked.seconds, asked.prompt);
-        let ready = self.made_before("видео", &order)?;
+        let ready = self.made_before("видео", |made| made == order)?;
         let is_ready = ready.is_some();
         let name = match ready {
             Some(name) => name,
             None => {
-                let id = match find_made(&self.store.chat(self.chat_id)?.made, ORDERED, &order) {
+                let id = match find_made(&self.store.chat(self.chat_id)?.made, ORDERED, |made| made == order)
+                {
                     Some(id) => id,
                     None => {
                         let made = self.store.chat(self.chat_id)?.made;
@@ -1911,35 +2125,31 @@ impl Work {
                             )
                             .into());
                         }
-                        // Одно «да» — одно видео, даже после перезапуска.
-                        if made.iter().any(|made| made.starts_with("видео")) || !self.agrees_to_video()?
-                        {
-                            return Ok(Done::Over(texts::VIDEO_QUESTION.into()));
+                        match self.order_video(&llm, call, &asked, &order).await? {
+                            Ok(id) => id,
+                            Err(ask) => return Ok(Done::Ask(ask)),
                         }
-                        if self.has_video.swap(true, Ordering::Relaxed) {
-                            return Err(anyhow!("видео снимаются по одному: дождись первого").into());
-                        }
-                        let ordered = self.order_video(&llm, &asked, &order).await;
-                        // Отклонённый заказ бесплатный, согласие на него не тратим.
-                        ordered.inspect_err(|_| self.has_video.store(false, Ordering::Relaxed))?
                     }
                 };
                 let ordered = format!("{ORDERED} «{id}»{order}");
-                let forget =
-                    || self.store.edit_chat(self.chat_id, |chat| chat.made.retain(|made| *made != ordered));
+                // Заказ закрывается одной записью: иначе после сбоя он висел бы открытым и не пускал следующие.
+                let close = |outcome: Option<String>| {
+                    self.store.edit_chat(self.chat_id, |chat| {
+                        chat.made.retain(|made| *made != ordered);
+                        chat.made.extend(outcome);
+                        chat.video_by = None;
+                    })
+                };
                 let made = match llm.video(&id).await {
                     Err(error @ LlmError::Refused(_)) => {
-                        // Прежнее «да» уже потрачено: на новую попытку спросим снова.
-                        self.remember_made(format!("видео не вышло{order}"))?;
-                        forget()?;
+                        close(None)?;
                         return Err(refused(error));
                     }
                     made => made?,
                 };
                 let name = self.store.save_file(client_id, &format!("{}.mp4", asked.name), &made)?;
-                self.remember_made(format!("видео «{name}»{order}"))?;
+                close(Some(format!("видео «{name}»{order}")))?;
                 self.describe_made(&name, &asked.about, &asked.prompt);
-                forget()?;
                 name
             }
         };
@@ -1955,11 +2165,49 @@ impl Work {
     }
 }
 
-fn find_made(made: &[String], kind: &str, order: &str) -> Option<String> {
-    made.iter().find_map(|made| {
+fn print_of(sources: &[Vec<u8>]) -> String {
+    let mut print = Sha256::new();
+    for source in sources {
+        print.update(Sha256::digest(source));
+    }
+    BASE64_URL_SAFE_NO_PAD.encode(print.finalize())
+}
+
+fn order_of(call: &Call, llm: &Llm, question: &str, sources: &[Vec<u8>]) -> Asked {
+    Asked {
+        question: question.into(),
+        tool: call.name.clone(),
+        arguments: call.arguments.clone(),
+        model: llm.name(),
+        sources: print_of(sources),
+        agreed_at: None,
+    }
+}
+
+fn has_open_order(chat: &Chat) -> bool {
+    chat.made.iter().any(|made| made.starts_with(ORDERED))
+}
+
+fn find_made(made: &[String], kind: &str, is_same: impl Fn(&str) -> bool) -> Option<String> {
+    // Похожих может быть два, когда исходник пропал: нужен последний оплаченный.
+    made.iter().rev().find_map(|made| {
         let (name, about) = made.strip_prefix(kind)?.strip_prefix(" «")?.split_once('»')?;
-        (about == order).then(|| name.to_owned())
+        is_same(about).then(|| name.to_owned())
     })
+}
+
+/// Просьба и снимки, как они ушли сервису: имена файлов он не видит.
+fn request_of(sources: &str, prompt: &str) -> String {
+    print_of(&[sources.into(), prompt.into()])
+}
+
+/// Исходник мог пропасть, тогда `print` нет, и остаются имена: за готовое второй раз не платят.
+fn is_drawn(made: &str, head: &str, print: Option<&str>, about: &str) -> bool {
+    match made.strip_prefix(head).and_then(|made| made.split_once(": ")) {
+        Some((was, made)) => print.map_or(made == about, |print| print == was),
+        // Без формата и отпечатка картинки записывала прежняя версия приложения.
+        None => made.strip_prefix(": ") == Some(about),
+    }
 }
 
 /// Отказ ничего не стоил, а в его тексте обычно сказано, что поправить.
@@ -2058,6 +2306,8 @@ enum Done {
     Reused(&'static str, Box<Done>),
     Found(search::Found),
     Look(String, Vec<Value>),
+    /// Заказ платный, и человека о нём ещё не спросили.
+    Ask(Asked),
     /// Последнее слово сказано, модель больше не нужна.
     Over(String),
 }
@@ -2313,7 +2563,11 @@ fn label(name: &str, next_version: u32, is_many: bool) -> Option<(String, String
 
 #[cfg(test)]
 mod tests {
+    use base64::prelude::BASE64_STANDARD;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
+    use crate::spend::{Entry, Kind};
 
     #[test]
     fn a_rule_is_not_remembered_when_the_person_said_so() {
@@ -2497,5 +2751,400 @@ mod tests {
         chat.version = Some(4);
         assert!(set_texts(&mut chat, (seen.0, Some(3)), "ещё одна".into(), "новый".into()));
         assert_eq!(chat.caption, "человека");
+    }
+
+    /// Сервис моделей: отвечает репликами по очереди и записывает платные заказы.
+    #[derive(Default)]
+    struct Service {
+        replies: Vec<Value>,
+        orders: Vec<String>,
+        /// Ответы на следующие заказы вместо готовой работы.
+        troubles: Vec<(u16, String)>,
+        /// Модель думает, пока это не снимут.
+        is_held: bool,
+    }
+
+    impl Service {
+        fn answer(&mut self, path: &str, body: &Value) -> (u16, String) {
+            let is_music = body.get("modalities").is_some();
+            if path.ends_with("/chat/completions") && !is_music {
+                let delta = if self.replies.is_empty() {
+                    json!({ "content": "Понял." })
+                } else {
+                    self.replies.remove(0)
+                };
+                let chunk = json!({ "choices": [{ "delta": delta, "finish_reason": "stop" }] });
+                return (200, format!("data: {chunk}\n\ndata: [DONE]\n\n"));
+            }
+            if body.is_null() {
+                self.orders.push(path.into());
+                let job = json!({ "status": "failed", "error": "не вышло" }).to_string();
+                return if self.troubles.is_empty() { (200, job) } else { self.troubles.remove(0) };
+            }
+            let said = if is_music { &body["messages"][0]["content"] } else { &body["prompt"] };
+            self.orders.push(said.as_str().unwrap_or_default().into());
+            if !self.troubles.is_empty() {
+                return self.troubles.remove(0);
+            }
+            let jpeg = render::jpeg(&image::RgbImage::new(8, 8), 90).unwrap();
+            (200, json!({ "id": "v1", "data": [{ "b64_json": BASE64_STANDARD.encode(jpeg) }] }).to_string())
+        }
+    }
+
+    async fn serve(server: tokio::net::TcpListener, service: Arc<Mutex<Service>>) {
+        while let Ok((mut peer, _)) = server.accept().await {
+            let mut request = Vec::new();
+            let (path, body) = loop {
+                peer.read_buf(&mut request).await.unwrap();
+                let text = String::from_utf8_lossy(&request);
+                let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                let body = if head.starts_with("GET") { "null" } else { body };
+                if let Ok(body) = serde_json::from_str::<Value>(body) {
+                    break (head.split(' ').nth(1).unwrap().to_owned(), body);
+                }
+            };
+            let (status, body) = media::lock(&service).answer(&path, &body);
+            while media::lock(&service).is_held {
+                sleep(Duration::from_millis(5)).await;
+            }
+            let head = format!(
+                "HTTP/1.1 {status} x\r\nretry-after: 0\r\nconnection: close\r\ncontent-length: {}",
+                body.len()
+            );
+            peer.write_all(format!("{head}\r\n\r\n{body}").as_bytes()).await.unwrap();
+        }
+    }
+
+    fn wants(calls: &[(&str, &str)]) -> Value {
+        let calls = calls.iter().enumerate().map(|(i, (tool, prompt))| {
+            let arguments = match *tool {
+                "edit" => {
+                    json!({ "kind": "edit", "prompt": prompt, "references": ["files/а.jpg"], "name": "к" })
+                }
+                "make_image" => json!({ "kind": "photo", "prompt": prompt, "name": "к" }),
+                "make_video" => json!({ "prompt": prompt, "seconds": 5, "name": "в" }),
+                _ => json!({ "prompt": prompt, "bpm": 120, "name": "м" }),
+            };
+            let name = if *tool == "edit" { "make_image" } else { tool };
+            json!({ "index": i, "id": format!("c{i}"),
+                    "function": { "name": name, "arguments": arguments.to_string() } })
+        });
+        json!({ "tool_calls": calls.collect::<Vec<_>>() })
+    }
+
+    /// Последнее в чате и все заказы, когда агент закончил.
+    async fn turn_end(agents: &Arc<Agents>, chat: i64, service: &Mutex<Service>) -> (String, String) {
+        // Работа держит `agents`, пока не решит, начинать ли следующую.
+        while Arc::strong_count(agents) > 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        let last = match agents.store.chat(chat).unwrap().messages.pop() {
+            Some(Message::Agent { text }) => text,
+            Some(Message::Failure { .. }) => "ошибка".into(),
+            other => format!("{other:?}"),
+        };
+        (last, media::lock(service).orders.join(" "))
+    }
+
+    #[test]
+    fn a_ready_picture_is_taken_only_for_the_same_order() {
+        let head = ", 4:5, ";
+        let same = "зима: красный шарф [\"files/а.jpg\"]";
+        let made = &format!("{head}print: {same}");
+        assert!(is_drawn(made, head, Some("print"), same));
+        assert!(!is_drawn(made, head, Some("другой"), same));
+        assert!(!is_drawn(made, ", 9:16, ", Some("print"), same));
+        // Сервис получает снимок, а не его имя.
+        let renamed = "зима: красный шарф [\"а.jpg\"]";
+        assert!(is_drawn(made, head, Some("print"), renamed));
+        assert_ne!(request_of("снимок", "красный"), request_of("снимок", "синий"));
+        // Исходника уже нет: своя правка находится, похожая чужая — нет.
+        assert!(is_drawn(made, head, None, same));
+        assert!(!is_drawn(made, head, None, renamed));
+        assert!(!is_drawn(made, head, None, "красный шарф [\"files/а.jpg\"]"));
+        assert!(is_drawn(&format!(": {same}"), head, None, same));
+        // Правили два разных снимка под одним именем: берём последнюю правку.
+        let two = ["а", "б"].map(|name| format!("картинка «{name}»{made}"));
+        let found = find_made(&two, "картинка", |made| is_drawn(made, head, None, same));
+        assert_eq!(found.as_deref(), Some("б"));
+    }
+
+    #[tokio::test]
+    async fn nothing_paid_is_ordered_without_a_yes_to_that_very_order() {
+        let root = std::env::temp_dir().join(format!("lasysmm-paid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let service = Arc::new(Mutex::new(Service::default()));
+        tokio::spawn(serve(server, service.clone()));
+        let open = || Agents::new(Arc::new(Store::open(root.join("data")).unwrap()), |_, _| {});
+        let mut agents = open();
+        fs::write(
+            root.join("keys.json"),
+            json!({ &url: "test-key", format!("{url}/b"): "test-key" }).to_string(),
+        )
+        .unwrap();
+        // SAFETY: эту переменную читает только `keys`, другие проверки ключей не касаются.
+        unsafe { std::env::set_var("LASYSMM_KEYS_FILE", root.join("keys.json")) };
+        let client = add_client(&agents.store, "Петля", &root.join("Петля")).unwrap();
+        let jpeg = render::jpeg(&image::RgbImage::new(8, 8), 90).unwrap();
+        agents.store.save_file(client, "а.jpg", &jpeg).unwrap();
+        let chat = agents.store.add_chat(client, ChatKind::Post, "").unwrap();
+        let model = Some(Model { service: url, ..Default::default() });
+        let settings = Settings {
+            agent: model.clone(),
+            images: model.clone(),
+            music: model.clone(),
+            video: model,
+            ..Settings::default()
+        };
+
+        // Говорит человек, или он нажимает «Повторить»; в ответ — последнее в чате и все заказы.
+        let ask = async |agents: &Arc<Agents>, settings: &Settings, said: Option<&str>, replies: &[Value]| {
+            media::lock(&service).replies = replies.to_vec();
+            match said {
+                Some(text) => {
+                    let said =
+                        Message::User { text: text.into(), marks: vec![], version: None, files: vec![] };
+                    let shown = agents.store.chat(chat).unwrap().asked;
+                    agents.send(chat, said, shown.as_ref(), settings).unwrap();
+                }
+                None => agents.start(chat, settings).unwrap(),
+            }
+            turn_end(agents, chat, &service).await
+        };
+        let turn = async |agents: &Arc<Agents>, said: Option<&str>, replies: &[Value]| {
+            ask(agents, &settings, said, replies).await
+        };
+        let is = |(last, orders): (String, String), text: &str, ordered: &str| {
+            assert_eq!((last.as_str(), orders.as_str()), (text, ordered));
+        };
+
+        // Без «да» на этот вопрос не уходит ничего, а отказ виден в чате.
+        for (tool, question) in [
+            ("make_image", texts::IMAGE_QUESTION),
+            ("edit", texts::EDIT_QUESTION),
+            ("compose", texts::MUSIC_QUESTION),
+            ("make_video", texts::VIDEO_QUESTION),
+        ] {
+            for no in ["нет", "да❓", "да, но сначала поправь подпись"] {
+                is(turn(&agents, Some("да, сделай пост"), &[wants(&[(tool, "x")])]).await, question, "");
+                is(turn(&agents, Some(no), &[]).await, "Понял.", "");
+                let messages = agents.store.chat(chat).unwrap().messages;
+                let told = Message::Agent { text: texts::NOT_ORDERED.into() };
+                assert_eq!(messages[messages.len() - 2], told, "{tool}: {no}");
+            }
+        }
+        // В расходы попадает заказ, а не вопрос и не отказ.
+        let counted = |agents: &Arc<Agents>| {
+            let is_order = |entry: &&Entry| matches!(entry.kind, Kind::Images | Kind::Music | Kind::Video);
+            agents.store.spent().unwrap().iter().filter(is_order).count()
+        };
+        assert_eq!(counted(&agents), 0);
+        // Тот же вопрос словами самой модели согласия не даёт.
+        let echo = json!({ "content": texts::IMAGE_QUESTION });
+        is(turn(&agents, Some("ещё"), &[echo]).await, texts::IMAGE_QUESTION, "");
+        is(turn(&agents, Some("да"), &[wants(&[("make_image", "x")])]).await, texts::IMAGE_QUESTION, "");
+
+        // Согласились на первую из двух: уходит она, что бы модель ни попросила потом, и больше ничего.
+        let two = wants(&[("make_image", "a"), ("compose", "b"), ("make_image", "c")]);
+        is(turn(&agents, Some("две"), &[two]).await, texts::IMAGE_QUESTION, "");
+        let next = [wants(&[("make_image", "a")]), wants(&[("make_image", "c")])];
+        is(turn(&agents, Some("да"), &next).await, texts::IMAGE_QUESTION, "a");
+        // Вопрос открыт, приложение перезапустили: «да» действует, готовое второй раз не заказано.
+        drop(agents);
+        agents = open();
+        // Тот же заказ модель назвала другим видом картинки: он уже готов.
+        let mut poster = wants(&[("make_image", "a")]);
+        let arguments = json!({ "kind": "poster", "prompt": "a", "name": "к" }).to_string();
+        poster["tool_calls"][0]["function"]["arguments"] = arguments.into();
+        is(turn(&agents, Some("да"), &[wants(&[("make_image", "a")]), poster]).await, "Понял.", "a c");
+        assert_eq!(counted(&agents), 2);
+
+        // Ответ потерялся, деньги могли уйти: повтор спрашивает снова.
+        let broken = json!({ "choices": [{ "delta": { "audio": { "data": "AAAA" } } }] });
+        let limit = json!({ "error": { "code": 429, "message": "limit" } });
+        let cut = format!("data: {broken}\n\ndata: {limit}\n\n");
+        for (tool, question, trouble) in [
+            ("make_image", texts::IMAGE_QUESTION, (500, "{}".to_owned())),
+            ("compose", texts::MUSIC_QUESTION, (200, cut)),
+        ] {
+            media::lock(&service).orders.clear();
+            is(turn(&agents, Some("ещё"), &[wants(&[(tool, "d")])]).await, question, "");
+            media::lock(&service).troubles = vec![trouble];
+            assert_eq!(turn(&agents, Some("да"), &[]).await.0, "ошибка");
+            assert_eq!(turn(&agents, None, &[wants(&[(tool, "d")])]).await.0, question);
+            assert_eq!(media::lock(&service).orders.len(), 1);
+        }
+        // Заказ не приняли: «Повторить» отправляет его по тому же «да», но не другой модели.
+        let busy = || vec![(429, "{}".to_owned()); 4];
+        let mut other = settings.clone();
+        other.images = Some(Model { id: "другая".into(), ..other.images.unwrap() });
+        for (settings, text, ordered) in
+            [(&settings, "Понял.", "e e e e e"), (&other, texts::IMAGE_QUESTION, "e e e e")]
+        {
+            media::lock(&service).orders.clear();
+            is(turn(&agents, Some("ещё"), &[wants(&[("make_image", "e")])]).await, texts::IMAGE_QUESTION, "");
+            media::lock(&service).troubles = busy();
+            is(turn(&agents, Some("да"), &[]).await, "ошибка", "e e e e");
+            is(ask(&agents, settings, None, &[]).await, text, ordered);
+        }
+
+        // Согласие тратится у самой отправки. Отказ виден сразу, работа могла и не закончиться.
+        media::lock(&service).orders.clear();
+        let no = Message::User { text: "нет".into(), marks: vec![], version: None, files: vec![] };
+        let asked = Asked { question: "Заказать?".into(), ..Asked::default() };
+        let consent = || OrderConsent {
+            store: agents.store.clone(),
+            chat_id: chat,
+            asked: asked.clone(),
+            taken: Mutex::default(),
+        };
+        let agree = || {
+            let agree = |chat: &mut Chat| {
+                chat.asked = Some(Asked { agreed_at: Some(users(chat).count()), ..asked.clone() });
+            };
+            agents.store.edit_chat(chat, agree).unwrap();
+        };
+        agree();
+        let first = consent();
+        assert!(first.take() && !first.take() && !consent().take());
+        agree();
+        assert!(first.take() && first.give_back());
+        // Сервис просит подождать: согласие снова в чате, и «нет» его снимает.
+        let refused = agents.store.edit_chat(chat, |chat| {
+            chat.busy = true;
+            let is_refused = hear(chat, &no, None);
+            chat.busy = false;
+            is_refused
+        });
+        assert!(refused.unwrap() && !first.take());
+        // «Нет» пришло, пока запрос был в пути, а сервис его не принял.
+        agree();
+        assert!(first.take());
+        agents.store.edit_chat(chat, |chat| chat.messages.push(no)).unwrap();
+        assert!(!first.give_back());
+        let told = Message::Agent { text: texts::NOT_ORDERED.into() };
+        assert_eq!(agents.store.chat(chat).unwrap().messages.last(), Some(&told));
+        let llm = Llm::of(settings.images.as_ref(), &Meter::chat(&agents.store, chat)).unwrap();
+        let before = counted(&agents);
+        let made = llm.with_consent(consent()).image("r", &[], "4:5").await;
+        assert!(matches!(made, Err(LlmError::Unwanted)));
+        assert_eq!((counted(&agents), media::lock(&service).orders.len()), (before, 0));
+        // Пока сервис просил подождать, человек передумал: второй раз заказ не уходит, и отказ виден.
+        for (tool, question) in [
+            ("make_image", texts::IMAGE_QUESTION),
+            ("compose", texts::MUSIC_QUESTION),
+            ("make_video", texts::VIDEO_QUESTION),
+        ] {
+            media::lock(&service).orders.clear();
+            is(turn(&agents, Some("ещё"), &[wants(&[(tool, "r")])]).await, question, "");
+            media::lock(&service).troubles = vec![(429, "{}".into())];
+            media::lock(&service).is_held = true;
+            let shown = agents.store.chat(chat).unwrap().asked;
+            for text in ["да", "нет, не надо", "ок"] {
+                let said = Message::User { text: text.into(), marks: vec![], version: None, files: vec![] };
+                agents.send(chat, said, shown.as_ref(), &settings).unwrap();
+                while media::lock(&service).orders.is_empty() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            }
+            media::lock(&service).is_held = false;
+            assert_eq!(turn_end(&agents, chat, &service).await.0, "Понял.");
+            assert_eq!(media::lock(&service).orders.len(), 1, "{tool}");
+            let messages = agents.store.chat(chat).unwrap().messages;
+            let told = Message::Agent { text: texts::NOT_ORDERED.into() };
+            assert!(messages.iter().rev().take(5).any(|message| *message == told), "{tool}: {messages:?}");
+        }
+
+        media::lock(&service).orders.clear();
+        // Пока заказ ждёт ответа, просьба не запоминать ещё действует.
+        is(
+            turn(&agents, Some("цену не запоминай"), &[wants(&[("make_image", "k")])]).await,
+            texts::IMAGE_QUESTION,
+            "",
+        );
+        assert!(has_refusal(&agents.store.chat(chat).unwrap(), is_told_to_forget));
+        // Ниже вопроса встала карточка выпуска: «да» уже не о заказе.
+        is(turn(&agents, Some("ещё"), &[wants(&[("make_image", "k")])]).await, texts::IMAGE_QUESTION, "");
+        agents.store.edit_chat(chat, |chat| chat.messages.push(Message::Release)).unwrap();
+        is(turn(&agents, Some("да"), &[]).await, "Понял.", "");
+        // Ход продолжили без слов человека: приписка приложения «продолжай» — не согласие.
+        for (tool, question) in [("make_image", texts::IMAGE_QUESTION), ("compose", texts::MUSIC_QUESTION)] {
+            is(turn(&agents, Some("ещё"), &[wants(&[(tool, "k")])]).await, question, "");
+            is(turn(&agents, None, &[wants(&[(tool, "k")])]).await, question, "");
+        }
+        // Правка кадра руками вопроса не заслоняет.
+        media::lock(&service).orders.clear();
+        is(turn(&agents, Some("ещё"), &[wants(&[("make_image", "n")])]).await, texts::IMAGE_QUESTION, "");
+        let moved = Message::Version { n: 2, note: "кадр поправлен".into(), by_hand: true };
+        agents.store.edit_chat(chat, |chat| chat.messages.push(moved)).unwrap();
+        is(turn(&agents, Some("да"), &[]).await, "Понял.", "n");
+        media::lock(&service).orders.clear();
+        // Под тем же именем оказался другой снимок: спросим о нём заново.
+        is(turn(&agents, Some("ещё"), &[wants(&[("edit", "f")])]).await, texts::EDIT_QUESTION, "");
+        let other = render::jpeg(&image::RgbImage::from_pixel(8, 8, image::Rgb([200, 0, 0])), 90).unwrap();
+        fs::write(agents.store.file(client, "files/а.jpg").unwrap(), other).unwrap();
+        is(turn(&agents, Some("да"), &[]).await, texts::EDIT_QUESTION, "");
+
+        // Согласованный заказ сорвался до отправки: другой по тому же «да» не уходит.
+        is(turn(&agents, Some("ещё"), &[wants(&[("edit", "f")])]).await, texts::EDIT_QUESTION, "");
+        fs::remove_file(agents.store.file(client, "files/а.jpg").unwrap()).unwrap();
+        is(turn(&agents, Some("да"), &[wants(&[("make_image", "g")])]).await, texts::IMAGE_QUESTION, "");
+
+        // «Да» на вопрос, которого человек ещё не видел, не считается.
+        let say = |text: &str| {
+            let said = Message::User { text: text.into(), marks: vec![], version: None, files: vec![] };
+            agents.send(chat, said, None, &settings).unwrap();
+        };
+        media::lock(&service).replies = vec![];
+        say("да");
+        is(turn_end(&agents, chat, &service).await, "Понял.", "");
+        // И написанное, пока агент работал: вопрос появится после того, как он это прочтёт.
+        media::lock(&service).replies = vec![wants(&[("make_image", "h")]), wants(&[("make_image", "h")])];
+        media::lock(&service).is_held = true;
+        say("ещё");
+        while media::lock(&service).replies.len() > 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        say("да");
+        media::lock(&service).is_held = false;
+        is(turn_end(&agents, chat, &service).await, texts::IMAGE_QUESTION, "");
+        let messages = agents.store.chat(chat).unwrap().messages;
+        let is_question =
+            |message: &&Message| matches!(message, Message::Agent { text } if text == texts::IMAGE_QUESTION);
+        let late = messages.iter().rposition(|message| matches!(message, Message::User { .. })).unwrap();
+        assert_eq!(messages[late..].iter().filter(is_question).count(), 1);
+        assert_eq!(messages[late - 2..late].iter().filter(is_question).count(), 0);
+
+        // Видео заказано, а модель в чате сменили: забираем у того, кто взял деньги. Так и с заказом прежнего выпуска.
+        let model = settings.video.clone().unwrap();
+        let dear = Model { service: format!("{}/b", model.service), ..model };
+        let mut both = settings.clone();
+        both.services.push(crate::settings::Service { url: dear.service.clone(), ..Default::default() });
+        for is_old in [false, true] {
+            media::lock(&service).orders.clear();
+            let film = wants(&[("make_video", "v")]);
+            is(
+                ask(&agents, &both, Some("ещё"), std::slice::from_ref(&film)).await,
+                texts::VIDEO_QUESTION,
+                "",
+            );
+            media::lock(&service).troubles =
+                vec![(200, json!({ "id": "v1" }).to_string()), (401, "{}".into())];
+            is(ask(&agents, &both, Some("да"), &[]).await, "ошибка", "v /videos/v1");
+            let choose = |chat: &mut Chat| {
+                chat.draft.models.video = Some(dear.clone());
+                if is_old {
+                    chat.video_by = None;
+                }
+            };
+            agents.store.edit_chat(chat, choose).unwrap();
+            is(ask(&agents, &both, None, &[film]).await, "Понял.", "v /videos/v1 /videos/v1");
+            let left = agents.store.edit_chat(chat, |chat| std::mem::take(&mut chat.draft.models)).unwrap();
+            assert_eq!(left.video, Some(dear.clone()));
+            assert!(!has_open_order(&agents.store.chat(chat).unwrap()));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

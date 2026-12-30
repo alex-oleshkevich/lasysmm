@@ -71,7 +71,7 @@ pub fn open(cx: &mut App) {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Use {
+pub enum Use {
     Agent,
     Images,
     Kind(ImageKind),
@@ -89,7 +89,7 @@ const IMAGE_KINDS: [(ImageKind, &str); 5] = [
 ];
 
 impl Use {
-    fn of(self, settings: &Settings) -> Option<&Model> {
+    pub fn of(self, settings: &Settings) -> Option<&Model> {
         match self {
             Self::Agent => settings.agent.as_ref(),
             Self::Images => settings.images.as_ref(),
@@ -134,9 +134,41 @@ struct Adding {
     _listen: Vec<Subscription>,
 }
 
-struct Known {
-    service: Service,
-    models: Result<Vec<ModelInfo>, String>,
+pub struct Known {
+    pub service: Service,
+    pub models: Result<Vec<ModelInfo>, String>,
+}
+
+pub async fn ask_models(url: String) -> Result<Vec<ModelInfo>, String> {
+    let key = keys::read(&url)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Ключа нет в хранилище паролей".to_owned())?;
+    llm::models(&url, &key).await.map_err(|error| error.to_string())
+}
+
+/// Название сервиса нужно, только когда их несколько.
+fn model_note(services: usize, service: &Service, price: Option<&str>) -> String {
+    let name = (services > 1).then_some(service.name.as_str());
+    price.into_iter().chain(name).collect::<Vec<_>>().join(" · ")
+}
+
+/// Подходящие модели, в названии которых есть все слова, и что написать рядом с каждой.
+pub fn found<'a>(
+    known: &'a [Known],
+    services: usize,
+    kind: Use,
+    words: &'a str,
+) -> impl Iterator<Item = (Model, &'a ModelInfo, String)> {
+    let all =
+        known.iter().flat_map(|known| known.models.iter().flatten().map(move |info| (&known.service, info)));
+    all.filter(move |(_, info)| {
+        let name = format!("{} {}", info.name, info.id).to_lowercase();
+        kind.suits(info) && words.split_whitespace().all(|word| name.contains(word))
+    })
+    .map(move |(service, info)| {
+        let model = Model { service: service.url.clone(), id: info.id.clone(), name: info.name.clone() };
+        (model, info, model_note(services, service, info.price.as_deref()))
+    })
 }
 
 fn still_waits(n: usize) -> String {
@@ -300,13 +332,7 @@ impl SettingsView {
     }
 
     fn learn(&mut self, service: Service, cx: &mut Context<Self>) {
-        let url = service.url.clone();
-        let asked = RUNTIME.spawn(async move {
-            let key = keys::read(&url)
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| "Ключа нет в хранилище паролей".to_owned())?;
-            llm::models(&url, &key).await.map_err(|error| error.to_string())
-        });
+        let asked = RUNTIME.spawn(ask_models(service.url.clone()));
         cx.spawn(async move |view, cx| {
             let models = asked.await.unwrap_or_else(|_| Err("Проверка прервалась".into()));
             let _ = view.update(cx, |view: &mut Self, cx| {
@@ -641,7 +667,7 @@ impl SettingsView {
             let known = self.known.iter().find(|known| known.service.url == model.service);
             let found =
                 known.and_then(|known| known.models.iter().flatten().find(|info| info.id == model.id));
-            Some(self.model_note(service, found.and_then(|info| info.price.as_deref())))
+            Some(model_note(settings.services.len(), service, found.and_then(|info| info.price.as_deref())))
         });
         let picking = self.picking.as_ref().filter(|(picked, ..)| *picked == kind);
         let list = picking.map(|(_, filter, _)| self.model_list(kind, filter, cx));
@@ -682,12 +708,6 @@ impl SettingsView {
         )
     }
 
-    /// Название сервиса нужно, только когда их несколько.
-    fn model_note(&self, service: &Service, price: Option<&str>) -> String {
-        let name = (self.known.len() > 1).then_some(service.name.as_str());
-        price.into_iter().chain(name).collect::<Vec<_>>().join(" · ")
-    }
-
     fn pick(&mut self, kind: Use, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
         if self.picking.take().is_some_and(|(picked, ..)| picked == kind) {
@@ -711,30 +731,13 @@ impl SettingsView {
     fn model_list(&self, kind: Use, filter: &Entity<InputState>, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let words = filter.read(cx).value().to_lowercase();
-        let found = self
-            .known
-            .iter()
-            .flat_map(|known| known.models.iter().flatten().map(move |model| (&known.service, model)));
-        let items: Vec<AnyElement> = found
-            .filter(|(_, model)| kind.suits(model))
-            .filter(|(_, model)| {
-                let name = format!("{} {}", model.name, model.id).to_lowercase();
-                words.split_whitespace().all(|word| name.contains(word))
-            })
+        let items: Vec<AnyElement> = found(&self.known, hub(cx).settings.services.len(), kind, &words)
             .take(60)
             .enumerate()
-            .map(|(i, (service, model))| {
-                let chosen =
-                    Model { service: service.url.clone(), id: model.id.clone(), name: model.name.clone() };
-                ui::menu_item(("model", i), model.name.clone(), cx)
-                    .child(div().flex_1().truncate().child(ui::text(model.name.clone())))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(13.0))
-                            .text_color(c.dim)
-                            .child(ui::text(self.model_note(service, model.price.as_deref()))),
-                    )
+            .map(|(i, (chosen, _, note))| {
+                ui::menu_item(("model", i), chosen.name.clone(), cx)
+                    .child(div().flex_1().truncate().child(ui::text(chosen.name.clone())))
+                    .child(div().flex_none().text_size(px(13.0)).text_color(c.dim).child(ui::text(note)))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.picking = None;
                         let chosen = chosen.clone();
