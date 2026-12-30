@@ -169,7 +169,10 @@ impl Workspace {
 
     pub fn library_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
-        let page = div().flex_1().min_w_0().h_full().flex().flex_col();
+        let page =
+            div().flex_1().min_w_0().h_full().flex().flex_col().children(self.notice.clone().map(|notice| {
+                div().flex_none().px(px(EDGE + 4.0)).pt(px(20.0)).text_color(c.bad).child(notice)
+            }));
         let note = |text: &'static str| {
             div()
                 .flex_1()

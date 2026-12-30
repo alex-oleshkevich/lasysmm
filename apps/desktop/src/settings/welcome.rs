@@ -182,6 +182,7 @@ impl SettingsView {
                     .child(div().flex().flex_col().gap(px(20.0)).children(steps)),
             );
         div()
+            .on_action(cx.listener(Self::close_models))
             .size_full()
             .flex()
             .child(left)
