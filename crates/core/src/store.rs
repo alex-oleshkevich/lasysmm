@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::watch;
 
-use crate::model::{Chat, ChatKind, Client, Draft, Fix, Layer, Message, Scene, Status, Version};
+use crate::model::{Chat, ChatKind, Client, Draft, Fix, Layer, Message, Status, Version};
 use crate::release::new_id;
 
 const NEW: &str = "new-";
@@ -1086,6 +1086,7 @@ fn list<T: DeserializeOwned>(
 mod tests {
     use super::*;
     use crate::model::Mark;
+    use crate::model::Scene;
 
     #[test]
     fn model_cannot_name_a_file_outside_the_client_folder() {
@@ -1406,7 +1407,9 @@ mod tests {
         let (mine, foreign) = (post.join("v1"), second.join("v1"));
         fs::rename(&mine, post.join("исходник")).unwrap();
         fs::create_dir(&mine).unwrap();
-        ["version.json", "1.jpg"].map(|name| fs::copy(foreign.join(name), mine.join(name)).unwrap());
+        for name in ["version.json", "1.jpg"] {
+            fs::copy(foreign.join(name), mine.join(name)).unwrap();
+        }
         assert!(!store.version_dir(chats[0], 1).exists());
         fs::remove_dir_all(&mine).unwrap();
         fs::rename(post.join("исходник"), &mine).unwrap();
