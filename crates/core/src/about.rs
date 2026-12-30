@@ -26,7 +26,7 @@ pub fn section(text: &str, name: &str) -> Option<String> {
     Some(body.join("\n").trim().to_owned())
 }
 
-/// Пустой раздел агент заполняет сам, на остальное нужно согласие человека.
+/// Из пустого раздела возвращать нечего.
 pub fn is_empty(body: &str) -> bool {
     let body = body.trim().trim_end_matches('.');
     body.is_empty() || body == NOT_YET || body == "Не нашёл" || body == "Пришлите удачные подписи, добавлю"

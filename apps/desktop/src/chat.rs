@@ -166,6 +166,7 @@ impl Workspace {
                     .w_full()
                     .when(is_wide, |list| list.max_w(px(WIDE + 48.0)))
                     .min_h_full()
+                    .flex_none()
                     .flex()
                     .flex_col()
                     .justify_end()
@@ -263,6 +264,29 @@ impl Workspace {
             Message::Proposal { section, text, accepted } => {
                 self.proposal(i, section, text, *accepted, cx).into_any_element()
             }
+            Message::Rewritten { section, is_returned, .. } => {
+                let nth = self.chat().map_or(0, |chat| {
+                    let before = chat.messages.iter().take(i);
+                    before.filter(|message| matches!(message, Message::Rewritten { .. })).count()
+                });
+                let (text, label) = if *is_returned {
+                    (format!("В разделе «{section}» прежний текст"), "Взять новый")
+                } else {
+                    (format!("Раздел «{section}» обновлён"), "Вернуть")
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(div().min_w_0().text_color(c.dim).child(text))
+                    .child(
+                        ui::quiet(("swap", nth), label, cx)
+                            .flex_none()
+                            .on_click(cx.listener(move |view, _, _, cx| view.swap_section(nth, cx))),
+                    )
+                    .into_any_element()
+            }
             Message::Release => self.release_card(cx),
             Message::Offer { text, fix } => div()
                 .p(px(14.0))
@@ -346,11 +370,8 @@ impl Workspace {
             .gap(px(10.0))
             .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Раздел «{section}»")))
             .child(
-                TextView::markdown(
-                    SharedString::from(format!("proposal-{:?}-{i}", self.place)),
-                    text.to_owned(),
-                )
-                .selectable(true),
+                ui::markdown(SharedString::from(format!("proposal-{:?}-{i}", self.place)), text.to_owned())
+                    .selectable(true),
             )
             .child(answer)
     }
@@ -360,7 +381,7 @@ impl Workspace {
             Place::Chat(id) => id,
             _ => 0,
         };
-        TextView::markdown(SharedString::from(format!("words-{id}-{i}")), text.to_owned()).selectable(true)
+        ui::markdown(SharedString::from(format!("words-{id}-{i}")), text.to_owned()).selectable(true)
     }
 
     fn ideas(
