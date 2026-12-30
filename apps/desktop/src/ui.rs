@@ -162,6 +162,31 @@ pub fn stop_button(id: impl Into<ElementId>, label: impl Into<SharedString>, cx:
         .child(icon("stop", 18.0, c.paper))
 }
 
+/// Название выбранного: в тесноте обрезается, а не вытесняет соседей.
+pub fn picker(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    is_open: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let label = label.into();
+    let c = colors(cx);
+    base(id, &label)
+        .flex_initial()
+        .min_w_0()
+        .h(px(32.0))
+        .pl(px(10.0))
+        .pr(px(6.0))
+        .gap(px(4.0))
+        .rounded(px(8.0))
+        .text_size(px(13.0))
+        .when(is_open, |button| button.bg(c.bubble))
+        .hover(|style| style.bg(c.hover))
+        .focus_visible(|style| style.bg(c.hover))
+        .child(div().min_w_0().truncate().child(label))
+        .child(icon("chevron-down", 16.0, c.ink))
+}
+
 pub fn segments(cx: &App) -> Div {
     div().flex().p(px(2.0)).rounded(px(8.0)).bg(colors(cx).track)
 }

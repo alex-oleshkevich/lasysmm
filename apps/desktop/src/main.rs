@@ -6,6 +6,7 @@ mod client_settings;
 mod editor;
 mod hub;
 mod library;
+mod models;
 mod motion;
 mod player;
 mod release;

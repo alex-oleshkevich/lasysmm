@@ -165,14 +165,16 @@ impl Agents {
             running.insert(chat_id, Running { live, updated: Vec::new(), abort: None, run: *runs });
             *runs
         };
-        self.store.edit_chat(chat_id, |chat| {
+        let chosen = self.store.edit_chat(chat_id, |chat| {
             chat.busy = true;
             chat.drop_messages(|message| matches!(message, Message::Failure { .. }));
+            chat.draft.models.clone()
         })?;
+        let common = settings.clone();
         let work = Work {
             agents: self.clone(),
             store: self.store.clone(),
-            settings: settings.clone(),
+            settings: settings.with(&chosen),
             chat_id,
             run,
             shown: Mutex::default(),
@@ -188,10 +190,10 @@ impl Agents {
             let outcome = work.run().await;
             let (is_recon, has_late) = work.finish(outcome);
             if is_recon {
-                work.agents.prepare_topics(&work.settings);
+                work.agents.prepare_topics(&common);
             }
             // Человек написал, когда ответ уже был готов: это новый ход.
-            if has_late && let Err(error) = work.agents.start(chat_id, &work.settings) {
+            if has_late && let Err(error) = work.agents.start(chat_id, &common) {
                 tracing::warn!(error = format!("{error:#}"), "поздние сообщения");
             }
         });
@@ -1848,12 +1850,16 @@ impl Work {
         };
         let id =
             llm.order_video(&asked.prompt, first_frame.as_deref(), asked.seconds).await.map_err(refused)?;
-        self.remember_made(format!("{ORDERED} «{id}»{order}"))?;
+        self.store.edit_chat(self.chat_id, |chat| {
+            chat.made.push(format!("{ORDERED} «{id}»{order}"));
+            chat.video_by = self.settings.video.clone();
+        })?;
         Ok(id)
     }
 
     async fn make_video(&self, asked: AskedVideo) -> Result<Done, Failed> {
-        let llm = match Llm::of(self.settings.video.as_ref()) {
+        let ordered_from = self.store.chat(self.chat_id)?.video_by;
+        let llm = match Llm::of(ordered_from.as_ref().or(self.settings.video.as_ref())) {
             Err(LlmError::NoModel) => {
                 self.offer("Видео снимает отдельная модель, её можно выбрать.", Fix::Settings);
                 return Err(anyhow!(
@@ -1895,8 +1901,12 @@ impl Work {
                     }
                 };
                 let ordered = format!("{ORDERED} «{id}»{order}");
-                let forget =
-                    || self.store.edit_chat(self.chat_id, |chat| chat.made.retain(|made| *made != ordered));
+                let forget = || {
+                    self.store.edit_chat(self.chat_id, |chat| {
+                        chat.made.retain(|made| *made != ordered);
+                        chat.video_by = None;
+                    })
+                };
                 let made = match llm.video(&id).await {
                     Err(error @ LlmError::Refused(_)) => {
                         // Прежнее «да» уже потрачено: на новую попытку спросим снова.

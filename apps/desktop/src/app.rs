@@ -25,11 +25,12 @@ use crate::client_settings::Instructions;
 use crate::editor::Field;
 use crate::hub::{Hub, edit_settings, hub};
 use crate::library::Library;
+use crate::models::Catalog;
 use crate::player::PlayerView;
 use crate::release::Download;
 use crate::release::{Login, ReleaseForm};
 use crate::schedule::Schedule;
-use crate::settings::{SettingsView, Welcomed};
+use crate::settings::{SettingsView, Use, Welcomed};
 use crate::theme::{self, colors};
 use crate::timeline::{Pull, Track};
 use crate::ui;
@@ -85,6 +86,8 @@ pub enum Menu {
     Slide(u32, usize, gpui::Point<gpui::Pixels>),
     Day,
     Time,
+    /// Модели чата, открытая вкладка.
+    Models(Use),
 }
 
 /// Край панели, который тянут мышью.
@@ -177,6 +180,7 @@ pub struct Workspace {
     turns: usize,
     pub shift: f32,
     pub library: Library,
+    pub catalog: Catalog,
     pub focus: FocusHandle,
     welcome: Option<Entity<SettingsView>>,
     said: Option<(usize, usize)>,
@@ -322,6 +326,7 @@ impl Workspace {
             turns: 0,
             shift: 0.0,
             library: Library::new(window, cx),
+            catalog: Catalog::new(window, cx),
             focus: cx.focus_handle(),
             welcome: None,
             said: Some((0, 0)),
@@ -652,7 +657,11 @@ impl Workspace {
                     hub.store.about_chat(id)?
                 }
             };
-            let version = hub.store.chat(id)?.version;
+            // Агент начинает сразу: выбор из нового чата должен лежать в нём раньше.
+            let version = hub.store.edit_chat(id, |chat| {
+                chat.draft.models = draft.models;
+                chat.version
+            })?;
             let message = Message::User {
                 text: draft.text.trim().into(),
                 marks: draft.marks,
@@ -661,8 +670,8 @@ impl Workspace {
             };
             hub.agents.send(id, message, &hub.settings)?;
             hub.store.edit_chat(id, |chat| {
-                let parked = std::mem::take(&mut chat.draft.parked);
-                chat.draft = Draft { parked, ..Draft::default() };
+                let Draft { parked, models, .. } = std::mem::take(&mut chat.draft);
+                chat.draft = Draft { parked, models, ..Draft::default() };
             })?;
             self.adopted = None;
             self.folder = None;

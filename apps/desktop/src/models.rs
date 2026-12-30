@@ -1,0 +1,259 @@
+use gpui::{
+    Anchor, AnyElement, Context, Entity, SharedString, Window, anchored, deferred, div, point, prelude::*, px,
+};
+use gpui_component::input::{Input, InputState};
+use lasysmm_core::RUNTIME;
+use lasysmm_core::llm::ModelInfo;
+use lasysmm_core::settings::{Model, Models, Service};
+
+use crate::app::{Menu, Workspace};
+use crate::hub::hub;
+use crate::settings::{Known, Use, ask_models, found};
+use crate::theme::colors;
+use crate::ui;
+
+const TABS: [(Use, &str); 4] =
+    [(Use::Agent, "Агент"), (Use::Images, "Картинки"), (Use::Video, "Видео"), (Use::Music, "Музыка")];
+
+impl Use {
+    fn chosen(self, models: &Models) -> Option<&Model> {
+        match self {
+            Self::Images => models.images.as_ref(),
+            Self::Video => models.video.as_ref(),
+            Self::Music => models.music.as_ref(),
+            _ => models.agent.as_ref(),
+        }
+    }
+
+    fn choose(self, models: &mut Models, model: Option<Model>, takes_images: bool) {
+        match self {
+            Self::Images => {
+                models.edit = model.clone().filter(|_| takes_images);
+                models.images = model;
+            }
+            Self::Video => models.video = model,
+            Self::Music => models.music = model,
+            _ => models.agent = model,
+        }
+    }
+}
+
+/// Списки моделей для меню: прежние видны, пока идут новые.
+pub struct Catalog {
+    filter: Entity<InputState>,
+    known: Vec<Known>,
+    asking: Vec<String>,
+}
+
+impl Catalog {
+    pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Найти модель"));
+        cx.observe(&filter, |_, _, cx| cx.notify()).detach();
+        Self { filter, known: Vec::new(), asking: Vec::new() }
+    }
+}
+
+impl Workspace {
+    fn open_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_reel = self.scene().is_some_and(|scene| scene.is_video());
+        self.menu = Some(Menu::Models(if is_reel { Use::Video } else { Use::Agent }));
+        self.catalog.filter.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        self.ask_catalog(cx);
+        cx.notify();
+    }
+
+    fn ask_catalog(&mut self, cx: &mut Context<Self>) {
+        let services = hub(cx).settings.services.clone();
+        self.catalog.known.retain(|known| services.contains(&known.service));
+        for service in services {
+            if self.catalog.asking.contains(&service.url) {
+                continue;
+            }
+            self.catalog.asking.push(service.url.clone());
+            let asked = RUNTIME.spawn(ask_models(service.url.clone()));
+            cx.spawn(async move |view, cx| {
+                let models = asked.await.unwrap_or_else(|_| Err("Проверка прервалась".into()));
+                let _ = view.update(cx, |view: &mut Self, cx| view.learn_models(service, models, cx));
+            })
+            .detach();
+        }
+    }
+
+    fn learn_models(
+        &mut self,
+        service: Service,
+        models: Result<Vec<ModelInfo>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let catalog = &mut self.catalog;
+        catalog.asking.retain(|url| *url != service.url);
+        let is_known = catalog.known.iter().any(|known| known.service == service && known.models.is_ok());
+        if models.is_ok() || !is_known {
+            catalog.known.retain(|known| known.service.url != service.url);
+            catalog.known.push(Known { service, models });
+        }
+        cx.notify();
+    }
+
+    fn close_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.composer.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn choose_model(
+        &mut self,
+        kind: Use,
+        model: Option<Model>,
+        takes_images: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_draft(cx, |draft| kind.choose(&mut draft.models, model, takes_images));
+        self.close_models(window, cx);
+    }
+
+    /// Сначала то, что сменили в этом чате: в узком чате конец строки не виден.
+    pub fn model_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let settings = &hub(cx).settings;
+        let own = settings.with(&self.draft().models);
+        let changed = TABS[1..].iter().filter(|(kind, _)| kind.of(&own) != kind.of(settings));
+        let names: Vec<&str> = changed
+            .filter_map(|(kind, _)| kind.of(&own))
+            .chain(own.agent.as_ref())
+            .map(|model| model.name.as_str())
+            .collect();
+        let label = if names.is_empty() { "Выбрать модель".into() } else { names.join(" · ") };
+        let is_open = matches!(self.menu, Some(Menu::Models(_)));
+        ui::picker("models", label, is_open, cx)
+            .on_click(cx.listener(|view, _, window, cx| view.open_models(window, cx)))
+            .into_any_element()
+    }
+
+    /// В новом чате под полем есть место, в остальных поле стоит у нижнего края.
+    pub fn model_menu(&self, is_below: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Some(Menu::Models(kind)) = self.menu else { return None };
+        let c = colors(cx);
+        let tabs = TABS.map(|(tab, label)| {
+            ui::segment(label, label, tab == kind, cx).flex_1().px(px(4.0)).on_click(cx.listener(
+                move |view, _, _, cx| {
+                    view.menu = Some(Menu::Models(tab));
+                    cx.notify();
+                },
+            ))
+        });
+        let width = if self.is_split() {
+            hub(cx).settings.chat_width.unwrap_or(440.0).clamp(360.0, 440.0) - 32.0
+        } else {
+            408.0
+        };
+        let menu = ui::menu(cx)
+            .w(px(width))
+            .child(ui::segments(cx).m(px(3.0)).children(tabs))
+            .child(
+                div()
+                    .border_b_1()
+                    .border_color(c.line)
+                    .mb(px(4.0))
+                    .child(Input::new(&self.catalog.filter).aria_label("Найти модель").appearance(false)),
+            )
+            .child(
+                div()
+                    .id("model-list")
+                    .max_h(px(208.0))
+                    .overflow_y_scroll()
+                    .children(self.model_rows(kind, cx)),
+            )
+            .on_mouse_down_out(cx.listener(|view, _, window, cx| {
+                // Нажатие, что закрыло список, до кнопки не доходит: иначе она открыла бы его снова.
+                cx.stop_propagation();
+                view.close_models(window, cx);
+            }));
+        let (corner, shift) = if is_below {
+            (Anchor::TopLeft, point(px(40.0), px(10.0)))
+        } else {
+            (Anchor::BottomLeft, point(px(0.0), px(-6.0)))
+        };
+        let place = div().absolute().left_0().map(|at| if is_below { at.bottom_0() } else { at.top_0() });
+        let menu = anchored().anchor(corner).offset(shift).snap_to_window_with_margin(px(8.0)).child(menu);
+        Some(place.child(deferred(menu).with_priority(1)).into_any_element())
+    }
+
+    fn model_rows(&self, kind: Use, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let c = colors(cx);
+        let settings = &hub(cx).settings;
+        let words = self.catalog.filter.read(cx).value().to_lowercase();
+        let own = settings.with(&self.draft().models);
+        // Модель убранного сервиса не работает, галочка у неё обманула бы.
+        let chosen = kind.chosen(&self.draft().models).filter(|model| kind.of(&own) == Some(*model)).cloned();
+        let common = match kind.of(settings) {
+            Some(_) if kind == Use::Images && !settings.images_by.is_empty() => "Разные".into(),
+            Some(model) => model.name.clone(),
+            None => "Не выбрана".into(),
+        };
+        let has_services = !settings.services.is_empty();
+        let row = |id: (&'static str, usize), name: String, note: String, is_on: bool, cx: &Context<Self>| {
+            ui::menu_item(id, name.clone(), cx)
+                .child(div().flex_1().truncate().child(name))
+                .child(div().flex_none().text_size(px(13.0)).text_color(c.dim).child(note))
+                .child(
+                    div()
+                        .w(px(16.0))
+                        .flex_none()
+                        .when(is_on, |slot| slot.child(ui::icon("check", 16.0, c.ink))),
+                )
+        };
+        let mut rows = Vec::new();
+        if words.trim().is_empty() {
+            let name = "Как в настройках".to_owned();
+            rows.push(
+                row(("common-model", 0), name, common, chosen.is_none(), cx)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.choose_model(kind, None, false, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        let before = rows.len();
+        for (i, (model, info, note)) in found(&self.catalog.known, kind, &words).take(60).enumerate() {
+            let is_on = chosen.as_ref() == Some(&model);
+            let takes_images = info.takes_images;
+            rows.push(
+                row(("model", i), model.name.clone(), note, is_on, cx)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.choose_model(kind, Some(model.clone()), takes_images, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        let say = |text: SharedString| div().flex_1().min_w_0().text_color(c.dim).child(text);
+        let line = || div().p(px(10.0)).flex().items_center().gap(px(10.0));
+        let troubles: Vec<_> =
+            self.catalog.known.iter().filter_map(|known| known.models.as_ref().err()).cloned().collect();
+        if !has_services {
+            let open = ui::quiet("open-settings", "Открыть настройки", cx).on_click(cx.listener(
+                |view, _, window, cx| {
+                    view.close_models(window, cx);
+                    crate::settings::open(cx);
+                },
+            ));
+            rows.push(line().child(say("Сначала подключите сервис".into())).child(open).into_any_element());
+        } else if !self.catalog.asking.is_empty() && rows.len() == before {
+            let text = say("Загружаю модели".into());
+            rows.push(line().child(ui::spinner(16.0, cx)).child(text).into_any_element());
+        } else if !troubles.is_empty() {
+            let again = ui::quiet("ask-models", "Повторить", cx).on_click(cx.listener(|view, _, _, cx| {
+                view.ask_catalog(cx);
+                cx.notify();
+            }));
+            let text = say(troubles.join(". ").into()).text_color(c.bad);
+            rows.push(line().child(text).child(again).into_any_element());
+        } else if rows.len() == before {
+            rows.push(line().child(say("Такой модели нет".into())).into_any_element());
+        }
+        rows
+    }
+}

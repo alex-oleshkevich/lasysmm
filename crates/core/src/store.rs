@@ -1084,6 +1084,9 @@ fn distrust(chat: &mut Chat, known: &[String]) -> Result<()> {
     chat.answered = chat.answered.min(users);
     chat.made.clear();
     chat.seen.clear();
+    // Чужой выбор тратил бы деньги человека на модель, которую он не выбирал.
+    chat.draft.models = Default::default();
+    chat.video_by = None;
     let is_whole = chat.messages.iter().all(|message| match message {
         Message::Ideas { ideas, .. } => ideas.iter().all(|idea| is_name(&idea.dir)),
         Message::References { items, .. } => items.iter().all(|item| is_name(&item.file)),
@@ -1550,6 +1553,7 @@ mod tests {
         assert!(store.open_folder(&folder).is_err());
 
         let kit = crate::model::Kit { post_id: "7-чужой".into(), ..Default::default() };
+        let dear = crate::settings::Models { video: Some(Default::default()), ..Default::default() };
         let said =
             Message::User { text: "запомни".into(), marks: vec![], version: None, files: vec![] };
         write(&Chat {
@@ -1559,6 +1563,8 @@ mod tests {
             messages: vec![said.clone(), said],
             answered: 1,
             made: vec!["заказ видео «../чужой»".into()],
+            draft: Draft { models: dear.clone(), ..Draft::default() },
+            video_by: dear.video.clone(),
             ..Chat::default()
         });
         std::os::unix::fs::symlink("/etc", folder.join(".lasysmm/chats/1/v1")).unwrap();
@@ -1568,6 +1574,7 @@ mod tests {
         let chat = store.chats().unwrap().remove(0);
         assert_eq!((chat.status, chat.kit, chat.foreign, chat.made.len()), (Status::Draft, None, 2, 0));
         assert_eq!(chat.answered, 1);
+        assert_eq!((chat.draft.models, chat.video_by), Default::default());
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
