@@ -16,6 +16,9 @@ const WIDE: f32 = 852.0;
 
 impl Workspace {
     pub fn hint(&self) -> &'static str {
+        if self.is_recording() && self.is_dictating() {
+            return "Слушаю…";
+        }
         match self.chat() {
             None if self.is_starting() => "Аккаунт, сайт или пара слов",
             None => "Тема, идея или просто фото",
