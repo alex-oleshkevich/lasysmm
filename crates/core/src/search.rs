@@ -75,7 +75,7 @@ fn is_echo(query: &str, address: &str) -> bool {
     let written = address.split_once("://").map_or(address, |(_, rest)| rest);
     let written = written.split(['/', '?', '#']).next().unwrap_or_default().trim_start_matches("www.");
     let query_plain = plain(query);
-    names_site(query, address)
+    targets(query).any(|named| named.0 == host)
         || [host.as_str(), written].iter().any(|site| query_plain.contains(&plain(site)))
 }
 
@@ -232,6 +232,20 @@ fn targets(text: &str) -> impl Iterator<Item = (String, Option<u16>, String, Opt
     words(text).filter_map(target)
 }
 
+/// Сайты в словах человека. Разборщик и «14.02» читает как 14.0.0.2, а «т.д» как домен.
+fn named(text: &str) -> impl Iterator<Item = (String, Option<u16>, String, Option<String>)> {
+    words(text).filter_map(|word| {
+        let site = target(word)?;
+        let written = word.split(['/', ':', '?', '#']).next()?;
+        let is_site = word.contains("://")
+            || match site.0.parse::<Ipv4Addr>() {
+                Ok(_) => written == site.0,
+                Err(_) => written.rsplit('.').next()?.chars().count() > 1,
+            };
+        is_site.then_some(site)
+    })
+}
+
 pub fn addresses(text: &str) -> impl Iterator<Item = &str> {
     words(text).filter(|word| word.contains("://") && target(word).is_some())
 }
@@ -243,17 +257,17 @@ pub fn is_seen(known: &str, address: &str) -> bool {
 
 /// Назвал ли человек этот сайт: по нему агент ходит свободно.
 pub fn names_site(said: &str, address: &str) -> bool {
-    target(address).is_some_and(|asked| targets(said).any(|named| named.0 == asked.0))
+    target(address).is_some_and(|asked| named(said).any(|site| site.0 == asked.0))
 }
 
-/// Нажатая тема становится словами человека, поэтому сайту в ней не место. «20» читается как 0.0.0.20 и сайтом не считается.
+/// Нажатая тема становится словами человека, поэтому сайту в ней не место.
 pub fn names_any_site(text: &str) -> bool {
-    targets(text).any(|(host, ..)| host.parse().map_or(true, is_public_v4))
+    named(text).any(|(host, ..)| host.parse().map_or(true, is_public_v4))
 }
 
 /// Назвал ли человек именно этот адрес, а не только сайт.
 pub fn names_address(said: &str, address: &str) -> bool {
-    target(address).is_some_and(|asked| targets(said).any(|named| named == asked))
+    target(address).is_some_and(|asked| named(said).any(|site| site == asked))
 }
 
 async fn fetch(address: &str, max_bytes: usize) -> Result<(Url, String, Vec<u8>)> {
@@ -536,12 +550,24 @@ mod tests {
         assert!(names_site(said, "https://www.petlya.example/contacts"));
         assert!(!names_site(said, "https://evil.example/petlya.example"));
         assert!(!names_site(said, "https://petlya.example@evil.example/"));
-        for topic in
-            ["Разбор трендов knit.tips", "Тренды (https://evil.example/a)", "Итоги 1.1.1.1", "Идея 16843009"]
-        {
+        for topic in [
+            "Разбор трендов knit.tips",
+            "Тренды (https://evil.example/a)",
+            "Итоги 1.1.1.1/a",
+            "Едем на сайт.рф",
+        ] {
             assert!(names_any_site(topic), "{topic}");
         }
-        assert!(!names_any_site("Минус 20 к Новому 2027 году. 5 ошибок, 3 узла"));
+        for topic in [
+            "Подарки к 14.02",
+            "Акция до 31.12.2026",
+            "Спицы 3.5 мм, шапки и т.д.",
+            "Минус 20 к Новому 2027 году",
+        ] {
+            assert!(!names_any_site(topic), "{topic}");
+        }
+        assert!(!names_site("Подарки к 14.02", "https://14.0.0.2/secret"));
+        assert!(!names_site("Идея 16843009", "https://1.1.1.1/secret"));
     }
 
     #[test]
