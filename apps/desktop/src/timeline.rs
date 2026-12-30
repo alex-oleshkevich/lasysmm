@@ -201,7 +201,7 @@ impl Workspace {
         let open = self.field.as_ref().and_then(|field| {
             let n = field.index.unwrap_or(self.draft().marks.len());
             let range = self.range(&field.mark, n, x, cx)?;
-            let left = x(field.mark.at_ms?).min(width - FIELD).max(0.0);
+            let left = x(self.on_tracks(field.mark.at_ms?)).min(width - FIELD).max(0.0);
             let top = row_of(&field.mark).2 - 52.0;
             let field = self.field_box(field, cx).absolute().top(px(top)).left(px(left));
             Some(div().child(range).child(deferred(field).with_priority(2)))
@@ -295,7 +295,7 @@ impl Workspace {
         x: impl Fn(u64) -> f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (from, to) = (mark.at_ms?, mark.to_ms?);
+        let (from, to) = self.span_on_tracks(mark.at_ms?, mark.to_ms?);
         let (_, _, top, height) = row_of(mark);
         let band = div()
             .id(("range", i))
@@ -392,6 +392,14 @@ impl Workspace {
         match (self.scene(), self.reel_scene()) {
             (Some(built), Some(scene)) => cut::moment(&built.clips, &scene.clips, ms),
             _ => ms,
+        }
+    }
+
+    /// Метки живут во времени сборки, а дорожки под ними могут быть уже новыми.
+    fn span_on_tracks(&self, from: u64, to: u64) -> (u64, u64) {
+        match (self.scene(), self.reel_scene()) {
+            (Some(built), Some(scene)) => cut::span(&built.clips, &scene.clips, from, to),
+            _ => (from, to),
         }
     }
 
