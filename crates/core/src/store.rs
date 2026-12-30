@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
+use crate::library;
 use crate::model::{Chat, ChatKind, Client, Draft, Fix, Format, Layer, Message, Scene, Status, Version};
 use crate::reel::{THUMBS_PER_SECOND, max_ms};
 use crate::release::new_id;
@@ -711,13 +712,33 @@ impl Store {
 
     /// Файл из папки клиента остаётся на месте, остальные копируются в неё. Имя не повторяется.
     pub fn import_file(&self, client_id: i64, source: &Path) -> Result<String> {
+        self.import_as(client_id, source, source)
+    }
+
+    /// Диктофон браузера пишет звук в webm и mp4. По такому имени его приняли бы за видео.
+    pub fn import_sound(&self, client_id: i64, source: &Path) -> Result<String> {
+        let named = match library::kind(&source.to_string_lossy()) {
+            Some(library::Kind::Video)
+                if source.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("webm") || ext.eq_ignore_ascii_case("mkv")
+                }) =>
+            {
+                source.with_extension("mka")
+            }
+            Some(library::Kind::Video) => source.with_extension("m4a"),
+            _ => source.to_owned(),
+        };
+        self.import_as(client_id, source, &named)
+    }
+
+    fn import_as(&self, client_id: i64, source: &Path, named: &Path) -> Result<String> {
         if let Ok(inside) = source.canonicalize()?.strip_prefix(self.client_dir(client_id).canonicalize()?)
             && let Some(name) = inside.to_str()
             && self.file(client_id, name).is_ok()
         {
             return Ok(name.into());
         }
-        let name = source.file_name().context("у файла нет имени")?.to_string_lossy().into_owned();
+        let name = named.file_name().context("у файла нет имени")?.to_string_lossy().into_owned();
         let name = self.free_name(client_id, &name, None)?;
         fs::copy(source, self.client_dir(client_id).join(&name))?;
         Ok(name)
@@ -821,13 +842,11 @@ impl Store {
         if notes.insert(name, note.clone()).as_ref() == Some(&note) {
             return Ok(());
         }
-        if notes.len() > MAX_FILES {
+        let mut bytes = serde_json::to_vec(&notes)?;
+        if bytes.len() as u64 > MAX_NOTES_BYTES {
             notes.retain(|name, _| dir.join(name).is_file());
+            bytes = serde_json::to_vec(&notes)?;
         }
-        if notes.len() > MAX_FILES {
-            bail!("описаний уже слишком много");
-        }
-        let bytes = serde_json::to_vec(&notes)?;
         if bytes.len() as u64 > MAX_NOTES_BYTES {
             bail!("описаний уже слишком много");
         }
@@ -837,7 +856,7 @@ impl Store {
     /// Сделанное агентом и приложенное в чат, новые сверху. Приложенное из папки клиента остаётся на своём месте.
     pub fn materials(&self, client_id: i64) -> Vec<(SystemTime, String)> {
         let Ok(dir) = self.check_client_dir(client_id) else { return Vec::new() };
-        let mut found = self.walk(client_id, dir.join(FILES));
+        let mut found = self.walk(client_id, dir.join(FILES), usize::MAX);
         let chats = self.chats().unwrap_or_default().into_iter().filter(|chat| chat.client_id == client_id);
         let attached: BTreeSet<String> = chats
             .flat_map(|chat| chat.messages)
@@ -865,13 +884,13 @@ impl Store {
         // Из-за множества исходников в папке сделанное агентом не должно выпасть из списка.
         let mut files = self.materials(client_id);
         let known: HashSet<String> = files.iter().map(|(_, name)| name.clone()).collect();
-        let rest = self.walk(client_id, self.client_dir(client_id));
+        let rest = self.walk(client_id, self.client_dir(client_id), MAX_FILES);
         files.extend(rest.into_iter().filter(|(_, name)| !known.contains(name)));
         files.sort_by(|a, b| b.cmp(a));
         files.into_iter().map(|(_, name)| name).collect()
     }
 
-    fn walk(&self, client_id: i64, from: PathBuf) -> Vec<(SystemTime, String)> {
+    fn walk(&self, client_id: i64, from: PathBuf, limit: usize) -> Vec<(SystemTime, String)> {
         let root = self.client_dir(client_id);
         let mut files = Vec::new();
         let mut dirs = std::collections::VecDeque::from([from]);
@@ -891,7 +910,7 @@ impl Store {
                 {
                     files.push((modified, name.to_owned()));
                 }
-                if files.len() == MAX_FILES {
+                if files.len() == limit {
                     dirs.clear();
                     break;
                 }
@@ -1286,11 +1305,7 @@ fn saved_notes(dir: &Path) -> Result<BTreeMap<String, Note>> {
     if path.metadata().is_ok_and(|info| info.len() > MAX_NOTES_BYTES) {
         bail!("{}: это не файл приложения", path.display());
     }
-    let notes: BTreeMap<_, _> = read_json(&path)?.unwrap_or_default();
-    if notes.len() > MAX_FILES {
-        bail!("{}: описаний слишком много", path.display());
-    }
-    Ok(notes)
+    Ok(read_json(&path)?.unwrap_or_default())
 }
 
 fn one_line(text: &str) -> String {

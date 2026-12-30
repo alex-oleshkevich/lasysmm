@@ -176,7 +176,8 @@ impl Agents {
             written: Mutex::default(),
             text_fixes: Mutex::default(),
             read: AtomicUsize::default(),
-            seen: AtomicUsize::default(),
+            base: Mutex::default(),
+            seen: Mutex::default(),
             has_video: AtomicBool::default(),
             looked: Mutex::default(),
         };
@@ -341,10 +342,15 @@ fn check_pieces<'a>(
         .filter(|scene| scene.is_video())
         .map(|scene| scene.clips.iter().map(|clip| (place(&clip.file), start(clip))).collect())
         .collect();
-    let has_choice = material > 1 || sets.iter().flatten().collect::<BTreeSet<_>>().len() > 1;
+    let mut clips = sets.iter().flatten();
+    let has_choice = material > 1
+        || clips
+            .clone()
+            .any(|(file, _)| library::kind(&file.to_string_lossy()) != Some(library::Kind::Picture))
+        || clips.clone().collect::<BTreeSet<_>>().len() > 1;
     if has_choice && (1..sets.len()).any(|i| sets[..i].contains(&sets[i])) {
         bail!(
-            "в двух заходах одни и те же куски, порядок не в счёт. Возьми разные, а если материала мало, пусть заход будет из одного снимка"
+            "в двух заходах одни и те же куски, порядок не в счёт. Возьми разные снимки или другие отрывки съёмки, а если материала мало, пусть заход будет из одного снимка"
         );
     }
     Ok(())
@@ -482,21 +488,36 @@ fn edited(part: Part, version: Option<u32>, was: &str, now: &str) -> Value {
     json!({ "role": "user", "content": said })
 }
 
+/// Версия, с которой агент работает, пока человек не показал другую.
+fn base(chat: &Chat) -> Option<u32> {
+    let last = chat.messages.iter().rev().find_map(|message| match message {
+        Message::User { version, .. } => Some(version.or(chat.version)),
+        Message::Version { n, .. } => Some(Some(*n)),
+        _ => None,
+    });
+    last.unwrap_or(chat.version)
+}
+
 /// Версия готова, но слова, которые человек поправил во время сборки, остаются его.
-fn set_texts(chat: &mut Chat, seen: usize, caption: String, comment: String) -> bool {
-    let mut is_edited = [false; 2];
+/// Правка другой версии остаётся в ней: `base` — та, из которой собрана эта.
+fn set_texts(chat: &mut Chat, (seen, base): (usize, Option<u32>), caption: String, comment: String) -> bool {
+    let mut kept = [None, None];
     for message in from_person(chat).skip(seen) {
-        if let Message::Edited { part, .. } = message {
-            is_edited[usize::from(*part == Part::Comment)] = true;
+        if let Message::Edited { part, version, now, .. } = message
+            && *version == base
+        {
+            kept[usize::from(*part == Part::Comment)] = Some(now.clone());
         }
     }
-    if !is_edited[0] {
-        chat.caption = caption;
+    (chat.caption, chat.comment) = (caption, comment);
+    let is_kept = kept != [None, None];
+    for (part, now) in [Part::Caption, Part::Comment].into_iter().zip(kept) {
+        if let Some(now) = now {
+            // Запись о новой версии: по ней агент узнает эти слова, а следующая сборка их сохранит.
+            chat.rewrite(part, now);
+        }
     }
-    if !is_edited[1] {
-        chat.comment = comment;
-    }
-    is_edited.contains(&true)
+    is_kept
 }
 
 fn has_refusal(chat: &Chat, is_refusal: fn(&str) -> bool) -> bool {
@@ -535,8 +556,9 @@ struct Work {
     text_fixes: Mutex<u32>,
     /// Сколько сообщений человека модель уже видела.
     read: AtomicUsize,
-    /// Сколько она видела, когда просила нынешние инструменты.
-    seen: AtomicUsize,
+    base: Mutex<Option<u32>>,
+    /// Сколько она видела и с какой версией работала, когда просила нынешние инструменты.
+    seen: Mutex<(usize, Option<u32>)>,
     has_video: AtomicBool,
     /// Файлы, которые модель правда видела, и их размер: только им она может дать описание.
     looked: Mutex<HashMap<PathBuf, u64>>,
@@ -682,6 +704,7 @@ impl Work {
             messages.push(json!({ "role": "user", "content": made }));
         }
         self.read.store(from_person(&chat).count(), Ordering::Relaxed);
+        *media::lock(&self.base) = base(&chat);
         let tools = match chat.kind {
             ChatKind::About => prompt::recon_tools(),
             ChatKind::Post => prompt::post_tools(),
@@ -693,8 +716,12 @@ impl Work {
             for (file, about) in notes {
                 self.describe_seen(file, about)?;
             }
+            // До новых сообщений: приложенное в них эта модель ещё не видела.
+            for call in &reply.calls {
+                self.note(call)?;
+            }
             let before = self.read.load(Ordering::Relaxed);
-            self.seen.store(before, Ordering::Relaxed);
+            *media::lock(&self.seen) = (before, *media::lock(&self.base));
             let (news, is_asked) = self.news().await?;
             if reply.calls.is_empty() {
                 if !is_asked {
@@ -836,6 +863,7 @@ impl Work {
             match message {
                 Message::User { text, marks, version, files } => {
                     is_asked = true;
+                    *media::lock(&self.base) = version.or(chat.version);
                     news.push(self.user(&chat, text, marks, *version, files, true).await?);
                 }
                 Message::Edited { part, version, was, now } => news.push(edited(*part, *version, was, now)),
@@ -1060,6 +1088,11 @@ impl Work {
         Ok(())
     }
 
+    /// Агент забыл описание — по словам заказа файл тоже найдётся.
+    fn describe_made(&self, name: &str, about: &str, prompt: &str) {
+        self.describe(name, if about.trim().is_empty() { prompt } else { about });
+    }
+
     /// Файл уже готов и оплачен: без описания он только хуже ищется.
     fn describe(&self, name: &str, about: &str) {
         let described = self.client_id().and_then(|id| self.store.describe(id, name, about));
@@ -1069,7 +1102,6 @@ impl Work {
     }
 
     async fn call(&self, call: &Call) -> Result<Done, Failed> {
-        self.note(call)?;
         match call.name.as_str() {
             "ideas" => self.ideas(arguments(call)?).await,
             "build" => self.build(arguments(call)?).await,
@@ -1511,7 +1543,7 @@ impl Work {
                 let ext = if sound.starts_with(b"RIFF") { "wav" } else { "mp3" };
                 let name = self.store.save_file(client_id, &format!("{}.{ext}", asked.name), &sound)?;
                 self.remember_made(format!("музыка «{name}»{order}"))?;
-                self.describe(&name, &asked.about);
+                self.describe_made(&name, &asked.about, &asked.prompt);
                 name
             }
         };
@@ -1617,7 +1649,8 @@ impl Work {
         // С первой версией у поста появляется папка, и названа она по чату.
         self.rename(&asked.title)?;
         let n = self.store.add_version(self.chat_id, version, &build)?;
-        let seen = self.seen.load(Ordering::Relaxed);
+        *media::lock(&self.base) = Some(n);
+        let seen = *media::lock(&self.seen);
         let is_kept =
             self.store.edit_chat(self.chat_id, |chat| set_texts(chat, seen, asked.caption, asked.comment))?;
         self.show(Message::Version { n, note: asked.note });
@@ -1672,7 +1705,7 @@ impl Work {
         .await
         .map_err(anyhow::Error::from)??;
         self.remember_made(format!("картинка «{name}»{order}"))?;
-        self.describe(&name, &asked.about);
+        self.describe_made(&name, &asked.about, &asked.prompt);
         let seen = self.pictures(client_id, std::slice::from_ref(&name)).await?;
         Ok(Done::Look(format!("Готово, файл «{name}». Он ниже, проверь."), seen))
     }
@@ -1763,7 +1796,7 @@ impl Work {
                 };
                 let name = self.store.save_file(client_id, &format!("{}.mp4", asked.name), &made)?;
                 self.remember_made(format!("видео «{name}»{order}"))?;
-                self.describe(&name, &asked.about);
+                self.describe_made(&name, &asked.about, &asked.prompt);
                 forget()?;
                 name
             }
@@ -2256,7 +2289,8 @@ mod tests {
         let check = |ideas: [&[&str]; 3]| check_pieces(ideas.map(reel).iter(), 1, as_is);
         assert!(check([&["а", "б", "в"], &["в", "а", "б"], &["б"]]).is_err());
         assert!(check([&["а"], &["б"], &["а", "б"]]).is_ok());
-        assert!(check([&["а"], &["а"], &["а"]]).is_ok());
+        assert!(check([&["а.jpg"], &["а.jpg"], &["а.jpg"]]).is_ok());
+        assert!(check([&["а.mp4"], &["а.mp4"], &["а.mp4"]]).is_err());
         assert!(check_pieces([reel(&["а"]), reel(&["а"])].iter(), 2, as_is).is_err());
         for (file, is_new) in [("files/а.jpg", false), ("files/а.mp4", true)] {
             let mut later = reel(&[file]);
@@ -2268,13 +2302,22 @@ mod tests {
 
     #[test]
     fn a_new_version_keeps_the_text_the_person_changed_meanwhile() {
-        let mut chat = Chat { caption: "старая".into(), busy: true, ..Chat::default() };
+        let mut chat =
+            Chat { caption: "старая".into(), version: Some(1), busy: true, ..Chat::default() };
         chat.rewrite(Part::Caption, "прочитанная".into());
-        let seen = from_person(&chat).count();
+        let seen = (from_person(&chat).count(), Some(1));
         assert!(!set_texts(&mut chat, seen, "агента".into(), "от агента".into()));
         assert_eq!(chat.caption, "агента");
         chat.rewrite(Part::Caption, "человека".into());
+        // Пока шла сборка, человек открыл другую версию и поправил и её.
+        (chat.version, chat.caption) = (Some(2), "второй версии".into());
+        chat.rewrite(Part::Caption, "чужая".into());
+        chat.version = Some(3);
         assert!(set_texts(&mut chat, seen, "другая".into(), "новый".into()));
         assert_eq!((chat.caption.as_str(), chat.comment.as_str()), ("человека", "новый"));
+        // Следующая сборка того же ответа идёт уже от третьей версии.
+        chat.version = Some(4);
+        assert!(set_texts(&mut chat, (seen.0, Some(3)), "ещё одна".into(), "новый".into()));
+        assert_eq!(chat.caption, "человека");
     }
 }

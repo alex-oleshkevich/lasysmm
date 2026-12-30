@@ -15,9 +15,9 @@ use gpui_component::{TitleBar, window_paddings};
 use lasysmm_core::agent::{
     add_client, answer_proposal, choose_idea, folder_for, hand_over, open_folder, swap_section,
 };
-use lasysmm_core::library::kind;
+use lasysmm_core::library::{kind, make_poster};
 use lasysmm_core::model::{Chat, ChatKind, Client, Draft, Mark, Message, Version};
-use lasysmm_core::store::{Store, write_whole};
+use lasysmm_core::store::Store;
 use lasysmm_core::{media, render, search};
 
 use crate::about::AboutEdit;
@@ -125,7 +125,9 @@ pub struct Workspace {
     /// Клиент, заведённый под брошенный файл ещё до первого сообщения.
     pub adopted: Option<i64>,
     /// Какой по счёту новый клиент: файлы, приложенные к прежнему, в этот не попадут.
-    attempt: usize,
+    attempt: i64,
+    /// Черновики, для которых ещё копируются файлы.
+    importing: Vec<(i64, i64)>,
     pub is_closing: bool,
     /// Папка, которую человек выбрал для нового клиента.
     folder: Option<PathBuf>,
@@ -207,6 +209,12 @@ impl Workspace {
         window.on_window_should_close(cx, move |_, cx| {
             closing.update(cx, |view, cx| view.may_close(cx)).unwrap_or(true)
         });
+        let quitting = cx.weak_entity();
+        cx.on_action(move |_: &Quit, cx| {
+            if quitting.update(cx, |view, cx| view.may_close(cx)).unwrap_or(true) {
+                cx.quit();
+            }
+        });
         let mut changes = hub(cx).store.watch();
         let watch = cx.spawn_in(window, async move |view, cx| {
             while changes.changed().await.is_ok() {
@@ -259,6 +267,7 @@ impl Workspace {
             about_edit: None,
             adopted: None,
             attempt: 0,
+            importing: Vec::new(),
             is_closing: false,
             folder: None,
             release: None,
@@ -390,6 +399,15 @@ impl Workspace {
         self.client.as_ref().filter(|_| self.place != Place::NewClient).map_or(0, |client| client.id)
     }
 
+    /// Чей сейчас черновик: чата, клиента или ещё не заведённого клиента.
+    fn draft_key(&self) -> (i64, i64) {
+        match (self.place, self.fresh_key()) {
+            (Place::Chat(id), _) => (id, 0),
+            (_, 0) => (0, -self.attempt),
+            (_, client) => (0, client),
+        }
+    }
+
     pub fn edit_draft(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Draft)) {
         self.edit_draft_of(self.place, self.fresh_key(), cx, edit);
     }
@@ -483,6 +501,7 @@ impl Workspace {
             self.fresh = Draft::default();
             self.folder = None;
             self.attempt += 1;
+            self.drop_adopted(cx);
         }
         self.deleting = None;
         self.copied = None;
@@ -510,6 +529,17 @@ impl Workspace {
         });
     }
 
+    /// От нового клиента отказались: копии его файлов больше никому не нужны.
+    fn drop_adopted(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.adopted.take() else { return };
+        let store = &hub(cx).store;
+        let is_waiting = store.client(id).is_ok_and(|client| store.is_own_folder(&client))
+            && store.chats().is_ok_and(|chats| chats.iter().all(|chat| chat.client_id != id));
+        if is_waiting && let Err(error) = store.delete_client(id) {
+            tracing::warn!(error = format!("{error:#}"), "клиент без сообщений");
+        }
+    }
+
     pub fn pick_client(&mut self, id: i64, cx: &mut Context<Self>) {
         self.client = self.clients.iter().find(|client| client.id == id).cloned();
         let _ = hub(cx).store.relink(id);
@@ -532,6 +562,10 @@ impl Workspace {
         // Не сохранилось — в черновике прежний текст, отправлять его нельзя.
         if draft.is_empty() || self.notice.is_some() {
             return;
+        }
+        if self.importing.contains(&self.draft_key()) {
+            self.notice = Some("Файлы ещё копируются. Отправьте, когда они появятся".into());
+            return cx.notify();
         }
         if draft.text.trim().to_lowercase() == "открой настройки" {
             self.composer.update(cx, |input, cx| input.set_value("", window, cx));
@@ -826,6 +860,10 @@ impl Workspace {
             }
         };
         let (place, fresh, attempt) = (self.place, self.fresh_key(), self.attempt);
+        let key = self.draft_key();
+        if place != Place::Library {
+            self.importing.push(key);
+        }
         cx.spawn_in(window, async move |view, cx| {
             let copied = cx
                 .background_spawn(async move {
@@ -844,12 +882,12 @@ impl Workspace {
                                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                                 anyhow::bail!("«{name}» не подойдёт: нужны снимки, видео или музыка");
                             };
+                            if info.width == 0 {
+                                return store.import_sound(client, path);
+                            }
                             let name = store.import_file(client, path)?;
-                            if info.width > 0
-                                && let Ok(frame) = media::still(path, info.duration_ms / 5, 640)
-                            {
-                                let small = frame.thumbnail(640, 640).into_rgb8();
-                                write_whole(&store.poster(client, &name), &render::jpeg(&small, 85)?)?;
+                            if let Err(error) = make_poster(&store, client, &name) {
+                                tracing::warn!(error = format!("{error:#}"), name, "миниатюра");
                             }
                             Ok(name)
                         })
@@ -857,6 +895,12 @@ impl Workspace {
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
+                if let Some(at) = view.importing.iter().position(|other| *other == key) {
+                    view.importing.swap_remove(at);
+                }
+                if fresh == 0 && attempt != view.attempt {
+                    return;
+                }
                 let mut names = Vec::new();
                 view.notice = None;
                 for result in copied {
@@ -864,9 +908,6 @@ impl Workspace {
                         Ok(name) => names.push(name),
                         Err(error) => view.notice = Some(error.to_string()),
                     }
-                }
-                if fresh == 0 && attempt != view.attempt {
-                    return;
                 }
                 if place == Place::Library {
                     view.refresh_library(cx);

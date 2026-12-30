@@ -255,8 +255,12 @@ pub fn cover(dir: &Path) -> Option<PathBuf> {
 pub fn tile(client_id: i64, name: &str, size: f32, store: &Store, cx: &App) -> Option<Div> {
     let path = store.file(client_id, name).ok()?;
     let poster = store.poster(client_id, name);
-    let picture =
-        if poster.is_file() { Some(poster) } else { (kind(name) == Some(Kind::Picture)).then_some(path) };
+    let modified = |path: &Path| path.metadata().and_then(|info| info.modified()).ok();
+    let picture = if kind(name) == Some(Kind::Picture) && modified(&poster) != modified(&path) {
+        Some(path)
+    } else {
+        poster.is_file().then_some(poster)
+    };
     let c = colors(cx);
     let tile = div().size(px(size)).flex_none().rounded(px(6.0)).overflow_hidden();
     Some(match picture {

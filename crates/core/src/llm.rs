@@ -371,8 +371,9 @@ pub async fn models(base: &str, key: &str) -> Result<Vec<ModelInfo>, LlmError> {
                 price: if has("video") && !makes.is_empty() {
                     videos.get(&item.id).cloned()
                 } else {
-                    let own = ["request", "image_output"].map(|name| number(&item.pricing[name]));
-                    let is_guess = !makes.is_empty() && (has("audio") || has("image")) && own == [None, None];
+                    let is_unknown = |kind, own| has(kind) && number(&item.pricing[own]).is_none();
+                    let is_guess = !makes.is_empty()
+                        && (is_unknown("audio", "request") || is_unknown("image", "image_output"));
                     // Музыку и картинки продают не за слова: ноль за слова ещё не значит «бесплатно».
                     price(&item.pricing).filter(|price| !is_guess || price != FREE)
                 },
