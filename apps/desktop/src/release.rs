@@ -810,7 +810,15 @@ impl Workspace {
         Some(match (chat.status, &chat.kit) {
             (Status::Scheduled, Some(kit)) if kit.version != n => corner
                 .child(
-                    div().mr(px(6.0)).text_color(c.dim).child(format!("В расписании версия {}", kit.version)),
+                    div()
+                        .text_color(c.dim)
+                        .whitespace_nowrap()
+                        .map(|note| match scene.is_video() {
+                            // Посередине стоит плеер: подпись идёт строкой над кнопками.
+                            true => note.absolute().right_0().bottom(px(42.0)),
+                            false => note.mr(px(6.0)),
+                        })
+                        .child(format!("В расписании версия {}", kit.version)),
                 )
                 .child(download)
                 .child(
@@ -935,7 +943,9 @@ impl Workspace {
         };
         // Пост поправили после постановки: сначала его надо заменить, иначе скопируется прежний.
         let is_same = is_same(chat, &kit, &self.versions);
-        bar.when(is_same, |bar| {
+        // Файлу важна только сама сборка: на экране может стоять другая версия.
+        let has_file = self.versions.iter().any(|version| version.n == kit.version && kit.is_of(version));
+        bar.when(has_file, |bar| {
             bar.child(
                 ui::outlined("due-file", "Скачать", cx)
                     .on_click(cx.listener(|view, _, _, cx| view.save_due(cx))),

@@ -97,6 +97,8 @@ impl Workspace {
                     .bottom(px(bottom + 1.0))
                     .flex()
                     .justify_center()
+                    // Длинная кнопка замены в тесном окне не оставляет плееру середину.
+                    .when(is_replacing && room_w < 660.0, |row| row.right(px(190.0)))
                     .child(self.transport(&player, cx))
             }))
             .children(self.timeline(room_w, cx).filter(|_| scene.is_video()))
@@ -343,7 +345,9 @@ impl Workspace {
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |view, event: &MouseDownEvent, _, cx| {
-                        view.menu = Some(Menu::Slide(i, event.position));
+                        if let Some(n) = view.chat().and_then(|chat| chat.version) {
+                            view.menu = Some(Menu::Slide(n, i, event.position));
+                        }
                         cx.notify();
                     }),
                 )
@@ -374,8 +378,11 @@ impl Workspace {
 
     /// Меню кадра на ленте, открывается правым кликом.
     fn slide_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let Some(Menu::Slide(i, at)) = self.menu else { return None };
-        let n = self.chat()?.version?;
+        // Агент мог собрать новую версию, пока меню открыто: её кадры уже другие.
+        let Some(Menu::Slide(n, i, at)) = self.menu else { return None };
+        if self.chat()?.version != Some(n) {
+            return None;
+        }
         let item = ui::menu_item("save-slide", "Скачать кадр", cx).child("Скачать кадр").on_click(
             cx.listener(move |view, _, _, cx| {
                 view.menu = None;
