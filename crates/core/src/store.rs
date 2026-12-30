@@ -202,7 +202,7 @@ impl Store {
                 }
                 for version in made_in(&post, key)? {
                     let mark = post.join(format!("v{}", version.n)).join(OWN);
-                    write_whole(&mark, version_key(&own, version.n).as_bytes())?;
+                    write_whole(&mark, version_mark(&own, &version).as_bytes())?;
                 }
                 write_whole(&post.join(OWN), own.as_bytes())?;
             }
@@ -232,6 +232,8 @@ impl Store {
                         None => chat.version = None,
                     }
                 }
+                let approved = chat.kit.iter().chain(&chat.sent).map(|kit| kit.version);
+                chat.last_version = approved.max().unwrap_or(0).max(chat.last_version);
                 for version in versions {
                     tx.execute(
                         "INSERT OR IGNORE INTO version (chat_id, n, data) VALUES (?1, ?2, ?3)",
@@ -384,7 +386,7 @@ impl Store {
         let Some(post) = post else { return Ok(()) };
         for version in versions {
             let dir = post.join(format!("v{}", version.n));
-            if is_version(&dir, &chat.post_key, version.n) {
+            if is_version(&dir, &chat.post_key, &version) {
                 remove_made(&dir, &version);
             }
         }
@@ -593,8 +595,10 @@ impl Store {
             return own;
         }
         let made = self.post_dir(chat_id).map(|post| post.join(name));
-        made.filter(|dir| self.chat(chat_id).is_ok_and(|chat| is_version(dir, &chat.post_key, n)))
-            .unwrap_or(own)
+        let is_ours = |dir: &PathBuf| -> Result<bool> {
+            Ok(is_version(dir, &self.chat(chat_id)?.post_key, &self.version(chat_id, n)?))
+        };
+        made.filter(|dir| is_ours(dir).unwrap_or(false)).unwrap_or(own)
     }
 
     pub fn references_dir(&self, chat_id: i64) -> PathBuf {
@@ -980,25 +984,26 @@ fn versions_in(dir: &Path) -> Result<Vec<Version>> {
 
 fn made_in(post: &Path, post_key: &str) -> Result<Vec<Version>> {
     let mut versions = versions_in(post)?;
-    versions.retain(|version| is_version(&post.join(format!("v{}", version.n)), post_key, version.n));
+    versions.retain(|version| is_version(&post.join(format!("v{}", version.n)), post_key, version));
     Ok(versions)
 }
 
-fn version_key(post_key: &str, n: u32) -> String {
-    format!("{post_key}/{n}")
+fn version_mark(post_key: &str, version: &Version) -> String {
+    format!("{post_key}/{}/{}", version.n, version.key)
 }
 
 /// Метка и список файлов готовой сборки.
 fn sign(post_key: &str, version: &mut Version, build: &Path) -> Result<()> {
     let files = fs::read_dir(build)?.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
     version.files = files.filter(|name| name != OWN && name != VERSION).collect();
-    write_whole(&build.join(OWN), version_key(post_key, version.n).as_bytes())?;
+    version.key = new_id(i64::from(version.n));
+    write_whole(&build.join(OWN), version_mark(post_key, version).as_bytes())?;
     write_json(&build.join(VERSION), version)
 }
 
 /// На место версии могли положить свою папку, версию другого поста или ссылку.
-fn is_version(dir: &Path, post_key: &str, n: u32) -> bool {
-    is_real_dir(dir) && key_of(dir).is_some_and(|key| key == version_key(post_key, n))
+fn is_version(dir: &Path, post_key: &str, version: &Version) -> bool {
+    is_real_dir(dir) && key_of(dir).is_some_and(|mark| mark == version_mark(post_key, version))
 }
 
 /// Из папки версии уходят только файлы её сборки, а сама она, если больше в ней ничего нет.
@@ -1083,12 +1088,11 @@ fn mirror(folder: &Path, name: &Path, value: &impl Serialize) {
 }
 
 fn next_version(db: &Connection, chat_id: i64) -> Result<u32> {
-    // Утверждённая версия могла не приехать вместе с папкой: её номер не должен достаться другой картинке.
     let sql = "SELECT max(coalesce((SELECT max(n) FROM version WHERE chat_id = ?1), 0),
-                          coalesce(data ->> '$.kit.version', 0), coalesce(data ->> '$.sent.version', 0))
+                          coalesce(data ->> '$.last_version', 0))
                FROM chat WHERE id = ?1";
     let last: u32 = db.query_row(sql, [chat_id], |row| row.get(0))?;
-    Ok(last.checked_add(1).context("номера версий кончились")?)
+    last.checked_add(1).context("номера версий кончились")
 }
 
 fn one<T: DeserializeOwned>(db: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Option<T>> {
@@ -1313,8 +1317,8 @@ mod tests {
         let chats = store.chats().unwrap();
         assert!(chats.iter().all(|chat| !store.versions(chat.id).unwrap().contains(&foreign)));
         let twin = chats.iter().find(|chat| chat.folder.is_empty()).unwrap().id;
-        assert_eq!(store.next_version(twin).unwrap(), 8);
         store.edit_chat(twin, |chat| chat.kit = None).unwrap();
+        assert_eq!(store.next_version(twin).unwrap(), 8);
 
         // Версии двух постов перепутали местами, пока клиента не было в приложении.
         store.delete_client(id).unwrap();
@@ -1462,6 +1466,10 @@ mod tests {
             fs::copy(foreign.join(name), mine.join(name)).unwrap();
             assert!(!store.version_dir(chats[0], 1).exists());
         }
+        // Коллега в своей копии собрал другую версию с тем же номером.
+        let key = store.chat(chats[0]).unwrap().post_key;
+        fs::write(mine.join(OWN), version_mark(&key, &Version { n: 1, ..one_slide() })).unwrap();
+        assert!(!store.version_dir(chats[0], 1).exists());
         fs::remove_dir_all(&mine).unwrap();
         fs::rename(post.join("исходник"), &mine).unwrap();
 
