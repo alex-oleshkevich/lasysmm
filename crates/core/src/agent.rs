@@ -1893,7 +1893,8 @@ impl Work {
             error => Failed::Llm(error),
         })?;
         let client_id = self.store.chat(self.chat_id)?.client_id;
-        let order = format!(": {} {:?}", asked.prompt, asked.references);
+        let aspect = if matches!(asked.format, Format::Story | Format::Reel) { "9:16" } else { "4:5" };
+        let order = format!(", {:?}, {aspect}: {} {:?}", asked.kind, asked.prompt, asked.references);
         if let Some(name) = self.made_before("картинка", &order)? {
             let seen = self.pictures(client_id, std::slice::from_ref(&name)).await?;
             let ready = Done::Look(format!("Уже готово, файл «{name}»."), seen);
@@ -1910,7 +1911,6 @@ impl Work {
         })
         .await
         .map_err(anyhow::Error::from)??;
-        let aspect = if matches!(asked.format, Format::Story | Format::Reel) { "9:16" } else { "4:5" };
         let question =
             if asked.kind == ImageKind::Edit { texts::EDIT_QUESTION } else { texts::IMAGE_QUESTION };
         let ask = order_of(call, &llm, question, &references);
@@ -2729,7 +2729,7 @@ mod tests {
             ("compose", texts::MUSIC_QUESTION),
             ("make_video", texts::VIDEO_QUESTION),
         ] {
-            for no in ["нет", "да?", "да, но сначала поправь подпись"] {
+            for no in ["нет", "да❓", "да, но сначала поправь подпись"] {
                 is(turn(&agents, Some("да, сделай пост"), &[wants(&[(tool, "x")])]).await, question, "");
                 is(turn(&agents, Some(no), &[]).await, "Понял.", "");
                 let messages = agents.store.chat(chat).unwrap().messages;

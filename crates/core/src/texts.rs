@@ -74,6 +74,8 @@ pub fn limits(caption: &str) -> Vec<String> {
 /// «оживи подпись» — не про видео, а уговорить модель на трату могла и чужая страница.
 pub fn agrees_to_pay(said: &str, question: &str) -> bool {
     let said = said.to_lowercase();
+    // Вопросительный знак бывает разным, поэтому перечислены знаки, которые согласию не мешают.
+    let is_plain = said.chars().all(|c| c.is_alphanumeric() || c.is_whitespace() || ",.!…)-—".contains(c));
     let mut words = said.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).peekable();
     let agrees = ["да", "ага", "угу", "давай", "ок", "конечно"];
     let own = match question {
@@ -83,7 +85,7 @@ pub fn agrees_to_pay(said: &str, question: &str) -> bool {
         MUSIC_QUESTION => "сочиняй",
         _ => return false,
     };
-    !said.contains('?') && words.peek().is_some() && words.all(|word| word == own || agrees.contains(&word))
+    is_plain && words.peek().is_some() && words.all(|word| word == own || agrees.contains(&word))
 }
 
 #[cfg(test)]
