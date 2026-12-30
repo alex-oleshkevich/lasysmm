@@ -1,11 +1,13 @@
 pub mod about;
 pub mod agent;
 pub mod dates;
+pub mod hand;
 pub mod keys;
 pub mod library;
 pub mod llm;
 pub mod login;
 pub mod media;
+pub mod memory;
 pub mod model;
 pub mod planner;
 pub mod prompt;

@@ -82,6 +82,21 @@ pub struct Reply {
     pub calls: Vec<Call>,
 }
 
+impl Reply {
+    pub(crate) async fn read(
+        response: Response,
+        mut charge: Charge,
+        mut on_text: impl FnMut(&str),
+    ) -> Result<Self, LlmError> {
+        let mut streamed = Streamed::default();
+        read_stream(response, MAX_TEXT_BYTES, &mut charge, |delta| {
+            streamed.take(delta, &mut on_text);
+        })
+        .await?;
+        Ok(streamed.reply())
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Call {
     pub id: String,
@@ -133,6 +148,16 @@ impl Llm {
 
     /// Платный запрос повторяется сам, только если отказ точно ничего не стоил.
     async fn post(&self, kind: Kind, path: &str, body: &Value) -> Result<(Response, Charge), LlmError> {
+        self.post_up_to(kind, path, body, MAX_ATTEMPTS).await
+    }
+
+    async fn post_up_to(
+        &self,
+        kind: Kind,
+        path: &str,
+        body: &Value,
+        attempts: u32,
+    ) -> Result<(Response, Charge), LlmError> {
         let mut attempt = 1;
         loop {
             // До отправки: остановленный на полпути запрос сервис мог уже выполнить.
@@ -158,7 +183,7 @@ impl Llm {
                 }
                 Ok(Err(error)) => return Err(error.into()),
             };
-            if attempt == MAX_ATTEMPTS {
+            if attempt >= attempts {
                 return Err(error);
             }
             sleep(Duration::from_secs(wait)).await;
@@ -170,19 +195,24 @@ impl Llm {
         &self,
         messages: &[Value],
         tools: &[Value],
-        mut on_text: impl FnMut(&str),
+        on_text: impl FnMut(&str),
     ) -> Result<Reply, LlmError> {
+        let (response, charge) = self.start(messages, tools, MAX_ATTEMPTS).await?;
+        Reply::read(response, charge, on_text).await
+    }
+
+    /// Ошибка отсюда пришла до ответа; из `Reply::read` — уже посреди него.
+    pub(crate) async fn start(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        attempts: u32,
+    ) -> Result<(Response, Charge), LlmError> {
         let mut body = json!({ "model": self.model, "messages": messages, "stream": true });
         if !tools.is_empty() {
             body["tools"] = json!(tools);
         }
-        let (response, mut charge) = self.post(Kind::Agent, "chat/completions", &body).await?;
-        let mut streamed = Streamed::default();
-        read_stream(response, MAX_TEXT_BYTES, &mut charge, |delta| {
-            streamed.take(delta, &mut on_text);
-        })
-        .await?;
-        Ok(streamed.reply())
+        self.post_up_to(Kind::Agent, "chat/completions", &body, attempts).await
     }
 
     /// Ищет сам OpenRouter, отдельный ключ не нужен. Отдаёт пересказ модели и отдельно ссылки на страницы.

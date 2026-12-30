@@ -158,10 +158,10 @@ impl Workspace {
         let comment = input(&chat.comment, "Первый комментарий", window, cx);
         let listen = [&caption, &comment]
             .map(|input| {
-                cx.subscribe(input, |view, _, event, cx| {
-                    if matches!(event, InputEvent::Blur) {
-                        view.keep_release(cx);
-                    }
+                cx.subscribe(input, |view, _, event, cx| match event {
+                    InputEvent::Blur => _ = view.keep_release(cx),
+                    InputEvent::Change => hub(cx).agents.watch().typed(),
+                    _ => {}
                 })
             })
             .into();
@@ -267,6 +267,9 @@ impl Workspace {
     }
 
     pub fn open_release(&mut self, cx: &mut Context<Self>) {
+        if !self.settle_hand(cx) {
+            return;
+        }
         let Place::Chat(id) = self.place else { return };
         let tomorrow = Local::now().date_naive().checked_add_days(Days::new(1)).unwrap_or_default();
         let at = dates::moment(&tomorrow.to_string(), "19:00");
@@ -281,6 +284,9 @@ impl Workspace {
     }
 
     pub fn approve(&mut self, cx: &mut Context<Self>) {
+        if !self.settle_hand(cx) {
+            return;
+        }
         self.notice = None;
         if !self.keep_release(cx) {
             return;
@@ -402,7 +408,7 @@ impl Workspace {
                 version: None,
                 files: Vec::new(),
             };
-            let _ = hub.agents.send(chat, message, &hub.settings);
+            let _ = hub.agents.send_auto(chat, message, &hub.settings);
         }
         cx.notify();
     }
@@ -542,6 +548,8 @@ impl Workspace {
                             .on_click(cx.listener(move |view, _, _, cx| view.set_release_at(at, cx)))
                     }))
                     .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                        // Нажатие, что закрыло список, до кнопки не доходит: иначе она открыла бы его снова.
+                        cx.stop_propagation();
                         view.menu = None;
                         cx.notify();
                     })),
@@ -796,7 +804,7 @@ impl Workspace {
     }
 
     /// Правый низ редактора: скачать, запланировать или заменить.
-    pub fn release_corner(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub fn release_corner(&self, is_tight: bool, cx: &mut Context<Self>) -> Option<Div> {
         let chat = self.chat()?;
         let c = colors(cx);
         let n = chat.version?;
@@ -821,8 +829,8 @@ impl Workspace {
                     div()
                         .text_color(c.dim)
                         .whitespace_nowrap()
-                        .map(|note| match scene.is_video() {
-                            // Посередине стоит плеер: подпись идёт строкой над кнопками.
+                        .map(|note| match scene.is_video() || is_tight {
+                            // Внизу тесно или стоит плеер: подпись идёт строкой над кнопками.
                             true => note.absolute().right_0().bottom(px(42.0)),
                             false => note.mr(px(6.0)),
                         })
@@ -856,6 +864,9 @@ impl Workspace {
 
     /// Весь пост или один кадр. У карусели спрашиваем имя первого кадра, остальные ложатся рядом по номерам.
     pub fn save_files(&mut self, n: u32, from: Download, cx: &mut Context<Self>) {
+        if !self.settle_hand(cx) {
+            return;
+        }
         let Some(chat) = self.chat() else { return };
         let Some(version) = self.versions.iter().find(|version| version.n == n) else { return };
         let scene = version.scene.clone();
@@ -898,7 +909,15 @@ impl Workspace {
                         }
                     }
                 }
-                Ok(Err(error)) => view.no_dialog(&error, cx),
+                Ok(Err(error)) => {
+                    let dir = hub(cx).store.version_dir(id, n);
+                    let otherwise = if names.iter().all(|name| dir.join(name).is_file()) {
+                        format!("Окно сохранения не открылось. Возьмите готовые файлы в папке {}", dir.display())
+                    } else {
+                        "Окно сохранения не открылось, и готовых файлов нет на месте. Верните недостающие файлы или папку туда, где они были".into()
+                    };
+                    view.no_dialog(&error, otherwise, cx);
+                }
                 _ => {}
             });
         })

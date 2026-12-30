@@ -6,11 +6,12 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{Root, TitleBar};
 use lasysmm_core::llm::{self, ModelInfo};
+use lasysmm_core::memory::{Field, Hold};
 use lasysmm_core::release::{Server, key_name, waits_on_server};
 use lasysmm_core::settings::{ImageKind, Model, Search, Service, Settings, Theme, openrouter, service_url};
 use lasysmm_core::{RUNTIME, keys};
 
-use crate::app::{CloseSettings, titlebar};
+use crate::app::{CloseSettings, Escape, titlebar};
 use crate::hub::{edit_settings, hub};
 use crate::theme::{self, colors};
 use crate::ui;
@@ -161,6 +162,8 @@ pub struct SettingsView {
     server_key: Entity<InputState>,
     server_state: Option<Result<(), String>>,
     memory: Entity<TextareaState>,
+    /// Пока курсор в поле общей памяти.
+    memory_hold: Option<Hold>,
     error: Option<String>,
     focus: FocusHandle,
     _listen: Vec<Subscription>,
@@ -205,6 +208,13 @@ impl SettingsView {
                 }
             }),
             cx.subscribe(&memory, |view, memory, event, cx| {
+                // Пока курсор в поле, память из разговоров ждёт: запись из поля затёрла бы её.
+                match event {
+                    InputEvent::Focus => view.memory_hold = Some(hub(cx).agents.hold(Field::Shared)),
+                    InputEvent::Blur => view.memory_hold = None,
+                    InputEvent::Change => hub(cx).agents.watch().typed(),
+                    _ => {}
+                }
                 if matches!(event, InputEvent::Change) {
                     let text = memory.read(cx).value().to_string();
                     if let Err(error) = hub(cx).store.save_shared(&text) {
@@ -265,6 +275,7 @@ impl SettingsView {
             server_key,
             server_state: None,
             memory,
+            memory_hold: None,
             error: None,
             focus: cx.focus_handle(),
             _listen: listen,
@@ -681,6 +692,11 @@ impl SettingsView {
         self.picking = Some((kind, filter, listen));
     }
 
+    fn close_models(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        self.picking = None;
+        cx.notify();
+    }
+
     fn model_list(&self, kind: Use, filter: &Entity<InputState>, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let words = filter.read(cx).value().to_lowercase();
@@ -757,6 +773,8 @@ impl SettingsView {
                         }),
                 )
                 .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                    // Нажатие, что закрыло список, до кнопки не доходит: иначе она открыла бы его снова.
+                    cx.stop_propagation();
                     view.picking = None;
                     cx.notify();
                 })),
@@ -790,6 +808,44 @@ impl SettingsView {
             Search::Exa => "Свой ключ Exa. Находит страницы по смыслу.",
         };
         div().text_size(px(13.0)).text_color(colors(cx).dim).child(note)
+    }
+
+    fn memory_switch(&self, cx: &mut Context<Self>) -> Div {
+        let forgets = hub(cx).settings.forgets;
+        let choice = |value: bool, label: &'static str, cx: &mut Context<Self>| {
+            ui::segment(label, label, forgets == value, cx).h(px(30.0)).on_click(cx.listener(
+                move |_, _, _, cx| {
+                    // Не отметилось — память остаётся выключенной: иначе разберётся сказанное без неё.
+                    if forgets
+                        && !value
+                        && let Err(error) = hub(cx).agents.skip_said()
+                    {
+                        tracing::warn!(error = format!("{error:#}"), "чаты не отметились");
+                        return;
+                    }
+                    edit_settings(cx, |settings| settings.forgets = value);
+                    hub(cx).agents.watch().turn(value);
+                    cx.notify();
+                },
+            ))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().child("Запоминать из разговоров"))
+                    .child(ui::segments(cx).child(choice(false, "Да", cx)).child(choice(true, "Нет", cx))),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(colors(cx).dim)
+                    .child("Делает платные запросы к модели агента."),
+            )
     }
 
     fn publishing(&self, cx: &mut Context<Self>) -> Div {
@@ -899,6 +955,8 @@ impl SettingsView {
             )
             .child(part("Публикация"))
             .child(self.publishing(cx))
+            .child(part("Память"))
+            .child(self.memory_switch(cx))
             .child(part("Тема"))
             .child(
                 ui::segments(cx)
@@ -989,6 +1047,7 @@ impl Render for SettingsView {
         let tab = |page: Page, label: &'static str, cx: &mut Context<Self>| {
             ui::segment(label, label, self.page == page, cx).on_click(cx.listener(move |view, _, _, cx| {
                 view.page = page;
+                view.memory_hold = None;
                 if page == Page::Spend {
                     view.refresh_spend(cx);
                 }
@@ -1035,6 +1094,7 @@ impl Render for SettingsView {
         };
         div()
             .track_focus(&self.focus)
+            .on_action(cx.listener(Self::close_models))
             .on_action(cx.listener(|view, _: &CloseSettings, window, cx| {
                 view.save_search_key(window, cx);
                 window.remove_window();

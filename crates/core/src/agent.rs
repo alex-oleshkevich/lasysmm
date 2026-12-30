@@ -15,15 +15,16 @@ use tokio::time::sleep;
 
 use crate::RUNTIME;
 use crate::llm::{Call, Llm, LlmError, Reply, audio_part, image_part};
+use crate::memory::{SECTION, Watch};
 use crate::model::{
-    Chat, ChatKind, Client, Clip, Fix, Format, Idea, Mark, Message, Part, Reference, Scene, Status, Topic,
-    Version,
+    Chat, ChatKind, Client, Clip, Fix, Format, Idea, Line, Mark, Message, Part, Reference, Scene, Status,
+    Topic, Version,
 };
 use crate::release::Server;
 use crate::settings::{ImageKind, Settings};
 use crate::spend::Meter;
 use crate::store::{Store, write_whole};
-use crate::{about, dates, library, media, prompt, reel, render, search, skills, texts};
+use crate::{about, dates, hand, library, media, prompt, render, search, skills, texts};
 
 const MAX_STEPS: usize = 40;
 const MAX_TITLE: usize = 40;
@@ -94,7 +95,9 @@ pub fn open_folder(store: &Store, folder: &Path) -> Result<(i64, bool)> {
 /// Ход работы, который видит человек.
 #[derive(Clone, Debug)]
 pub struct Live {
-    pub lines: Vec<String>,
+    /// Номер работы: по нему окно отличает её строки от прошлых.
+    pub run: u64,
+    pub lines: Vec<Line>,
     pub now: String,
     pub since: Instant,
 }
@@ -113,6 +116,7 @@ pub struct Agents {
     running: Mutex<HashMap<i64, Running>>,
     runs: Mutex<u64>,
     preparing: Mutex<HashSet<i64>>,
+    watch: Watch,
     /// Имя клиента и что поменялось в документе о нём.
     on_update: fn(&str, &str),
 }
@@ -124,8 +128,23 @@ impl Agents {
             running: Mutex::default(),
             runs: Mutex::default(),
             preparing: Mutex::default(),
+            watch: Watch::default(),
             on_update,
         })
+    }
+
+    pub fn watch(&self) -> &Watch {
+        &self.watch
+    }
+
+    pub(crate) fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    /// То же, что `send`, но слова написало приложение: в память они не идут.
+    pub fn send_auto(self: &Arc<Self>, chat_id: i64, message: Message, settings: &Settings) -> Result<()> {
+        self.store.edit_chat(chat_id, |chat| chat.auto.push(message.clone()))?;
+        self.send(chat_id, message, settings)
     }
 
     fn running(&self) -> MutexGuard<'_, HashMap<i64, Running>> {
@@ -146,6 +165,7 @@ impl Agents {
                 let mut letters = title.chars();
                 chat.title = letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
             }
+            chat.stamp();
             chat.messages.push(message);
         })?;
         self.start(chat_id, settings)
@@ -159,7 +179,8 @@ impl Agents {
             }
             let mut runs = self.runs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             *runs += 1;
-            let live = Live { lines: Vec::new(), now: "Думаю".into(), since: Instant::now() };
+            let live =
+                Live { run: *runs, lines: Vec::new(), now: "Думаю".into(), since: Instant::now() };
             running.insert(chat_id, Running { live, updated: Vec::new(), abort: None, run: *runs });
             *runs
         };
@@ -418,7 +439,7 @@ pub fn choose_idea(store: &Store, chat_id: i64, message: usize, index: usize) ->
         }
         chat.caption = idea.caption;
         chat.comment = idea.comment;
-        chat.messages.push(Message::Version { n, note });
+        chat.messages.push(Message::Version { n, note, by_hand: false });
         chat.messages.push(Message::Agent {
             text: "Готово. Нажмите на то, что поменять.".into()
         });
@@ -458,7 +479,7 @@ pub fn reorder(store: &Store, chat_id: i64, from: usize, to: usize) -> Result<()
         for mark in &mut chat.draft.marks {
             mark.slide = mark.slide.map(moved);
         }
-        chat.messages.push(Message::Version { n, note });
+        chat.messages.push(Message::Version { n, note, by_hand: false });
     })
 }
 
@@ -493,12 +514,24 @@ fn is_silent(chat: &Chat, read: usize) -> bool {
         })
 }
 
-fn tools_for(kind: ChatKind, silent: bool) -> Vec<Value> {
-    match kind {
+fn tools_for(kind: ChatKind, silent: bool, publishes: bool) -> Vec<Value> {
+    let mut tools = match kind {
         ChatKind::About => prompt::recon_tools(),
         ChatKind::Post if silent => prompt::silent_tools(),
         ChatKind::Post => prompt::post_tools(),
+    };
+    // Без сервера публикации инструменту неоткуда взять посты.
+    if !publishes {
+        tools.retain(|tool| tool["function"]["name"] != "insta");
     }
+    tools
+}
+
+/// Из прочитанного профиля знакомы только его адрес и картинки: на него ссылаются, с него берут аватар.
+fn profile_addresses(page: &str) -> String {
+    let own = page.lines().next().unwrap_or_default();
+    let pictures = page.split_once("\nКартинки:\n").and_then(|(_, rest)| rest.split_once("\nСсылки:"));
+    format!("{own}\n{}", pictures.map_or("", |(pictures, _)| pictures))
 }
 
 fn is_offered(tools: &[Value], name: &str) -> bool {
@@ -551,7 +584,7 @@ fn has_refusal(chat: &Chat, is_refusal: fn(&str) -> bool) -> bool {
     })
 }
 
-fn push_steps(chat: &mut Chat, lines: Vec<String>) {
+fn push_steps(chat: &mut Chat, lines: Vec<Line>) {
     if !lines.is_empty() {
         chat.messages.push(Message::Steps { lines });
     }
@@ -622,6 +655,26 @@ impl Work {
         });
     }
 
+    /// Сделанное остаётся в чате строкой: следующее действие её не затирает.
+    fn did(&self, (doing, done): (String, String), result: &Result<Done, Failed>) {
+        let line = match result {
+            // Это вопрос человеку: видео ещё не снимали.
+            Ok(Done::Over(say)) if say == texts::VIDEO_QUESTION => return,
+            // Параллельные сборки получают разные номера: пишем тот, что вышел.
+            Ok(Done::Built(n, _)) => {
+                Line::Did { did: format!("Собрал версию {n}"), failed: false }
+            }
+            Ok(Done::Reused(ready, _)) => Line::Did { did: (*ready).into(), failed: false },
+            Ok(_) => Line::Did { did: done, failed: false },
+            Err(_) => {
+                // Номер есть только в «Собираю версию N», а несобранной версии он не достался.
+                let doing = doing.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end();
+                Line::Did { did: format!("{doing} — не вышло"), failed: true }
+            }
+        };
+        self.edit_live(|live| live.lines.push(line));
+    }
+
     fn show(&self, message: Message) {
         self.shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(message);
     }
@@ -646,6 +699,11 @@ impl Work {
         let shown = std::mem::take(&mut *self.shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
         let is_answer = matches!(outcome, Outcome::Answer(_));
         let done = self.store.edit_chat(self.chat_id, |chat| {
+            // Сколько переставляемых после ответа сообщений память уже прошла: по каждой из двух границ.
+            let (bounds, mut passed) = ([chat.noted, chat.noting], [0, 0]);
+            if chat.said_at != 0 {
+                chat.said_at = Local::now().timestamp();
+            }
             chat.busy = false;
             let mut late: Vec<Message> = Vec::new();
             if is_answer {
@@ -654,16 +712,24 @@ impl Work {
                 let (read, mut seen) = (self.read.load(Ordering::Relaxed), 0);
                 let answered = from_person(chat).take(read);
                 chat.answered = answered.filter(|message| matches!(message, Message::User { .. })).count();
+                let mut at = 0;
                 (late, chat.messages) = std::mem::take(&mut chat.messages).into_iter().partition(|message| {
                     let is_own = is_from_person(message);
                     seen += usize::from(is_own);
-                    is_own && seen > read
+                    let is_late = is_own && seen > read;
+                    for (passed, bound) in passed.iter_mut().zip(bounds) {
+                        *passed += usize::from(is_late && at < bound);
+                    }
+                    at += 1;
+                    is_late
                 });
             }
             // На одну правку текста агент сам не отвечает: это платный запрос.
             let has_late = late.iter().any(|message| matches!(message, Message::User { .. }));
             // «Да», написанное до вопроса, не должно встать после него и сойти за согласие.
+            let mut late_at = None;
             if matches!(&outcome, Outcome::Answer(text) if text == texts::VIDEO_QUESTION) {
+                late_at = Some(chat.messages.len());
                 chat.messages.append(&mut late);
             }
             push_steps(chat, live.map(|live| live.lines).unwrap_or_default());
@@ -687,7 +753,14 @@ impl Work {
                         });
                 }
             }
+            let late_at = late_at.unwrap_or(chat.messages.len());
             chat.messages.extend(late);
+            // Пропущенное памятью переехало дальше: граница переезжает за ним.
+            for (bound, passed) in [&mut chat.noted, &mut chat.noting].into_iter().zip(passed) {
+                if passed > 0 {
+                    *bound = late_at + passed;
+                }
+            }
             (chat.kind, has_late)
         });
         self.agents.tell_updated(self.chat_id, &updated.unwrap_or_default());
@@ -733,7 +806,7 @@ impl Work {
         self.read.store(from_person(&chat).count(), Ordering::Relaxed);
         *media::lock(&self.base) = base(&chat);
         let mut silent = is_silent(&chat, self.read.load(Ordering::Relaxed));
-        let mut tools = tools_for(chat.kind, silent);
+        let mut tools = tools_for(chat.kind, silent, self.settings.publishes);
 
         for _ in 0..MAX_STEPS {
             let reply = self.ask(&llm, &messages, &tools).await?;
@@ -752,7 +825,7 @@ impl Work {
             let asked_with = tools.clone();
             if silent {
                 silent = is_silent(&self.store.chat(self.chat_id)?, self.read.load(Ordering::Relaxed));
-                tools = tools_for(chat.kind, silent);
+                tools = tools_for(chat.kind, silent, self.settings.publishes);
             }
             if reply.calls.is_empty() {
                 if !is_asked {
@@ -765,18 +838,43 @@ impl Work {
                 continue;
             }
             if !text.is_empty() {
-                self.edit_live(|live| live.lines.push(text.clone()));
+                self.edit_live(|live| live.lines.push(Line::Said(text.clone())));
             }
             messages.push(assistant(&text, &reply.calls));
-            self.now(&label(&reply.calls, self.store.next_version(self.chat_id)?));
-
+            let next_version = self.store.next_version(self.chat_id)?;
             let offered = &asked_with;
-            let results = join_all(reply.calls.iter().map(|call| async move {
-                // Модель может позвать и то, чего ей не давали.
+            // Модель может позвать и то, чего ей не давали: такой вызов в чат не пишем.
+            let labels: Vec<_> = reply
+                .calls
+                .iter()
+                .map(|call| {
+                    let is_many = reply.calls.iter().filter(|other| other.name == call.name).count() > 1;
+                    label(&call.name, next_version, is_many).filter(|_| is_offered(offered, &call.name))
+                })
+                .collect();
+            let running: Vec<_> =
+                labels.iter().map(|label| label.as_ref().map(|(doing, _)| doing.clone())).collect();
+            self.now(running.iter().flatten().next().map_or("Думаю", String::as_str));
+            let running = &Mutex::new(running);
+
+            let calls = reply.calls.iter().zip(labels).enumerate();
+            let results = join_all(calls.map(|(i, (call, label))| async move {
                 if !is_offered(offered, &call.name) {
                     return Err(Failed::Tool(anyhow!("инструмент {} сейчас недоступен", call.name)));
                 }
-                self.call(call).await
+                let result = self.call(call).await;
+                if let Some(label) = label {
+                    self.did(label, &result);
+                    let next = {
+                        let mut running = running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        running[i] = None;
+                        running.iter().flatten().next().cloned()
+                    };
+                    if let Some(next) = next {
+                        self.edit_live(|live| live.now = next);
+                    }
+                }
+                result
             }))
             .await;
             let mut pictures = Vec::new();
@@ -784,8 +882,12 @@ impl Work {
                 // В ошибках и прочих ответах бывает текст самой модели: он не делает адрес знакомым.
                 let is_source = result.is_ok()
                     && matches!(call.name.as_str(), "find_references" | "insta" | "read_page" | "read_file");
+                let result = result.map(|done| match done {
+                    Done::Reused(_, done) => *done,
+                    done => done,
+                });
                 let content = match result {
-                    Ok(Done::Text(text)) => text,
+                    Ok(Done::Text(text) | Done::Built(_, text)) => text,
                     Ok(Done::Found(found)) => {
                         self.learn(&found.links.join("\n"))?;
                         found.text
@@ -804,12 +906,23 @@ impl Work {
                         return Ok(say);
                     }
                     Err(Failed::Tool(error)) => format!("Не вышло: {error:#}"),
+                    Ok(Done::Reused(..)) => unreachable!("развёрнут выше"),
                     Err(Failed::Llm(error)) => return Err(error.into()),
                 };
-                // Страница могла повторить адрес, который модель сама вписала в ссылку.
-                if is_source
-                    && (call.name != "read_page" || self.is_given(&arguments::<ReadPage>(call)?.url)?)
-                {
+                if is_source && call.name == "read_page" {
+                    let url = arguments::<ReadPage>(call)?.url;
+                    // Профиль открыт и по имени от модели, поэтому ссылкам с него веры нет.
+                    // Короткая ссылка тоже может привести в профиль: смотрим и на то, куда пришли.
+                    let arrived = content.lines().next().unwrap_or_default().trim_start_matches("Адрес: ");
+                    let is_profile =
+                        |address: &str| search::is_profile(address.split('?').next().unwrap_or(""));
+                    if is_profile(&url) || is_profile(arrived) {
+                        self.learn(&profile_addresses(&content))?;
+                    } else if self.is_given(&url)? {
+                        // Страница могла повторить адрес, который модель сама вписала в ссылку.
+                        self.learn(&content)?;
+                    }
+                } else if is_source {
                     self.learn(&content)?;
                 }
                 messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": content }));
@@ -818,9 +931,7 @@ impl Work {
                 messages.push(json!({ "role": "user", "content": pictures }));
             }
             messages.extend(news);
-            if reply.calls.iter().any(|call| call.name != "open_skill") {
-                self.now("Думаю");
-            }
+            self.now("Думаю");
         }
         Err(anyhow!("слишком много шагов, остановился").into())
     }
@@ -841,7 +952,7 @@ impl Work {
     /// Чужая страница может уговорить модель собрать адрес с данными клиента внутри и так их унести.
     /// Поэтому словам самой модели тут веры нет, а в документ она новых адресов внести не может.
     fn check_address(&self, address: &str) -> Result<()> {
-        if self.is_said(|text| search::names_site(text, address))? {
+        if search::is_profile(address) || self.is_said(|text| search::names_site(text, address))? {
             return Ok(());
         }
         self.check_given(address)
@@ -953,7 +1064,13 @@ impl Work {
                     }
                     said
                 }
-                Message::Version { n, note } => format!("Собрал версию {n}: {note}."),
+                Message::Version { n, by_hand: true, .. } => {
+                    history.push(json!({ "role": "user", "content": format!(
+                        "Я сам поправил кадр руками, это версия {n}. Мои правки не отменяй без просьбы."
+                    ) }));
+                    continue;
+                }
+                Message::Version { n, note, .. } => format!("Собрал версию {n}: {note}."),
                 Message::Proposal { section, text, accepted } => {
                     let answer = match accepted {
                         Some(true) => "человек принял",
@@ -1028,6 +1145,13 @@ impl Work {
             let (marks, is_video) = (marks.to_vec(), current.scene.is_video());
             let slides = current.scene.slides.len() as u32;
             let length = current.scene.duration_ms();
+            // После правки руками агент видит все кадры, а не только отмеченные.
+            let is_hand_edited = chat
+                .messages
+                .iter()
+                .rev()
+                .take_while(|message| !matches!(message, Message::Agent { .. }))
+                .any(|message| matches!(message, Message::Version { by_hand: true, .. }));
             let (frames, shown) = spawn_blocking(move || {
                 if is_video {
                     return clip_frames(&dir.join("video.mp4"), length, &marks);
@@ -1040,7 +1164,7 @@ impl Work {
                             .filter(|(_, mark)| mark.slide.unwrap_or(0) == slide)
                             .map(|(i, mark)| (i + 1, mark))
                             .collect();
-                        if on_slide.is_empty() && slide > 0 {
+                        if on_slide.is_empty() && slide > 0 && !is_hand_edited {
                             return None;
                         }
                         let picture = render::open(&dir.join(format!("{}.jpg", slide + 1))).ok()?;
@@ -1288,7 +1412,7 @@ impl Work {
                 Ok(Done::Text("Записал.".into()))
             }
             "remember" => {
-                let Remember { text, for_all, section } = arguments(call)?;
+                let Remember { text, for_all } = arguments(call)?;
                 if self.is_refused(is_told_to_forget)? {
                     return Err(anyhow!("человек просил не запоминать: никуда это не пиши").into());
                 }
@@ -1312,14 +1436,24 @@ impl Work {
                         .into());
                     }
                     self.check_addresses(&text)?;
-                    let shared = self.store.shared();
                     let rule = text.trim().trim_start_matches("- ");
-                    self.store.save_shared(format!("{}\n- {rule}\n", shared.trim_end()).trim_start())?;
+                    self.store.edit_shared(|shared| {
+                        format!("{}\n- {rule}\n", shared.trim_end()).trim_start().to_owned()
+                    })?;
                 } else {
-                    let section = section.filter(|name| !name.trim().is_empty());
-                    let section = section.as_deref().unwrap_or("Как говорит");
-                    self.edit_section(section, |about| about::remember(about, section, &text))?;
+                    self.edit_about(SECTION, |about| Ok(about::remember(about, SECTION, &text)))?;
                 }
+                // Просьбу уже выполнили: разбор разговора не вернёт запись, которую человек потом сотрёт.
+                // Просит то сообщение, что модель видела: дописанное после него разбирается как обычно.
+                let (read, _) = *media::lock(&self.seen);
+                self.store.edit_chat(self.chat_id, |chat| {
+                    let asked = from_person(chat)
+                        .take(read)
+                        .filter(|message| matches!(message, Message::User { .. }))
+                        .last()
+                        .cloned();
+                    chat.auto.extend(asked);
+                })?;
                 Ok(Done::Text("Запомнил.".into()))
             }
             name => Err(anyhow!("инструмента {name} нет").into()),
@@ -1491,6 +1625,13 @@ impl Work {
 
     fn write_about(&self, asked: WriteAbout) -> Result<Done, Failed> {
         self.check_may_write()?;
+        // Память дописывают remember и наблюдатель, а переписывает about только по просьбе забыть.
+        let is_memory = asked.section.trim().to_lowercase() == SECTION.to_lowercase();
+        let asks =
+            ["забудь", "забыть", "удали", "убери", "сотри", "вычеркни", "не помни", "исправь", "поправь"];
+        if is_memory && !self.asked_for(&asks)? {
+            return Err(anyhow!("раздел «{SECTION}» не переписывай: чтобы запомнить, есть remember").into());
+        }
         let is_changed = self
             .edit_section(&asked.section, |about| about::set_section(about, &asked.section, &asked.text))?;
         Ok(Done::Text(if is_changed { "Записал." } else { "Там уже так и написано." }.into()))
@@ -1516,19 +1657,8 @@ impl Work {
     }
 
     async fn render(&self, scene: Scene, dir: std::path::PathBuf) -> Result<Scene> {
-        if let Some(problem) = scene.misfit() {
-            bail!("{problem}");
-        }
-        let store = self.store.clone();
-        let client_id = store.chat(self.chat_id)?.client_id;
-        if scene.is_video() {
-            return reel::build(scene, dir, move |name| store.file(client_id, name)).await;
-        }
-        spawn_blocking(move || {
-            render::build(&scene, &dir, &|name| store.file(client_id, name))?;
-            Ok(scene)
-        })
-        .await?
+        let client_id = self.store.chat(self.chat_id)?.client_id;
+        hand::build(self.store.clone(), client_id, scene, dir).await
     }
 
     async fn listen(&self, asked: Listen) -> Result<Done, Failed> {
@@ -1575,7 +1705,9 @@ impl Work {
         let prompt = format!("{}. Instrumental, steady {} BPM from the first beat.", asked.prompt, asked.bpm);
         let client_id = self.client_id()?;
         let order = format!(", bpm {}: {}", asked.bpm, asked.prompt);
-        let name = match self.made_before("музыка", &order)? {
+        let ready = self.made_before("музыка", &order)?;
+        let is_ready = ready.is_some();
+        let name = match ready {
             Some(name) => name,
             None => {
                 let sound = llm.music(&prompt).await?;
@@ -1589,11 +1721,12 @@ impl Work {
         let path = self.store.file(client_id, &name)?;
         let info = spawn_blocking(move || media::probe(&path)).await.map_err(anyhow::Error::from)?;
         let length = info.context("сервис прислал не звук")?.duration_ms;
-        Ok(Done::Text(format!(
+        let done = Done::Text(format!(
             "Готово, файл «{name}», {} с. Короткая музыка в ролике повторится сама. Теперь build с music и bpm {}.",
             length / 1000,
             asked.bpm
-        )))
+        ));
+        Ok(if is_ready { Done::Reused("Взял готовую музыку", Box::new(done)) } else { done })
     }
 
     async fn find_references(&self, query: &str) -> Result<Done, Failed> {
@@ -1692,10 +1825,10 @@ impl Work {
         let seen = *media::lock(&self.seen);
         let is_kept =
             self.store.edit_chat(self.chat_id, |chat| set_texts(chat, seen, asked.caption, asked.comment))?;
-        self.show(Message::Version { n, note: asked.note });
+        self.show(Message::Version { n, note: asked.note, by_hand: false });
         let kept =
             if is_kept { " Его правка текста осталась на месте." } else { "" };
-        Ok(Done::Text(format!("Версия {n} собрана, человек её видит.{kept}")))
+        Ok(Done::Built(n, format!("Версия {n} собрана, человек её видит.{kept}")))
     }
 
     fn rename(&self, title: &str) -> Result<()> {
@@ -1720,7 +1853,8 @@ impl Work {
         let order = format!(": {} {:?}", asked.prompt, asked.references);
         if let Some(name) = self.made_before("картинка", &order)? {
             let seen = self.pictures(client_id, std::slice::from_ref(&name)).await?;
-            return Ok(Done::Look(format!("Уже готово, файл «{name}»."), seen));
+            let ready = Done::Look(format!("Уже готово, файл «{name}»."), seen);
+            return Ok(Done::Reused("Взял готовую картинку", Box::new(ready)));
         }
         let paths = asked
             .references
@@ -1795,7 +1929,9 @@ impl Work {
         let client_id = self.client_id()?;
         let image = asked.image.as_deref().unwrap_or("нет");
         let order = format!(", seconds {}, image {image}, prompt: {}", asked.seconds, asked.prompt);
-        let name = match self.made_before("видео", &order)? {
+        let ready = self.made_before("видео", &order)?;
+        let is_ready = ready.is_some();
+        let name = match ready {
             Some(name) => name,
             None => {
                 let id = match find_made(&self.store.chat(self.chat_id)?.made, ORDERED, &order) {
@@ -1844,10 +1980,11 @@ impl Work {
         if seen.is_empty() {
             return Err(anyhow!("файл «{name}» пришёл, но не открывается как видео").into());
         }
-        Ok(Done::Look(
+        let done = Done::Look(
             format!("Готово, файл «{name}». Кадры ниже, проверь. Теперь build с ним в clips."),
             seen,
-        ))
+        );
+        Ok(if is_ready { Done::Reused("Взял готовое видео", Box::new(done)) } else { done })
     }
 }
 
@@ -1948,6 +2085,10 @@ fn clip_frames(video: &Path, length: u64, marks: &[Mark]) -> (Vec<Vec<u8>>, Stri
 
 enum Done {
     Text(String),
+    /// Номер собранной версии и ответ модели.
+    Built(u32, String),
+    /// Оплаченное раньше: что написать в чате и обычный ответ модели.
+    Reused(&'static str, Box<Done>),
     Found(search::Found),
     Look(String, Vec<Value>),
     /// Последнее слово сказано, модель больше не нужна.
@@ -2065,7 +2206,6 @@ struct Remember {
     text: String,
     #[serde(default)]
     for_all: bool,
-    section: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2099,13 +2239,13 @@ struct AskedBuild {
 }
 
 /// Каждое слово с пробелом впереди, поэтому «всем» не находится в «совсем».
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let words = text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty());
     words.fold(String::new(), |all, word| all + " " + word)
 }
 
 /// «Не запоминай» и «запоминать не надо», но не «не забудь записать» и не «не помню».
-fn is_told_to_forget(said: &str) -> bool {
+pub(crate) fn is_told_to_forget(said: &str) -> bool {
     is_told_not_to_write(said) || is_refused(said, &["помнить", "учит", "учес"], &["учитыв"])
 }
 
@@ -2173,27 +2313,35 @@ pub(crate) fn assistant(text: &str, calls: &[Call]) -> Value {
     json!({ "role": "assistant", "content": text, "tool_calls": calls })
 }
 
-fn label(calls: &[Call], next_version: u32) -> String {
-    match calls.first().map(|call| call.name.as_str()) {
-        Some("ideas") => "Собираю три захода".into(),
-        Some("build") => format!("Собираю версию {next_version}"),
-        Some("make_image") if calls.len() > 1 => "Рисую картинки".into(),
-        Some("make_image") => "Рисую картинку".into(),
-        Some("make_video") => "Снимаю видео, это несколько минут".into(),
-        Some("look") => "Смотрю материалы".into(),
-        Some("list_files") => "Смотрю папку".into(),
-        Some("read_file") => "Читаю файл".into(),
-        Some("open_skill") => "Вспоминаю приёмы".into(),
-        Some("listen") => "Слушаю речь".into(),
-        Some("compose") => "Сочиняю музыку".into(),
-        Some("find_references") => "Ищу референсы".into(),
-        Some("search") => "Ищу в сети".into(),
-        Some("insta") => "Смотрю посты в Инстаграме".into(),
-        Some("read_page") => "Читаю страницу".into(),
-        Some("save_picture") => "Сохраняю снимок".into(),
-        Some("about" | "set_client" | "remember") => "Записываю".into(),
-        _ => "Думаю".into(),
-    }
+/// Что пишем, пока инструмент работает, и что остаётся после.
+fn label(name: &str, next_version: u32, is_many: bool) -> Option<(String, String)> {
+    let (doing, done) = match name {
+        "ideas" => ("Собираю три захода", "Собрал три захода"),
+        "build" => {
+            return Some((format!("Собираю версию {next_version}"), format!("Собрал версию {next_version}")));
+        }
+        "make_image" if is_many => ("Рисую картинки", "Нарисовал картинку"),
+        "make_image" => ("Рисую картинку", "Нарисовал картинку"),
+        "make_video" => ("Снимаю видео, это несколько минут", "Снял видео"),
+        "look" => ("Смотрю материалы", "Посмотрел материалы"),
+        "list_files" => ("Смотрю папку", "Посмотрел папку"),
+        "read_file" => ("Читаю файл", "Прочитал файл"),
+        "open_skill" => ("Вспоминаю приёмы", "Вспомнил приёмы"),
+        "listen" => ("Слушаю речь", "Послушал речь"),
+        "compose" => ("Сочиняю музыку", "Сочинил музыку"),
+        "find_references" => ("Ищу референсы", "Поискал референсы"),
+        "search" => ("Ищу в сети", "Поискал в сети"),
+        "insta" => ("Смотрю посты в Инстаграме", "Посмотрел посты в Инстаграме"),
+        "read_page" => ("Читаю страницу", "Прочитал страницу"),
+        "save_picture" => ("Сохраняю снимок", "Сохранил снимок"),
+        "about" => ("Записываю в «О клиенте»", "Записал в «О клиенте»"),
+        "set_client" => ("Записываю клиента", "Записал клиента"),
+        "remember" => ("Запоминаю", "Запомнил"),
+        "references" => ("Отбираю референсы", "Показал референсы"),
+        "release" => ("Готовлю выпуск", "Подготовил выпуск"),
+        _ => return None,
+    };
+    Some((doing.into(), done.into()))
 }
 
 #[cfg(test)]
@@ -2334,9 +2482,9 @@ mod tests {
         let recon = Chat { messages: vec![said("")], kind: ChatKind::About, ..Chat::default() };
         assert!(!is_silent(&recon, 1));
         for name in ["ideas", "build", "make_image", "make_video", "compose"] {
-            assert!(!is_offered(&tools_for(ChatKind::Post, true), name), "{name}");
-            assert!(!is_offered(&tools_for(ChatKind::About, false), name), "{name}");
-            assert!(is_offered(&tools_for(ChatKind::Post, false), name), "{name}");
+            assert!(!is_offered(&tools_for(ChatKind::Post, true, false), name), "{name}");
+            assert!(!is_offered(&tools_for(ChatKind::About, false, false), name), "{name}");
+            assert!(is_offered(&tools_for(ChatKind::Post, false, false), name), "{name}");
         }
     }
 

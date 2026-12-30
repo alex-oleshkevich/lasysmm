@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock};
 use anyhow::{Context, Result, bail};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::{self, FilterType};
-use image::{DynamicImage, ImageDecoder, ImageReader, Rgb, RgbImage};
+use image::{DynamicImage, ImageDecoder, ImageReader, Rgb, RgbImage, RgbaImage};
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{self, fontdb};
 
@@ -93,6 +93,33 @@ fn draw(
     Ok((picture, layers))
 }
 
+/// Одни тексты кадра на прозрачном фоне: окно само двигает их, пока тянут мышью.
+pub fn lettering(texts: &[Text], format: Format) -> Result<RgbaImage> {
+    let (width, height) = format.size();
+    let mut svg = String::new();
+    for text in texts.iter().filter(|text| !text.text.trim().is_empty()) {
+        place(text, format, &mut svg);
+    }
+    let drawn = pixmap(width, height, &svg)?;
+    let bytes = drawn.pixels().iter().flat_map(|pixel| {
+        let color = pixel.demultiply();
+        [color.red(), color.green(), color.blue(), color.alpha()]
+    });
+    RgbaImage::from_raw(width, height, bytes.collect()).context("пустой кадр")
+}
+
+/// Кадр без одного текста: под ним показывают тот, что тянут.
+pub fn without(
+    slide: &Slide,
+    format: Format,
+    id: &str,
+    file: &dyn Fn(&str) -> Result<PathBuf>,
+) -> Result<RgbImage> {
+    let mut slide = slide.clone();
+    slide.texts.retain(|text| text.id != id);
+    Ok(draw(&slide, format, 0, file)?.0)
+}
+
 const MAX_FILE_BYTES: u64 = 256 << 20;
 const MAX_DECODED_BYTES: u64 = 512 << 20;
 
@@ -127,7 +154,7 @@ pub fn cover(source: &DynamicImage, slide: &Slide, width: u32, height: u32) -> R
 }
 
 /// Поля, которые не закрывает сам Инстаграм: сверху, снизу и по бокам.
-fn safe(format: Format) -> (f32, f32, f32) {
+pub fn safe(format: Format) -> (f32, f32, f32) {
     match format {
         Format::Post | Format::Carousel => (0.035, 0.035, 0.05),
         Format::Story => (0.13, 0.18, 0.06),

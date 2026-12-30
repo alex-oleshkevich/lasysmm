@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use crate::library;
+use crate::memory::State;
 use crate::model::{Chat, ChatKind, Client, Draft, Fix, Format, Layer, Message, Scene, Status, Version};
 use crate::reel::{THUMBS_PER_SECOND, max_ms};
 use crate::release::new_id;
@@ -49,6 +50,7 @@ pub struct Store {
     root: PathBuf,
     db: Mutex<Connection>,
     about: Mutex<()>,
+    shared: Mutex<()>,
     changed: watch::Sender<u64>,
     /// Название папки поста занимают по одному, и описания файлов пишут тоже.
     claiming: Mutex<()>,
@@ -78,6 +80,7 @@ impl Store {
                  data TEXT NOT NULL,
                  PRIMARY KEY (chat_id, n)
              );
+             CREATE TABLE IF NOT EXISTS memory (key TEXT PRIMARY KEY, data TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS spend (ref TEXT PRIMARY KEY, data TEXT NOT NULL);",
         )?;
         let store = Self {
@@ -85,6 +88,7 @@ impl Store {
             root,
             db: Mutex::new(db),
             about: Mutex::default(),
+            shared: Mutex::default(),
             changed: watch::Sender::new(0),
             claiming: Mutex::default(),
         };
@@ -562,8 +566,10 @@ impl Store {
                 n += 1;
             }
             let dir = post.join(format!("v{n}"));
-            let files = fs::read_dir(build)?.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
-            let mut version = Version { n, files: files.collect(), ..version };
+            let files: Vec<String> =
+                fs::read_dir(build)?.filter_map(|entry| entry.ok()?.file_name().into_string().ok()).collect();
+            let stamps = files.iter().map(|name| stamp(&build.join(name))).collect();
+            let mut version = Version { n, files, stamps, is_approved: false, ..version };
             sign(&key, &mut version, build)?;
             fs::rename(build, &dir)?;
             db.execute(
@@ -574,6 +580,25 @@ impl Store {
         };
         self.edit_chat(chat_id, |chat| chat.version = Some(n))?;
         Ok(n)
+    }
+
+    /// Убирает версию, в папке которой только нетронутые файлы приложения. `false` — оставлена как есть.
+    pub fn drop_version(&self, chat_id: i64, n: u32) -> Result<bool> {
+        let version = self.version(chat_id, n)?;
+        let dir = self.version_dir(chat_id, n);
+        if version.is_approved || self.chat(chat_id)?.version == Some(n) || !is_untouched(&dir, &version) {
+            return Ok(false);
+        }
+        self.db().execute("DELETE FROM version WHERE chat_id = ?1 AND n = ?2", params![chat_id, n])?;
+        let _ = fs::remove_dir_all(dir);
+        self.touch();
+        Ok(true)
+    }
+
+    /// Утверждённую версию правки руками больше не убирают, даже снятую с расписания.
+    pub fn keep_forever(&self, chat_id: i64, n: u32) -> Result<()> {
+        let version = self.version(chat_id, n)?;
+        self.save_version(chat_id, &Version { is_approved: true, ..version })
     }
 
     pub fn open_version(&self, chat_id: i64, n: u32) -> Result<()> {
@@ -751,8 +776,38 @@ impl Store {
     }
 
     pub fn save_shared(&self, text: &str) -> Result<()> {
+        let _alone = self.shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         write_whole(&self.root.join("shared.md"), text.as_bytes())?;
         self.touch();
+        Ok(())
+    }
+
+    /// Дописывает общую память. Не прочиталась — не пишем: иначе вместо неё останется одна новая строка.
+    pub fn edit_shared(&self, edit: impl FnOnce(&str) -> String) -> Result<()> {
+        let _alone = self.shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let path = self.root.join("shared.md");
+        let old = match fs::read_to_string(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error).context("общую память не прочитать");
+            }
+            old => old.unwrap_or_default(),
+        };
+        let new = edit(&old);
+        if new != old {
+            write_whole(&path, new.as_bytes())?;
+            self.touch();
+        }
+        Ok(())
+    }
+
+    pub fn memory(&self, key: &str) -> State {
+        let sql = "SELECT data FROM memory WHERE key = ?1";
+        one(&self.db(), sql, [key]).ok().flatten().unwrap_or_default()
+    }
+
+    pub fn save_memory(&self, key: &str, state: &State) -> Result<()> {
+        let sql = "INSERT INTO memory (key, data) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET data = ?2";
+        self.db().execute(sql, params![key, serde_json::to_string(state)?])?;
         Ok(())
     }
 
@@ -1124,6 +1179,9 @@ fn has_links(dir: &Path) -> Result<bool> {
 /// Папку могли прислать: чужая переписка не даёт агенту прав и не трогает посты других клиентов.
 fn distrust(chat: &mut Chat, known: &[String]) -> Result<()> {
     chat.foreign = chat.messages.len();
+    // Чужую переписку память не разбирает и чужие выписки не записывает.
+    (chat.noted, chat.said_at, chat.noted_at, chat.is_released, chat.learned) =
+        (chat.foreign, 0, 0, false, None);
     // Работу могли прервать: «не запоминай» из неё действует и после «Повторить».
     let users = chat.messages.iter().filter(|message| matches!(message, Message::User { .. })).count();
     chat.answered = chat.answered.min(users);
@@ -1303,6 +1361,28 @@ fn can_make(scene: &Scene, name: &str) -> bool {
             number(prefix).is_some_and(|n| (1..=slides).contains(&n) && name == format!("{prefix}{n}.jpg"))
         }),
     }
+}
+
+/// Размер и отпечаток содержимого: время изменения редактор может и сохранить.
+fn stamp(file: &Path) -> (u64, u64) {
+    let Ok(bytes) = fs::read(file) else { return (0, 0) };
+    let mut hasher = std::hash::DefaultHasher::new();
+    std::hash::Hasher::write(&mut hasher, &bytes);
+    (bytes.len() as u64, std::hash::Hasher::finish(&hasher))
+}
+
+fn is_untouched(dir: &Path, version: &Version) -> bool {
+    let is_ours = |entry: std::io::Result<fs::DirEntry>| {
+        let Ok(entry) = entry else { return false };
+        let name = entry.file_name();
+        if name == OWN || name == VERSION {
+            return true;
+        }
+        let at = version.files.iter().position(|file| name == file.as_str());
+        entry.file_type().is_ok_and(|kind| kind.is_file())
+            && at.and_then(|at| version.stamps.get(at)).is_some_and(|was| *was == stamp(&entry.path()))
+    };
+    is_real_dir(dir) && fs::read_dir(dir).is_ok_and(|mut entries| entries.all(is_ours))
 }
 
 fn sign(post_key: &str, version: &mut Version, build: &Path) -> Result<()> {

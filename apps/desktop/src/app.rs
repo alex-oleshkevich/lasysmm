@@ -22,7 +22,9 @@ use lasysmm_core::store::Store;
 use lasysmm_core::{media, render, search};
 
 use crate::about::AboutEdit;
+use crate::client_settings::Instructions;
 use crate::editor::Field;
+use crate::hand::Hand;
 use crate::hub::{Hub, edit_settings, hub};
 use crate::library::Library;
 use crate::player::PlayerView;
@@ -34,6 +36,8 @@ use crate::theme::{self, colors};
 use crate::timeline::{Pull, Track};
 use crate::ui;
 use crate::voice::{Target, Trouble, Voice};
+
+const DROP_FOLDER: &str = "Окно выбора папки не открылось. Перетащите папку мышью в это окно";
 
 actions!(lasysmm, [OpenSettings, NewChat, SendAll, Escape, TogglePlay, CloseSettings, Quit]);
 
@@ -64,6 +68,7 @@ pub enum Place {
     NewClient,
     About,
     Library,
+    ClientSettings,
     Chat(i64),
 }
 
@@ -77,6 +82,7 @@ pub enum Doomed {
 pub enum Menu {
     Clients,
     Versions,
+    About,
     /// Меню кадра карусели: версия, номер кадра и место клика.
     Slide(u32, usize, gpui::Point<gpui::Pixels>),
     Day,
@@ -126,6 +132,7 @@ pub struct Workspace {
     pub menu: Option<Menu>,
     pub field: Option<Field>,
     pub open_steps: HashSet<usize>,
+    pub open_groups: HashSet<String>,
     pub scroll: ScrollHandle,
     pub picture: Rc<Cell<Bounds<Pixels>>>,
     pub player: Option<Entity<PlayerView>>,
@@ -134,6 +141,7 @@ pub struct Workspace {
     pub pull: Option<Pull>,
     /// Открытый кадр карусели.
     pub slide: usize,
+    pub hand: Hand,
     pub notice: Option<String>,
     /// Почему окно не закрылось: видно на любом экране, в отличие от notice.
     pub close_warning: Option<String>,
@@ -149,6 +157,7 @@ pub struct Workspace {
     /// Что только что скачали: чат, версия и откуда, там это и видно.
     pub saved: Option<(i64, u32, Download)>,
     pub about_edit: Option<AboutEdit>,
+    pub instructions: Option<Instructions>,
     /// Клиент, заведённый под брошенный файл ещё до первого сообщения.
     pub adopted: Option<i64>,
     /// Какой по счёту новый клиент: файлы, приложенные к прежнему, в этот не попадут.
@@ -196,6 +205,7 @@ impl Workspace {
             cx.subscribe_in(&composer, window, |view, _, event, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => view.send(window, cx),
                 InputEvent::Blur => view.keep_text(cx),
+                InputEvent::Change => hub(cx).agents.watch().typed(),
                 _ => {}
             }),
             cx.observe_window_appearance(window, |_, window, cx| {
@@ -283,6 +293,7 @@ impl Workspace {
             menu: None,
             field: None,
             open_steps: HashSet::new(),
+            open_groups: HashSet::new(),
             scroll: ScrollHandle::new(),
             picture: Rc::default(),
             player: None,
@@ -290,6 +301,7 @@ impl Workspace {
             track_bounds: Rc::default(),
             pull: None,
             slide: 0,
+            hand: Hand::default(),
             notice: None,
             close_warning: None,
             voice: None,
@@ -300,6 +312,7 @@ impl Workspace {
             copied: None,
             saved: None,
             about_edit: None,
+            instructions: None,
             adopted: None,
             attempt: 0,
             importing: Vec::new(),
@@ -458,10 +471,12 @@ impl Workspace {
     ) -> bool {
         let mut is_saved = true;
         match place {
-            Place::New | Place::NewClient | Place::About | Place::Library if fresh == 0 => {
+            Place::New | Place::NewClient | Place::About | Place::Library | Place::ClientSettings
+                if fresh == 0 =>
+            {
                 edit(&mut self.fresh)
             }
-            Place::New | Place::NewClient | Place::About | Place::Library => {
+            Place::New | Place::NewClient | Place::About | Place::Library | Place::ClientSettings => {
                 let saved = hub(cx).store.edit_client(fresh, |client| {
                     edit(&mut client.draft);
                     Client { id: fresh, ..client.clone() }
@@ -506,10 +521,12 @@ impl Workspace {
         if self.keep_widths.take().is_some() {
             edit_settings(cx, |_| {});
         }
+        self.finish_writing(cx);
         self.save_field(cx);
         self.keep_text(cx);
         self.save_about(cx);
-        self.keep_release(cx)
+        let is_kept = self.keep_instructions(cx);
+        self.keep_release(cx) && is_kept
     }
 
     /// Правка не записалась — окно остаётся. Второй раз подряд закрывается и без неё: диск мог не вернуться.
@@ -520,6 +537,12 @@ impl Workspace {
             }
             self.close_warning =
                 Some("Не всё сохранилось. Закройте окно ещё раз, чтобы выйти без последней правки".into());
+        } else if self.hand.is_building() {
+            if std::mem::replace(&mut self.is_closing, true) {
+                return true;
+            }
+            self.close_warning =
+                Some("Кадр ещё собирается. Закройте окно ещё раз, чтобы выйти без последней правки".into());
         } else if self.warn_of_reading() {
             // Оплаченный текст пропал бы вместе с программой.
             self.close_warning =
@@ -538,13 +561,15 @@ impl Workspace {
         }
     }
 
-    /// Чужой чат закрывается вместе со сменой клиента.
-    pub fn open_client(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+    /// Чужой чат закрывается вместе со сменой клиента. `false` — не ушли: продолжать для него нельзя.
+    pub fn open_client(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.notice = None;
-        if self.keep_all(cx) {
-            self.pick_client(id, cx);
-            self.arrive(Place::New, window, cx);
+        if !self.keep_all(cx) {
+            return false;
         }
+        self.pick_client(id, cx);
+        self.arrive(Place::New, window, cx);
+        true
     }
 
     fn arrive(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
@@ -555,9 +580,12 @@ impl Workspace {
             self.drop_adopted(cx);
         }
         self.close_warning = None;
+        // Согласие закрыться без правки живёт не дольше предупреждения.
+        self.is_closing = false;
         self.deleting = None;
         self.copied = None;
         self.is_caption_open = false;
+        self.hand.let_go();
         self.place = place;
         self.tab = Tab::Work;
         self.menu = None;
@@ -568,11 +596,14 @@ impl Workspace {
         self.shown = None;
         self.under = None;
         self.open_steps.clear();
+        self.open_groups.clear();
         self.said = None;
         if let Some(client_id) = self.chat().map(|chat| chat.client_id) {
             self.pick_client(client_id, cx);
         }
         self.reload(window, cx);
+        self.instructions =
+            (place == Place::ClientSettings).then(|| self.instructions_field(window, cx)).flatten();
         let text = self.draft().text.clone();
         self.composer.update(cx, |input, cx| {
             input.set_value(text, window, cx);
@@ -602,10 +633,14 @@ impl Workspace {
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Поля сообщения здесь не видно: сочетание клавиш отправило бы забытый черновик.
-        if self.place == Place::Library {
+        if matches!(self.place, Place::Library | Place::ClientSettings) {
             return;
         }
         self.notice = None;
+        // Агент взял бы кадр без последней правки.
+        if !self.settle_hand(cx) {
+            return;
+        }
         self.save_field(cx);
         self.close_caption(cx);
         self.keep_release(cx);
@@ -698,6 +733,9 @@ impl Workspace {
     }
 
     pub fn retry(&mut self, cx: &mut Context<Self>) {
+        if !self.settle_hand(cx) {
+            return;
+        }
         let hub = hub(cx).clone();
         if let Place::Chat(id) = self.place
             && let Err(error) = hub.agents.start(id, &hub.settings)
@@ -721,6 +759,9 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if !self.settle_hand(cx) {
+            return;
+        }
         if let Err(error) = choose_idea(&hub(cx).store, id, message, index) {
             self.notice = Some(format!("Заход не открылся: {error}"));
         }
@@ -736,6 +777,9 @@ impl Workspace {
     ) {
         self.composer.update(cx, |input, cx| input.focus(window, cx));
         let Place::Chat(id) = self.place else { return };
+        if !self.settle_hand(cx) {
+            return;
+        }
         let hub = hub(cx).clone();
         let taken = hub.store.edit_chat(id, |chat| match chat.messages.get_mut(message) {
             Some(Message::References { items, chosen }) => {
@@ -753,7 +797,7 @@ impl Workspace {
             }
             let text = format!("Берём приём «{trick}»");
             let said = Message::User { text, marks: Vec::new(), version: None, files: Vec::new() };
-            if let Err(error) = hub.agents.send(id, said, &hub.settings) {
+            if let Err(error) = hub.agents.send_auto(id, said, &hub.settings) {
                 self.notice = Some(error.to_string());
             }
         }
@@ -803,7 +847,17 @@ impl Workspace {
         let text = if is_empty { title } else { format!("{typed} {title}") };
         self.composer.update(cx, |input, cx| input.set_value(text, window, cx));
         if is_empty {
+            let title = self.composer.read(cx).value().trim().to_string();
             self.send(window, cx);
+            // Тему придумала модель: это не слова человека.
+            if let Place::Chat(id) = self.place {
+                let _ = hub(cx).store.edit_chat(id, |chat| {
+                    let is_topic =
+                        |message: &&Message| matches!(message, Message::User { text, .. } if *text == title);
+                    let sent = chat.messages.iter().rev().find(is_topic).cloned();
+                    chat.auto.extend(sent);
+                });
+            }
         } else {
             self.keep_text(cx);
         }
@@ -823,8 +877,7 @@ impl Workspace {
     pub fn open_folder(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         match open_folder(&hub(cx).store, &folder) {
             Ok((id, is_new)) => {
-                self.open_client(id, window, cx);
-                if is_new {
+                if self.open_client(id, window, cx) && is_new {
                     self.go(Place::About, window, cx);
                 }
             }
@@ -852,16 +905,17 @@ impl Workspace {
     }
 
     pub fn ask_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pick_folder(window, cx, Self::choose_folder);
+        self.pick_folder(DROP_FOLDER, window, cx, Self::choose_folder);
     }
 
     pub fn ask_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pick_folder(window, cx, Self::open_folder);
+        self.pick_folder(DROP_FOLDER, window, cx, Self::open_folder);
     }
 
     /// Папку клиента перенесли: человек показывает новое место.
     pub fn ask_moved(&mut self, client_id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        self.pick_folder(window, cx, move |view, folder, _, cx| {
+        let otherwise = "Окно выбора папки не открылось. Верните папку клиента на прежнее место";
+        self.pick_folder(otherwise, window, cx, move |view, folder, _, cx| {
             view.notice = hub(cx)
                 .store
                 .move_folder(client_id, &folder)
@@ -873,6 +927,7 @@ impl Workspace {
 
     fn pick_folder(
         &mut self,
+        otherwise: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, PathBuf, &mut Window, &mut Context<Self>) + 'static,
@@ -890,7 +945,7 @@ impl Workspace {
                         then(view, folder, window, cx);
                     }
                 }),
-                Ok(Err(error)) => view.update(cx, |view, cx| view.no_dialog(&error, cx)),
+                Ok(Err(error)) => view.update(cx, |view, cx| view.no_dialog(&error, otherwise, cx)),
                 _ => Ok(()),
             };
         })
@@ -907,6 +962,10 @@ impl Workspace {
             } else {
                 self.open_folder(folder, window, cx)
             };
+        }
+        // На настройках клиента поля сообщения нет: файл остался бы в черновике незамеченным.
+        if self.place == Place::ClientSettings {
+            return;
         }
         let store = hub(cx).store.clone();
         let is_new = self.place == Place::NewClient || self.client.is_none();
@@ -998,19 +1057,32 @@ impl Workspace {
         cx.spawn_in(window, async move |view, cx| {
             let _ = match asked.await {
                 Ok(Ok(Some(paths))) => view.update_in(cx, |view, window, cx| view.attach(paths, window, cx)),
-                Ok(Err(error)) => view.update(cx, |view, cx| view.no_dialog(&error, cx)),
+                Ok(Err(error)) => view.update(cx, |view, cx| {
+                    let client = view.client.as_ref().filter(|_| view.place != Place::NewClient);
+                    let otherwise = if client.is_some_and(|client| !client.folder.is_dir()) {
+                        "Окно выбора файлов не открылось, и папки клиента нет на месте. Верните её, потом перетащите файлы мышью в это окно"
+                    } else {
+                        "Окно выбора файлов не открылось. Перетащите файлы мышью в это окно"
+                    };
+                    view.no_dialog(&error, otherwise, cx);
+                }),
                 _ => Ok(()),
             };
         })
         .detach();
     }
 
-    pub fn no_dialog(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
-        self.notice = Some(format!("Окно выбора файла не открылось: {error}"));
+    /// Причина от системы приходит по-английски: она идёт в журнал, человек видит, что сделать вместо окна.
+    pub fn no_dialog(&mut self, error: &anyhow::Error, otherwise: impl Into<String>, cx: &mut Context<Self>) {
+        tracing::warn!(error = format!("{error:#}"), "системное окно не открылось");
+        self.notice = Some(otherwise.into());
         cx.notify();
     }
 
     pub fn set_version(&mut self, n: u32, cx: &mut Context<Self>) {
+        if !self.settle_hand(cx) {
+            return;
+        }
         self.save_field(cx);
         if !self.keep_release(cx) {
             return;
@@ -1018,6 +1090,7 @@ impl Workspace {
         if let Place::Chat(id) = self.place {
             let _ = hub(cx).store.open_version(id, n);
         }
+        self.hand.let_go();
         self.menu = None;
         self.is_caption_open = false;
         cx.notify();
@@ -1043,7 +1116,8 @@ impl Workspace {
         if self.is_recording() {
             return self.cancel_voice(cx);
         }
-        if self.menu.take().is_none() && (self.field.take().is_some() || self.close_caption(cx)) {
+        if self.menu.take().is_none() && self.hand_dismiss(window, cx) {
+        } else if self.field.take().is_some() || self.close_caption(cx) {
             self.composer.update(cx, |input, cx| input.focus(window, cx));
         }
         cx.notify();
@@ -1383,16 +1457,7 @@ impl Workspace {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .flex_none()
-                            .pt(px(18.0))
-                            .px(px(24.0))
-                            .flex()
-                            .justify_end()
-                            .children(self.about_button(cx)),
-                    )
-                    .child(self.about_doc(4.0, cx))
+                    .child(self.about_doc(true, cx))
                     .into_any_element()
             } else {
                 self.editor(window, cx)
@@ -1412,6 +1477,7 @@ impl Workspace {
             Place::New | Place::NewClient => self.new_chat(cx),
             Place::About => self.about_page(cx),
             Place::Library => self.library_page(window, cx),
+            Place::ClientSettings => self.client_settings_page(cx),
             Place::Chat(_) => self.wide_chat(cx),
         };
         row.child(self.steady("side", c.side, side))
@@ -1452,6 +1518,7 @@ impl Render for Workspace {
             .id("workspace")
             .key_context("Workspace")
             .track_focus(&self.focus)
+            .map(|page| self.hand_keys(page, cx))
             .size_full()
             .flex()
             .flex_col()

@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures::future::join_all;
 use regex::Regex;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::{LOCATION, USER_AGENT};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
@@ -23,6 +24,9 @@ const MAX_PAGE_CHARS: usize = 40_000;
 const MAX_REDIRECTS: usize = 6;
 const MAX_LINKS: usize = 30;
 const TIMEOUT: Duration = Duration::from_secs(30);
+const OWN_NAME: &str = "lasysmm";
+const BROWSER: &str =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0 Safari/537.36";
 
 struct Hit {
     title: String,
@@ -214,6 +218,7 @@ fn hits(search: Search, wants_pictures: bool, answer: &Value) -> Vec<Hit> {
 pub struct Page {
     pub url: String,
     pub title: String,
+    pub description: String,
     pub text: String,
     pub pictures: Vec<String>,
     pub links: Vec<String>,
@@ -297,11 +302,24 @@ pub fn names_address(said: &str, address: &str) -> bool {
     target(address).is_some_and(|asked| named(said).any(|site| site == asked))
 }
 
+/// Профиль Instagram по имени: его агент открывает и без ссылки, дальше самого Instagram запрос не уйдёт.
+pub fn is_profile(address: &str) -> bool {
+    target(address).is_some_and(|(host, port, path, query)| {
+        let name = path.strip_prefix('/').unwrap_or_default();
+        host == "instagram.com"
+            && port.is_none()
+            && query.is_none()
+            && (1..=30).contains(&name.len())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+    })
+}
+
 async fn fetch(address: &str, max_bytes: usize) -> Result<(Url, String, Vec<u8>)> {
     let url = parse(address).context("такого адреса не бывает")?;
     if !is_allowed(&url) {
         bail!("такой адрес открывать нельзя");
     }
+    let was_instagram = is_instagram(&url);
     let http = Client::builder()
         .timeout(TIMEOUT)
         .no_proxy()
@@ -309,13 +327,27 @@ async fn fetch(address: &str, max_bytes: usize) -> Result<(Url, String, Vec<u8>)
         .redirect(Policy::custom(|attempt| {
             if attempt.previous().len() > MAX_REDIRECTS || !is_allowed(attempt.url()) {
                 attempt.error("перенаправление не туда")
+            } else if is_instagram(attempt.url()) && !attempt.previous().last().is_some_and(is_instagram) {
+                // Переход несёт прежнее имя, а в Instagram надо прийти под своим: спросим заново.
+                attempt.stop()
             } else {
                 attempt.follow()
             }
         }))
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0 Safari/537.36")
+        .user_agent(if was_instagram { OWN_NAME } else { BROWSER })
         .build()?;
-    let mut response = http.get(url).send().await.map_err(|_| anyhow!("страница не открылась"))?;
+    let failed = |_| anyhow!("страница не открылась");
+    let mut response = http.get(url).send().await.map_err(failed)?;
+    let next = response
+        .status()
+        .is_redirection()
+        .then(|| response.headers().get(LOCATION)?.to_str().ok())
+        .flatten()
+        .and_then(|to| response.url().join(to).ok())
+        .filter(|to| is_instagram(to) && is_allowed(to));
+    if let Some(next) = next {
+        response = http.get(next).header(USER_AGENT, OWN_NAME).send().await.map_err(failed)?;
+    }
     if !response.status().is_success() {
         bail!("страница ответила ошибкой {}", response.status().as_u16());
     }
@@ -334,6 +366,11 @@ async fn fetch(address: &str, max_bytes: usize) -> Result<(Url, String, Vec<u8>)
         bytes.extend_from_slice(&piece);
     }
     Ok((url, kind, bytes))
+}
+
+/// «Браузеру» без входа Instagram отдаёт пустую страницу, а назвавшейся программе — цифры и подпись.
+fn is_instagram(url: &Url) -> bool {
+    url.host_str().is_some_and(|host| host.trim_start_matches("www.") == "instagram.com")
 }
 
 fn is_allowed(url: &Url) -> bool {
@@ -424,6 +461,9 @@ struct Html {
     breaks: Regex,
     tag: Regex,
     title: Regex,
+    meta: Regex,
+    is_description: Regex,
+    content: Regex,
     picture: Regex,
     link: Regex,
     color: Regex,
@@ -439,6 +479,9 @@ static HTML: LazyLock<Html> = LazyLock::new(|| {
         breaks: regex(r"(?i)</?(p|div|br|li|h[1-6]|tr|section|article|header|footer|ul|ol|table)\b[^>]*>"),
         tag: regex(r"(?s)<[^>]*>"),
         title: regex(r"(?is)<title[^>]*>(.*?)</title>"),
+        meta: regex(r#"(?i)<meta\b(?:"[^"]*"|'[^']*'|[^>"'])*>"#),
+        is_description: regex(r#"(?i)\s(?:name|property)=["'](?:og:)?description["']"#),
+        content: regex(r#"(?i)\scontent=(?:"([^"]*)"|'([^']*)')"#),
         picture: regex(r#"(?i)(?:<meta[^>]+og:image["'][^>]+content=|<img[^>]+?src=)["']([^"']+)["']"#),
         link: regex(r#"(?i)<a\b[^>]*?\shref=["']([^"'#]+)"#),
         color: regex(r"#[0-9a-fA-F]{6}\b"),
@@ -451,7 +494,17 @@ fn page(url: &Url, html: &str) -> Page {
     let title = regex.title.captures(html).map(|found| plain(&found[1])).unwrap_or_default();
     let body = regex.hidden.replace_all(html, " ");
     let body = regex.breaks.replace_all(&body, "\n");
-    let text: String = plain(&body).chars().take(MAX_PAGE_CHARS).collect();
+    let description = regex
+        .meta
+        .find_iter(html)
+        .filter(|tag| regex.is_description.is_match(tag.as_str()))
+        .find_map(|tag| {
+            let found = regex.content.captures(tag.as_str())?;
+            found.get(1).or(found.get(2)).map(|content| plain(content.as_str()))
+        })
+        .unwrap_or_default();
+    let text = format!("{description}\n{}", plain(&body));
+    let text: String = text.trim().chars().take(MAX_PAGE_CHARS).collect();
     let addresses = |found: &Regex, count: usize| -> Vec<String> {
         let mut seen = HashSet::new();
         found
@@ -467,6 +520,7 @@ fn page(url: &Url, html: &str) -> Page {
     Page {
         url: url.to_string(),
         title,
+        description,
         text,
         pictures: addresses(&regex.picture, 20),
         links: addresses(&regex.link, 40),
@@ -593,6 +647,10 @@ mod tests {
         ] {
             assert!(!names_any_site(topic), "{topic}");
         }
+        assert!(is_profile("https://www.instagram.com/petlya.knits/"));
+        assert!(!is_profile("https://www.instagram.com/petlya/secret"));
+        assert!(!is_profile("https://www.instagram.com/petlya?q=secret"));
+        assert!(!is_profile("https://instagram.com.evil.example/petlya"));
         assert!(!names_site("Подарки к 14.02", "https://14.0.0.2/secret"));
         assert!(!names_site("Идея 16843009", "https://1.1.1.1/secret"));
     }
@@ -614,11 +672,11 @@ mod tests {
 
     #[test]
     fn a_page_becomes_text_pictures_and_colors() {
-        let html = r#"<title>Петля &amp; Ко</title><style>a{color:#B3272D;font-family:'Unbounded',serif}</style>
+        let html = r#"<title>Петля &amp; Ко</title><meta content="Вяжем &quot;дома&quot;" property="og:description"><style>a{color:#B3272D;font-family:'Unbounded',serif}</style>
             <script>var x = "<p>нет</p>"</script><h1>Шарфы</h1><p>от&nbsp;90 &#8364;</p><img src="/a.jpg"><a class="x" href="../about">О нас</a>"#;
         let page = page(&Url::parse("https://petlya.example/shop/").unwrap(), html);
         assert_eq!(page.title, "Петля & Ко");
-        assert_eq!(page.text, "Петля & Ко\nШарфы\nот 90 €\nО нас");
+        assert_eq!(page.text, "Вяжем \"дома\"\nПетля & Ко\nШарфы\nот 90 €\nО нас");
         assert_eq!(page.links, ["https://petlya.example/about"]);
         assert_eq!(page.pictures, ["https://petlya.example/a.jpg"]);
         assert_eq!((page.colors, page.fonts), (vec!["#b3272d".into()], vec!["Unbounded".into()]));
