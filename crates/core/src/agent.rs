@@ -16,8 +16,8 @@ use tokio::time::sleep;
 use crate::RUNTIME;
 use crate::llm::{Call, Llm, LlmError, Reply, audio_part, image_part};
 use crate::model::{
-    Chat, ChatKind, Client, Clip, Fix, Format, Idea, Mark, Message, Part, Reference, Scene, Status, Topic,
-    Version,
+    Chat, ChatKind, Client, Clip, Fix, Format, Idea, Line, Mark, Message, Part, Reference, Scene, Status,
+    Topic, Version,
 };
 use crate::release::Server;
 use crate::settings::{ImageKind, Settings};
@@ -93,7 +93,9 @@ pub fn open_folder(store: &Store, folder: &Path) -> Result<(i64, bool)> {
 /// Ход работы, который видит человек.
 #[derive(Clone, Debug)]
 pub struct Live {
-    pub lines: Vec<String>,
+    /// Номер работы: по нему окно отличает её строки от прошлых.
+    pub run: u64,
+    pub lines: Vec<Line>,
     pub now: String,
     pub since: Instant,
 }
@@ -158,7 +160,8 @@ impl Agents {
             }
             let mut runs = self.runs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             *runs += 1;
-            let live = Live { lines: Vec::new(), now: "Думаю".into(), since: Instant::now() };
+            let live =
+                Live { run: *runs, lines: Vec::new(), now: "Думаю".into(), since: Instant::now() };
             running.insert(chat_id, Running { live, updated: Vec::new(), abort: None, run: *runs });
             *runs
         };
@@ -490,12 +493,24 @@ fn is_silent(chat: &Chat, read: usize) -> bool {
         })
 }
 
-fn tools_for(kind: ChatKind, silent: bool) -> Vec<Value> {
-    match kind {
+fn tools_for(kind: ChatKind, silent: bool, publishes: bool) -> Vec<Value> {
+    let mut tools = match kind {
         ChatKind::About => prompt::recon_tools(),
         ChatKind::Post if silent => prompt::silent_tools(),
         ChatKind::Post => prompt::post_tools(),
+    };
+    // Без сервера публикации инструменту неоткуда взять посты.
+    if !publishes {
+        tools.retain(|tool| tool["function"]["name"] != "insta");
     }
+    tools
+}
+
+/// Из прочитанного профиля знакомы только его адрес и картинки: на него ссылаются, с него берут аватар.
+fn profile_addresses(page: &str) -> String {
+    let own = page.lines().next().unwrap_or_default();
+    let pictures = page.split_once("\nКартинки:\n").and_then(|(_, rest)| rest.split_once("\nСсылки:"));
+    format!("{own}\n{}", pictures.map_or("", |(pictures, _)| pictures))
 }
 
 fn is_offered(tools: &[Value], name: &str) -> bool {
@@ -573,7 +588,7 @@ fn take_consent(chat: &mut Chat, question: &str) -> bool {
     is_given
 }
 
-fn push_steps(chat: &mut Chat, lines: Vec<String>) {
+fn push_steps(chat: &mut Chat, lines: Vec<Line>) {
     if !lines.is_empty() {
         chat.messages.push(Message::Steps { lines });
     }
@@ -641,6 +656,26 @@ impl Work {
             live.now = now.into();
             live.since = Instant::now();
         });
+    }
+
+    /// Сделанное остаётся в чате строкой: следующее действие её не затирает.
+    fn did(&self, (doing, done): (String, String), result: &Result<Done, Failed>) {
+        let line = match result {
+            // Это вопрос человеку: заказа ещё не было.
+            Ok(Done::Over(say)) if texts::is_paid_question(say) => return,
+            // Параллельные сборки получают разные номера: пишем тот, что вышел.
+            Ok(Done::Built(n, _)) => {
+                Line::Did { did: format!("Собрал версию {n}"), failed: false }
+            }
+            Ok(Done::Reused(ready, _)) => Line::Did { did: (*ready).into(), failed: false },
+            Ok(_) => Line::Did { did: done, failed: false },
+            Err(_) => {
+                // Номер есть только в «Собираю версию N», а несобранной версии он не достался.
+                let doing = doing.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end();
+                Line::Did { did: format!("{doing} — не вышло"), failed: true }
+            }
+        };
+        self.edit_live(|live| live.lines.push(line));
     }
 
     fn show(&self, message: Message) {
@@ -757,7 +792,7 @@ impl Work {
         self.read.store(from_person(&chat).count(), Ordering::Relaxed);
         *media::lock(&self.base) = base(&chat);
         let mut silent = is_silent(&chat, self.read.load(Ordering::Relaxed));
-        let mut tools = tools_for(chat.kind, silent);
+        let mut tools = tools_for(chat.kind, silent, self.settings.publishes);
 
         for _ in 0..MAX_STEPS {
             let reply = self.ask(&llm, &messages, &tools).await?;
@@ -776,7 +811,7 @@ impl Work {
             let asked_with = tools.clone();
             if silent {
                 silent = is_silent(&self.store.chat(self.chat_id)?, self.read.load(Ordering::Relaxed));
-                tools = tools_for(chat.kind, silent);
+                tools = tools_for(chat.kind, silent, self.settings.publishes);
             }
             if reply.calls.is_empty() {
                 if !is_asked {
@@ -789,18 +824,43 @@ impl Work {
                 continue;
             }
             if !text.is_empty() {
-                self.edit_live(|live| live.lines.push(text.clone()));
+                self.edit_live(|live| live.lines.push(Line::Said(text.clone())));
             }
             messages.push(assistant(&text, &reply.calls));
-            self.now(&label(&reply.calls, self.store.next_version(self.chat_id)?));
-
+            let next_version = self.store.next_version(self.chat_id)?;
             let offered = &asked_with;
-            let results = join_all(reply.calls.iter().map(|call| async move {
-                // Модель может позвать и то, чего ей не давали.
+            // Модель может позвать и то, чего ей не давали: такой вызов в чат не пишем.
+            let labels: Vec<_> = reply
+                .calls
+                .iter()
+                .map(|call| {
+                    let is_many = reply.calls.iter().filter(|other| other.name == call.name).count() > 1;
+                    label(&call.name, next_version, is_many).filter(|_| is_offered(offered, &call.name))
+                })
+                .collect();
+            let running: Vec<_> =
+                labels.iter().map(|label| label.as_ref().map(|(doing, _)| doing.clone())).collect();
+            self.now(running.iter().flatten().next().map_or("Думаю", String::as_str));
+            let running = &Mutex::new(running);
+
+            let calls = reply.calls.iter().zip(labels).enumerate();
+            let results = join_all(calls.map(|(i, (call, label))| async move {
                 if !is_offered(offered, &call.name) {
                     return Err(Failed::Tool(anyhow!("инструмент {} сейчас недоступен", call.name)));
                 }
-                self.call(call).await
+                let result = self.call(call).await;
+                if let Some(label) = label {
+                    self.did(label, &result);
+                    let next = {
+                        let mut running = running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        running[i] = None;
+                        running.iter().flatten().next().cloned()
+                    };
+                    if let Some(next) = next {
+                        self.edit_live(|live| live.now = next);
+                    }
+                }
+                result
             }))
             .await;
             let mut pictures = Vec::new();
@@ -808,8 +868,12 @@ impl Work {
                 // В ошибках и прочих ответах бывает текст самой модели: он не делает адрес знакомым.
                 let is_source = result.is_ok()
                     && matches!(call.name.as_str(), "find_references" | "insta" | "read_page" | "read_file");
+                let result = result.map(|done| match done {
+                    Done::Reused(_, done) => *done,
+                    done => done,
+                });
                 let content = match result {
-                    Ok(Done::Text(text)) => text,
+                    Ok(Done::Text(text) | Done::Built(_, text)) => text,
                     Ok(Done::Found(found)) => {
                         self.learn(&found.links.join("\n"))?;
                         found.text
@@ -828,12 +892,23 @@ impl Work {
                         return Ok(say);
                     }
                     Err(Failed::Tool(error)) => format!("Не вышло: {error:#}"),
+                    Ok(Done::Reused(..)) => unreachable!("развёрнут выше"),
                     Err(Failed::Llm(error)) => return Err(error.into()),
                 };
-                // Страница могла повторить адрес, который модель сама вписала в ссылку.
-                if is_source
-                    && (call.name != "read_page" || self.is_given(&arguments::<ReadPage>(call)?.url)?)
-                {
+                if is_source && call.name == "read_page" {
+                    let url = arguments::<ReadPage>(call)?.url;
+                    // Профиль открыт и по имени от модели, поэтому ссылкам с него веры нет.
+                    // Короткая ссылка тоже может привести в профиль: смотрим и на то, куда пришли.
+                    let arrived = content.lines().next().unwrap_or_default().trim_start_matches("Адрес: ");
+                    let is_profile =
+                        |address: &str| search::is_profile(address.split('?').next().unwrap_or(""));
+                    if is_profile(&url) || is_profile(arrived) {
+                        self.learn(&profile_addresses(&content))?;
+                    } else if self.is_given(&url)? {
+                        // Страница могла повторить адрес, который модель сама вписала в ссылку.
+                        self.learn(&content)?;
+                    }
+                } else if is_source {
                     self.learn(&content)?;
                 }
                 messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": content }));
@@ -842,9 +917,7 @@ impl Work {
                 messages.push(json!({ "role": "user", "content": pictures }));
             }
             messages.extend(news);
-            if reply.calls.iter().any(|call| call.name != "open_skill") {
-                self.now("Думаю");
-            }
+            self.now("Думаю");
         }
         Err(anyhow!("слишком много шагов, остановился").into())
     }
@@ -865,7 +938,7 @@ impl Work {
     /// Чужая страница может уговорить модель собрать адрес с данными клиента внутри и так их унести.
     /// Поэтому словам самой модели тут веры нет, а в документ она новых адресов внести не может.
     fn check_address(&self, address: &str) -> Result<()> {
-        if self.is_said(|text| search::names_site(text, address))? {
+        if search::is_profile(address) || self.is_said(|text| search::names_site(text, address))? {
             return Ok(());
         }
         self.check_given(address)
@@ -1616,7 +1689,9 @@ impl Work {
         let prompt = format!("{}. Instrumental, steady {} BPM from the first beat.", asked.prompt, asked.bpm);
         let client_id = self.client_id()?;
         let order = format!(", bpm {}: {}", asked.bpm, asked.prompt);
-        let name = match self.made_before("музыка", &order)? {
+        let ready = self.made_before("музыка", &order)?;
+        let is_ready = ready.is_some();
+        let name = match ready {
             Some(name) => name,
             None => {
                 let Some(sound) = self.paid(texts::MUSIC_QUESTION, llm.music(&prompt)).await? else {
@@ -1633,11 +1708,12 @@ impl Work {
         let path = self.store.file(client_id, &name)?;
         let info = spawn_blocking(move || media::probe(&path)).await.map_err(anyhow::Error::from)?;
         let length = info.context("сервис прислал не звук")?.duration_ms;
-        Ok(Done::Text(format!(
+        let done = Done::Text(format!(
             "Готово, файл «{name}», {} с. Короткая музыка в ролике повторится сама. Теперь build с music и bpm {}.",
             length / 1000,
             asked.bpm
-        )))
+        ));
+        Ok(if is_ready { Done::Reused("Взял готовую музыку", Box::new(done)) } else { done })
     }
 
     async fn find_references(&self, query: &str) -> Result<Done, Failed> {
@@ -1739,7 +1815,7 @@ impl Work {
         self.show(Message::Version { n, note: asked.note });
         let kept =
             if is_kept { " Его правка текста осталась на месте." } else { "" };
-        Ok(Done::Text(format!("Версия {n} собрана, человек её видит.{kept}")))
+        Ok(Done::Built(n, format!("Версия {n} собрана, человек её видит.{kept}")))
     }
 
     fn rename(&self, title: &str) -> Result<()> {
@@ -1764,7 +1840,8 @@ impl Work {
         let order = format!(": {} {:?}", asked.prompt, asked.references);
         if let Some(name) = self.made_before("картинка", &order)? {
             let seen = self.pictures(client_id, std::slice::from_ref(&name)).await?;
-            return Ok(Done::Look(format!("Уже готово, файл «{name}»."), seen));
+            let ready = Done::Look(format!("Уже готово, файл «{name}»."), seen);
+            return Ok(Done::Reused("Взял готовую картинку", Box::new(ready)));
         }
         let paths = asked
             .references
@@ -1837,7 +1914,9 @@ impl Work {
         let client_id = self.client_id()?;
         let image = asked.image.as_deref().unwrap_or("нет");
         let order = format!(", seconds {}, image {image}, prompt: {}", asked.seconds, asked.prompt);
-        let name = match self.made_before("видео", &order)? {
+        let ready = self.made_before("видео", &order)?;
+        let is_ready = ready.is_some();
+        let name = match ready {
             Some(name) => name,
             None => {
                 let id = match find_made(&self.store.chat(self.chat_id)?.made, ORDERED, &order) {
@@ -1877,10 +1956,11 @@ impl Work {
         if seen.is_empty() {
             return Err(anyhow!("файл «{name}» пришёл, но не открывается как видео").into());
         }
-        Ok(Done::Look(
+        let done = Done::Look(
             format!("Готово, файл «{name}». Кадры ниже, проверь. Теперь build с ним в clips."),
             seen,
-        ))
+        );
+        Ok(if is_ready { Done::Reused("Взял готовое видео", Box::new(done)) } else { done })
     }
 }
 
@@ -1981,6 +2061,10 @@ fn clip_frames(video: &Path, length: u64, marks: &[Mark]) -> (Vec<Vec<u8>>, Stri
 
 enum Done {
     Text(String),
+    /// Номер собранной версии и ответ модели.
+    Built(u32, String),
+    /// Оплаченное раньше: что написать в чате и обычный ответ модели.
+    Reused(&'static str, Box<Done>),
     Found(search::Found),
     Look(String, Vec<Value>),
     /// Последнее слово сказано, модель больше не нужна.
@@ -2206,27 +2290,35 @@ pub(crate) fn assistant(text: &str, calls: &[Call]) -> Value {
     json!({ "role": "assistant", "content": text, "tool_calls": calls })
 }
 
-fn label(calls: &[Call], next_version: u32) -> String {
-    match calls.first().map(|call| call.name.as_str()) {
-        Some("ideas") => "Собираю три захода".into(),
-        Some("build") => format!("Собираю версию {next_version}"),
-        Some("make_image") if calls.len() > 1 => "Рисую картинки".into(),
-        Some("make_image") => "Рисую картинку".into(),
-        Some("make_video") => "Снимаю видео, это несколько минут".into(),
-        Some("look") => "Смотрю материалы".into(),
-        Some("list_files") => "Смотрю папку".into(),
-        Some("read_file") => "Читаю файл".into(),
-        Some("open_skill") => "Вспоминаю приёмы".into(),
-        Some("listen") => "Слушаю речь".into(),
-        Some("compose") => "Сочиняю музыку".into(),
-        Some("find_references") => "Ищу референсы".into(),
-        Some("search") => "Ищу в сети".into(),
-        Some("insta") => "Смотрю посты в Инстаграме".into(),
-        Some("read_page") => "Читаю страницу".into(),
-        Some("save_picture") => "Сохраняю снимок".into(),
-        Some("about" | "set_client" | "remember") => "Записываю".into(),
-        _ => "Думаю".into(),
-    }
+/// Что пишем, пока инструмент работает, и что остаётся после.
+fn label(name: &str, next_version: u32, is_many: bool) -> Option<(String, String)> {
+    let (doing, done) = match name {
+        "ideas" => ("Собираю три захода", "Собрал три захода"),
+        "build" => {
+            return Some((format!("Собираю версию {next_version}"), format!("Собрал версию {next_version}")));
+        }
+        "make_image" if is_many => ("Рисую картинки", "Нарисовал картинку"),
+        "make_image" => ("Рисую картинку", "Нарисовал картинку"),
+        "make_video" => ("Снимаю видео, это несколько минут", "Снял видео"),
+        "look" => ("Смотрю материалы", "Посмотрел материалы"),
+        "list_files" => ("Смотрю папку", "Посмотрел папку"),
+        "read_file" => ("Читаю файл", "Прочитал файл"),
+        "open_skill" => ("Вспоминаю приёмы", "Вспомнил приёмы"),
+        "listen" => ("Слушаю речь", "Послушал речь"),
+        "compose" => ("Сочиняю музыку", "Сочинил музыку"),
+        "find_references" => ("Ищу референсы", "Поискал референсы"),
+        "search" => ("Ищу в сети", "Поискал в сети"),
+        "insta" => ("Смотрю посты в Инстаграме", "Посмотрел посты в Инстаграме"),
+        "read_page" => ("Читаю страницу", "Прочитал страницу"),
+        "save_picture" => ("Сохраняю снимок", "Сохранил снимок"),
+        "about" => ("Записываю в «О клиенте»", "Записал в «О клиенте»"),
+        "set_client" => ("Записываю клиента", "Записал клиента"),
+        "remember" => ("Запоминаю", "Запомнил"),
+        "references" => ("Отбираю референсы", "Показал референсы"),
+        "release" => ("Готовлю выпуск", "Подготовил выпуск"),
+        _ => return None,
+    };
+    Some((doing.into(), done.into()))
 }
 
 #[cfg(test)]
@@ -2371,9 +2463,9 @@ mod tests {
         let recon = Chat { messages: vec![said("")], kind: ChatKind::About, ..Chat::default() };
         assert!(!is_silent(&recon, 1));
         for name in ["ideas", "build", "make_image", "make_video", "compose"] {
-            assert!(!is_offered(&tools_for(ChatKind::Post, true), name), "{name}");
-            assert!(!is_offered(&tools_for(ChatKind::About, false), name), "{name}");
-            assert!(is_offered(&tools_for(ChatKind::Post, false), name), "{name}");
+            assert!(!is_offered(&tools_for(ChatKind::Post, true, false), name), "{name}");
+            assert!(!is_offered(&tools_for(ChatKind::About, false, false), name), "{name}");
+            assert!(is_offered(&tools_for(ChatKind::Post, false, false), name), "{name}");
         }
     }
 
@@ -2569,7 +2661,7 @@ mod tests {
         let chat = new_chat(&root);
         let work = work(&root, chat, &Settings::default());
         let finish = |text: &str| {
-            let live = Live { lines: Vec::new(), now: String::new(), since: Instant::now() };
+            let live = Live { run: 1, lines: Vec::new(), now: String::new(), since: Instant::now() };
             let running = Running { live, updated: Vec::new(), abort: None, run: 1 };
             work.agents.running().insert(chat, running);
             work.read.store(from_person(&work.store.chat(chat).unwrap()).count(), Ordering::Relaxed);

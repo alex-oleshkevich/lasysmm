@@ -273,6 +273,18 @@ pub struct Mark {
     pub text: String,
 }
 
+/// Строка хода работы: слова агента или сделанное приложением.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Line {
+    Said(String),
+    Did {
+        did: String,
+        #[serde(default)]
+        failed: bool,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Message {
@@ -297,7 +309,7 @@ pub enum Message {
         text: String,
     },
     Steps {
-        lines: Vec<String>,
+        lines: Vec<Line>,
     },
     Ideas {
         ideas: Vec<Idea>,
@@ -605,6 +617,16 @@ pub struct Layer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steps_saved_as_plain_text_still_open() {
+        let saved = r#"["Нашёл шарф",{"did":"Поискал в сети"}]"#;
+        let lines: Vec<Line> = serde_json::from_str(saved).unwrap();
+        assert_eq!(
+            lines,
+            [Line::Said("Нашёл шарф".into()), Line::Did { did: "Поискал в сети".into(), failed: false }]
+        );
+    }
 
     #[test]
     fn edits_in_a_row_are_one_note_until_the_agent_may_have_read_it() {
