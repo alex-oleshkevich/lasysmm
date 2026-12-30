@@ -659,7 +659,7 @@ impl Workspace {
                     .items_center()
                     .gap(px(9.0))
                     .child(ui::spinner(16.0, cx))
-                    .child(ui::text(now)),
+                    .child(ui::text(now).named("live-now")),
             )
             .into_any_element()
     }

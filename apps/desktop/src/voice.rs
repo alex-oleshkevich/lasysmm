@@ -386,7 +386,9 @@ impl Workspace {
                 let time = clock(since.elapsed().as_millis() as u64);
                 let is_reading = !queue.is_empty();
                 row.when(is_reading, |row| row.child(waiting()))
-                    .child(div().text_size(px(13.0)).text_color(c.bad).child(ui::text(time)))
+                    .child(
+                        div().text_size(px(13.0)).text_color(c.bad).child(ui::text(time).named("voice-time")),
+                    )
                     .child(
                         ui::icon_button("cancel-voice", "close", "Отменить запись", cx)
                             .on_click(cx.listener(|view, _, _, cx| view.cancel_voice(cx))),

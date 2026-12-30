@@ -1144,7 +1144,7 @@ impl Render for SettingsView {
                     .map(|error| div().px(px(28.0)).pt(px(14.0)).text_color(c.bad).child(ui::text(error))),
             )
             .child(body)
-            .child(ui::selection_guard())
+            .child(ui::selection_guard(&self.focus))
             .into_any_element()
     }
 }

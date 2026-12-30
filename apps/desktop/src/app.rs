@@ -1559,6 +1559,6 @@ impl Render for Workspace {
                     .child(ui::text(warning))
             }))
             .child(body)
-            .child(ui::selection_guard())
+            .child(ui::selection_guard(&self.focus))
     }
 }

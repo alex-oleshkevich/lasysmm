@@ -7,11 +7,11 @@ use std::time::{Duration, SystemTime};
 
 use gpui::{Animation, AnimationElement, AnimationExt, accesskit::Role};
 use gpui::{
-    App, Asset, Bounds, ClipboardItem, Div, Element, ElementId, FontWeight, GlobalElementId, HighlightStyle,
-    Hitbox, HitboxBehavior, Hsla, ImageCacheError, ImageSource, ImgResourceLoader, InspectorElementId,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
-    RenderImage, SharedString, Stateful, StyledText, Subscription, Svg, TimedTransformation, Transformation,
-    Window, canvas, deferred, div, ease_out_quint, fill, img, point, prelude::*, px, svg,
+    App, Asset, Bounds, ClipboardItem, Div, Element, ElementId, FocusHandle, FontWeight, GlobalElementId,
+    HighlightStyle, Hitbox, HitboxBehavior, Hsla, ImageCacheError, ImageSource, ImgResourceLoader,
+    InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    Pixels, Point, RenderImage, SharedString, Stateful, StyledText, Subscription, Svg, TimedTransformation,
+    Transformation, Window, canvas, deferred, div, ease_out_quint, fill, img, point, prelude::*, px, svg,
 };
 use gpui_base::{TextSelection, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun};
 use gpui_component::ActiveTheme;
@@ -63,6 +63,12 @@ pub struct Selected {
 }
 
 impl Words {
+    /// Для надписи, которая меняется на глазах: с новым текстом выделение не сбросится.
+    pub fn named(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = id.into();
+        self
+    }
+
     pub fn highlights(mut self, ranges: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>) -> Self {
         self.styled = self.styled.with_highlights(ranges);
         self
@@ -187,11 +193,15 @@ thread_local! {
         const { Cell::new((Point { x: Pixels::ZERO, y: Pixels::ZERO }, 0.0, false)) };
 }
 
+fn is_typing(window: &Window) -> bool {
+    window.context_stack().iter().any(|context| context.contains("Input"))
+}
+
 /// Библиотека копирует выделенное без пробелов по краям, здесь — ровно то, что выделили.
 ///
 /// Вешается через `capture_action`: иначе ответ агента скопирует себя раньше.
 pub fn copy_selected(_: &Copy, window: &mut Window, cx: &mut App) {
-    if window.context_stack().iter().any(|context| context.contains("Input")) {
+    if is_typing(window) {
         return;
     }
     let text = TextSelection::selected_text(window, cx);
@@ -207,10 +217,12 @@ pub fn copy_selected(_: &Copy, window: &mut Window, cx: &mut App) {
 /// GPUI считает нажатием и протяжку, начатую и законченную на одной кнопке: выделение её текста нажало бы её.
 ///
 /// Рисуется последним в окне, поэтому узнаёт об отпускании мыши раньше кнопок.
-pub fn selection_guard() -> impl IntoElement {
+/// `page` забирает фокус у поля ввода, иначе Ctrl+C скопировал бы текст поля, а не выделенную надпись.
+pub fn selection_guard(page: &FocusHandle) -> impl IntoElement {
+    let page = page.clone();
     let guard = canvas(
         |_, _, _| {},
-        |_, _, window, _| {
+        move |_, _, window, _| {
             window.on_mouse_event(|event: &MouseDownEvent, phase, _, _| {
                 if phase.capture() {
                     PRESSED.set((event.position, 0.0, false));
@@ -223,7 +235,7 @@ pub fn selection_guard() -> impl IntoElement {
                     PRESSED.set((from, far, selected || TextSelection::has_selection(window, cx)));
                 }
             });
-            window.on_mouse_event(|event: &MouseUpEvent, phase, window, cx| {
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                 if !phase.bubble() || event.button != MouseButton::Left || cx.has_active_drag() {
                     return;
                 }
@@ -238,6 +250,9 @@ pub fn selection_guard() -> impl IntoElement {
                 {
                     // Рука дрогнула на кнопке: это нажатие, а не выделение буквы.
                     TextSelection::clear(window, cx);
+                }
+                if is_typing(window) && !TextSelection::selected_text(window, cx).is_empty() {
+                    window.focus(&page, cx);
                 }
             });
         },

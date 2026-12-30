@@ -807,7 +807,7 @@ impl Workspace {
                     toggled.update(cx, |player, cx| player.toggle(window, cx));
                 }),
             ))
-            .child(ui::text(format!("{} / {}", clock(at), clock(length))))
+            .child(ui::text(format!("{} / {}", clock(at), clock(length))).named("play-time"))
     }
 }
 
