@@ -317,13 +317,16 @@ impl Workspace {
         match place {
             Place::New | Place::NewClient | Place::About if fresh == 0 => edit(&mut self.fresh),
             Place::New | Place::NewClient | Place::About => {
-                let store = &hub(cx).store;
-                if let Err(error) = store.edit_client(fresh, |client| edit(&mut client.draft)) {
-                    self.notice = Some(format!("Черновик не сохранился: {error}"));
-                }
-                if let Ok(saved) = store.client(fresh) {
-                    let known = self.clients.iter_mut().chain(&mut self.client);
-                    known.filter(|client| client.id == fresh).for_each(|client| *client = saved.clone());
+                let saved = hub(cx).store.edit_client(fresh, |client| {
+                    edit(&mut client.draft);
+                    Client { id: fresh, ..client.clone() }
+                });
+                match saved {
+                    Ok(saved) => {
+                        let known = self.clients.iter_mut().chain(&mut self.client);
+                        known.filter(|client| client.id == fresh).for_each(|client| *client = saved.clone());
+                    }
+                    Err(error) => self.notice = Some(format!("Черновик не сохранился: {error}")),
                 }
             }
             Place::Chat(id) => {
