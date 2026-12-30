@@ -323,7 +323,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child((place + 1).to_string())
+                .child(ui::text((place + 1).to_string()))
         });
         let ring = div()
             .absolute()

@@ -1103,7 +1103,7 @@ fn copy_as(files: &[std::path::PathBuf], first: &std::path::Path) -> std::io::Re
 fn text_field(label: &'static str, input: &Entity<TextareaState>, is_elsewhere: bool, cx: &App) -> Div {
     let field = div().child(div().text_size(px(12.0)).text_color(colors(cx).dim).child(ui::text(label)));
     if is_elsewhere {
-        return field.child(div().py(px(8.0)).child(ui::text(input.read(cx).value())));
+        return field.child(div().id(label).py(px(8.0)).child(ui::text(input.read(cx).value())));
     }
     field.child(
         Textarea::new(input)

@@ -1521,7 +1521,7 @@ impl Render for Workspace {
             .id("workspace")
             .key_context("Workspace")
             .track_focus(&self.focus)
-            .on_action(ui::copy_selected)
+            .capture_action(ui::copy_selected)
             .map(|page| self.hand_keys(page, cx))
             .size_full()
             .flex()

@@ -237,8 +237,12 @@ impl SettingsView {
             .font_weight(FontWeight::SEMIBOLD)
             .map(|mark| match (is_done, is_now) {
                 (true, _) => mark.bg(c.track).child(ui::icon("check", 16.0, c.ok)),
-                (_, true) => mark.bg(c.ink).text_color(c.paper).child(number.to_string()),
-                _ => mark.border_1().border_color(c.border).text_color(c.dim).child(number.to_string()),
+                (_, true) => mark.bg(c.ink).text_color(c.paper).child(ui::text(number.to_string())),
+                _ => mark
+                    .border_1()
+                    .border_color(c.border)
+                    .text_color(c.dim)
+                    .child(ui::text(number.to_string())),
             });
         let can_pay = step == Step::Service && is_done && is_openrouter;
         div().flex().gap(px(14.0)).child(mark).child(

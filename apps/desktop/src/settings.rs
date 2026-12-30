@@ -1106,7 +1106,7 @@ impl Render for SettingsView {
         };
         div()
             .track_focus(&self.focus)
-            .on_action(ui::copy_selected)
+            .capture_action(ui::copy_selected)
             .on_action(cx.listener(Self::close_models))
             .on_action(cx.listener(|view, _: &CloseSettings, window, cx| {
                 view.save_search_key(window, cx);

@@ -182,19 +182,26 @@ fn selected_parts(
 }
 
 thread_local! {
-    /// Где нажали и как далеко оттуда уходила мышь.
-    static PRESSED: Cell<(Point<Pixels>, f64)> =
-        const { Cell::new((Point { x: Pixels::ZERO, y: Pixels::ZERO }, 0.0)) };
+    /// Где нажали, как далеко оттуда уходила мышь и выделяла ли она при этом текст.
+    static PRESSED: Cell<(Point<Pixels>, f64, bool)> =
+        const { Cell::new((Point { x: Pixels::ZERO, y: Pixels::ZERO }, 0.0, false)) };
 }
 
-/// Окно из gpui-base копирует выделенное без пробелов по краям, здесь — ровно то, что выделили.
+/// Библиотека копирует выделенное без пробелов по краям, здесь — ровно то, что выделили.
+///
+/// Вешается через `capture_action`: иначе ответ агента скопирует себя раньше.
 pub fn copy_selected(_: &Copy, window: &mut Window, cx: &mut App) {
-    let text = TextSelection::selected_text(window, cx);
-    if text.is_empty() {
-        cx.propagate();
+    if window.context_stack().iter().any(|context| context.contains("Input")) {
         return;
     }
-    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    let text = TextSelection::selected_text(window, cx);
+    // Абзац ответа добавляет в конец перевод строки, которого никто не выделял.
+    let text = text.trim_matches('\n');
+    if text.is_empty() {
+        return;
+    }
+    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+    cx.stop_propagation();
 }
 
 /// GPUI считает нажатием и протяжку, начатую и законченную на одной кнопке: выделение её текста нажало бы её.
@@ -206,22 +213,23 @@ pub fn selection_guard() -> impl IntoElement {
         |_, _, window, _| {
             window.on_mouse_event(|event: &MouseDownEvent, phase, _, _| {
                 if phase.capture() {
-                    PRESSED.set((event.position, 0.0));
+                    PRESSED.set((event.position, 0.0, false));
                 }
             });
-            window.on_mouse_event(|event: &MouseMoveEvent, phase, _, _| {
-                if phase.capture() {
-                    let (from, far) = PRESSED.get();
-                    PRESSED.set((from, far.max((event.position - from).magnitude())));
+            window.on_mouse_event(|event: &MouseMoveEvent, phase, window, cx| {
+                if phase.capture() && event.pressed_button == Some(MouseButton::Left) {
+                    let (from, far, selected) = PRESSED.get();
+                    let far = far.max((event.position - from).magnitude());
+                    PRESSED.set((from, far, selected || TextSelection::has_selection(window, cx)));
                 }
             });
             window.on_mouse_event(|event: &MouseUpEvent, phase, window, cx| {
                 if !phase.bubble() || event.button != MouseButton::Left || cx.has_active_drag() {
                     return;
                 }
-                let (from, far) = PRESSED.get();
+                let (from, far, selected) = PRESSED.get();
                 let moved = far.max((event.position - from).magnitude());
-                if moved > 4.0 && TextSelection::has_selection(window, cx) {
+                if moved > 4.0 && (selected || TextSelection::has_selection(window, cx)) {
                     cx.stop_propagation();
                 } else if moved > 0.0
                     && event.click_count == 1
