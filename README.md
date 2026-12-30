@@ -59,6 +59,11 @@ docker run -d --restart unless-stopped -p 8080:8080 -v lasysmm:/data \
 
 Порт 8080 отдаёт обычный http, https ставит ваш прокси, например Caddy.
 
+## Чужие тексты
+
+Скиллы агента в `crates/core/skills` взяты из открытых репозиториев и сокращены. `image` и `video` написал
+[Serge Shima](https://github.com/smixs/visual-skills), лицензия CC BY 4.0. Источник и лицензия каждого лежат рядом с ним.
+
 ## Проверки
 
 Как собирать, запускать окно в песочнице с поддельными сервисами и что важно не сломать — в [AGENTS.md](AGENTS.md)

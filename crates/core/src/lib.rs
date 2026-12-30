@@ -13,6 +13,7 @@ pub mod release;
 pub mod render;
 pub mod search;
 pub mod settings;
+pub mod skills;
 pub mod store;
 pub mod texts;
 

@@ -17,6 +17,7 @@ rm -rf "$app" dist/lasysmm.dmg
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist/lasysmm.iconset
 cp target/release/lasysmm "$FFMPEG_DIR/ffmpeg" "$FFMPEG_DIR/ffprobe" "$app/Contents/MacOS/"
 cp "$FFMPEG_DIR/LICENSE.txt" "$app/Contents/Resources/ffmpeg-LICENSE.txt"
+sh dev/skill-licenses.sh "$app/Contents/Resources/skills"
 qlmanage -t -s 1024 -o dist apps/desktop/assets/app/lasysmm.svg >/dev/null
 for size in 16 32 128 256 512; do
     sips -z $size $size dist/lasysmm.svg.png --out "dist/lasysmm.iconset/icon_${size}x$size.png" >/dev/null

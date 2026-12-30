@@ -21,7 +21,7 @@ use crate::model::{
 use crate::release::Server;
 use crate::settings::{ImageKind, Settings};
 use crate::store::Store;
-use crate::{about, dates, media, prompt, reel, render, search, texts};
+use crate::{about, dates, media, prompt, reel, render, search, skills, texts};
 
 const MAX_STEPS: usize = 40;
 const MAX_TITLE: usize = 40;
@@ -587,7 +587,9 @@ impl Work {
                 messages.push(json!({ "role": "user", "content": pictures }));
             }
             messages.extend(news);
-            self.now("Думаю");
+            if reply.calls.iter().any(|call| call.name != "open_skill") {
+                self.now("Думаю");
+            }
         }
         Err(anyhow!("слишком много шагов, остановился").into())
     }
@@ -848,6 +850,10 @@ impl Work {
                 let ReadFile { file, from } = arguments(call)?;
                 let text = self.store.read_text(self.client_id()?, &file)?;
                 Ok(Done::Text(piece(&file, &text, from)))
+            }
+            "open_skill" => {
+                let OpenSkill { name } = arguments(call)?;
+                Ok(Done::Text(skills::open(&name)?))
             }
             "search" => {
                 let Search { query } = arguments(call)?;
@@ -1573,6 +1579,11 @@ struct ListFiles {
 }
 
 #[derive(Deserialize)]
+struct OpenSkill {
+    name: String,
+}
+
+#[derive(Deserialize)]
 struct ReadFile {
     file: String,
     #[serde(default)]
@@ -1749,6 +1760,7 @@ fn label(calls: &[Call], next_version: u32) -> String {
         Some("look") => "Смотрю материалы".into(),
         Some("list_files") => "Смотрю папку".into(),
         Some("read_file") => "Читаю файл".into(),
+        Some("open_skill") => "Вспоминаю приёмы".into(),
         Some("listen") => "Слушаю речь".into(),
         Some("compose") => "Сочиняю музыку".into(),
         Some("find_references") => "Ищу референсы".into(),
