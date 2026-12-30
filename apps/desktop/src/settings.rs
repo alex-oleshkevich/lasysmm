@@ -10,7 +10,7 @@ use lasysmm_core::release::{Server, key_name, waits_on_server};
 use lasysmm_core::settings::{ImageKind, Model, Search, Service, Settings, Theme, openrouter, service_url};
 use lasysmm_core::{RUNTIME, keys};
 
-use crate::app::CloseSettings;
+use crate::app::{CloseSettings, titlebar};
 use crate::hub::{edit_settings, hub};
 use crate::theme::{self, colors};
 use crate::ui;
@@ -32,6 +32,7 @@ pub fn open(cx: &mut App) {
     }
     let bounds = Bounds::centered(None, size(px(620.0), px(780.0)), cx);
     let options = WindowOptions {
+        titlebar: Some(titlebar(48.0)),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(560.0), px(480.0))),
         app_id: Some("lasysmm".into()),
@@ -67,6 +68,7 @@ enum Use {
     Kind(ImageKind),
     Video,
     Music,
+    Voice,
 }
 
 const IMAGE_KINDS: [(ImageKind, &str); 5] = [
@@ -85,6 +87,7 @@ impl Use {
             Self::Kind(kind) => settings.images_by.get(&kind),
             Self::Video => settings.video.as_ref(),
             Self::Music => settings.music.as_ref(),
+            Self::Voice => settings.voice.as_ref(),
         }
     }
 
@@ -98,6 +101,7 @@ impl Use {
             }
             Self::Video => settings.video = model,
             Self::Music => settings.music = model,
+            Self::Voice => settings.voice = model,
         }
     }
 
@@ -108,6 +112,7 @@ impl Use {
             Self::Images | Self::Kind(_) => model.makes_images,
             Self::Video => model.makes_video && model.takes_images,
             Self::Music => model.makes_audio,
+            Self::Voice => model.makes_transcripts,
         }
     }
 }
@@ -389,7 +394,7 @@ impl SettingsView {
         edit_settings(cx, |settings| {
             settings.services.retain(|service| service.url != url);
             settings.images_by.retain(|_, model| model.service != url);
-            for kind in [Use::Agent, Use::Images, Use::Video, Use::Music] {
+            for kind in [Use::Agent, Use::Images, Use::Video, Use::Music, Use::Voice] {
                 if kind.of(settings).is_some_and(|model| model.service == url) {
                     kind.set(settings, None);
                 }
@@ -843,7 +848,8 @@ impl SettingsView {
                     .child(self.model_row(Use::Agent, "Агент", cx))
                     .child(self.model_row(Use::Images, "Картинки", cx))
                     .child(self.model_row(Use::Video, "Видео", cx))
-                    .child(self.model_row(Use::Music, "Музыка", cx)),
+                    .child(self.model_row(Use::Music, "Музыка", cx))
+                    .child(self.model_row(Use::Voice, "Голос", cx)),
             )
             .child(part("Модели для разных картинок"))
             .child(
@@ -918,6 +924,7 @@ fn suggest(settings: &mut Settings, service: &Service, models: &[ModelInfo]) {
         (Use::Images, "google/gemini-nano-banana-3"),
         (Use::Video, "google/gemini-omni-1.2-flash"),
         (Use::Music, "google/lyria-4"),
+        (Use::Voice, "elevenlabs/scribe-v3"),
     ] {
         if kind.of(settings).is_none()
             && let Some(model) = models.iter().find(|model| model.id == id)
@@ -932,8 +939,9 @@ fn suggest(settings: &mut Settings, service: &Service, models: &[ModelInfo]) {
 /// В новой версии могла появиться модель по умолчанию там, где раньше человеку предлагали выбрать самому.
 pub fn fill_models(cx: &mut App) {
     let settings = &hub(cx).settings;
-    let is_full =
-        [Use::Agent, Use::Images, Use::Video, Use::Music].iter().all(|kind| kind.of(settings).is_some());
+    let is_full = [Use::Agent, Use::Images, Use::Video, Use::Music, Use::Voice]
+        .iter()
+        .all(|kind| kind.of(settings).is_some());
     let service = settings.services.iter().find(|service| service.url == openrouter()).cloned();
     let Some(service) = service.filter(|_| !is_full) else { return };
     let url = service.url.clone();

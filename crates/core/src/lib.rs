@@ -17,6 +17,7 @@ pub mod settings;
 pub mod skills;
 pub mod store;
 pub mod texts;
+pub mod voice;
 
 use std::sync::LazyLock;
 
