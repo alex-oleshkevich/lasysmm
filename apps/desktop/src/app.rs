@@ -278,8 +278,11 @@ impl Workspace {
         self.seen.1 = self.seen.1.min(lines);
         let said = messages + lines;
         if said != self.said {
+            let is_at_end = self.scroll.max_offset().y + self.scroll.offset().y < px(40.0);
+            if self.said == usize::MAX || is_at_end {
+                self.scroll.scroll_to_bottom();
+            }
             self.said = said;
-            self.scroll.scroll_to_bottom();
         }
         cx.notify();
     }
@@ -494,6 +497,7 @@ impl Workspace {
                 }
                 self.composer.update(cx, |input, cx| input.set_value("", window, cx));
                 self.place = Place::Chat(id);
+                self.scroll.scroll_to_bottom();
                 self.reload(window, cx);
                 if let Some(client) = self.chat().map(|chat| chat.client_id) {
                     self.pick_client(client, cx);

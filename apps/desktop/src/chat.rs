@@ -166,6 +166,7 @@ impl Workspace {
                     .w_full()
                     .when(is_wide, |list| list.max_w(px(WIDE + 48.0)))
                     .min_h_full()
+                    .flex_none()
                     .flex()
                     .flex_col()
                     .justify_end()
