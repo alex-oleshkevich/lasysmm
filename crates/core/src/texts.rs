@@ -83,7 +83,7 @@ pub fn agrees_to_pay(said: &str, question: &str) -> bool {
         MUSIC_QUESTION => "сочиняй",
         _ => return false,
     };
-    words.peek().is_some() && words.all(|word| word == own || agrees.contains(&word))
+    !said.contains('?') && words.peek().is_some() && words.all(|word| word == own || agrees.contains(&word))
 }
 
 #[cfg(test)]

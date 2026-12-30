@@ -590,7 +590,9 @@ fn hear(chat: &mut Chat, message: &Message, shown: Option<&Asked>) -> bool {
     let Some(mut asked) = chat.asked.take() else { return false };
     let Message::User { text, marks, files, .. } = message else { return false };
     // Ниже вопроса встало другое, например карточка выпуска: «да» относится уже к нему.
-    let is_last = chat.messages.iter().rfind(|message| !matches!(message, Message::Edited { .. }))
+    // Правка текста и новый порядок кадров вопроса не заслоняют.
+    let is_aside = |message: &&Message| matches!(message, Message::Edited { .. } | Message::Version { .. });
+    let is_last = chat.messages.iter().rfind(|message| !is_aside(message))
         == Some(&Message::Agent { text: asked.question.clone() });
     asked.is_agreed = is_last
         && shown == Some(&asked)
@@ -2727,7 +2729,7 @@ mod tests {
             ("compose", texts::MUSIC_QUESTION),
             ("make_video", texts::VIDEO_QUESTION),
         ] {
-            for no in ["нет", "да, но сначала поправь подпись"] {
+            for no in ["нет", "да?", "да, но сначала поправь подпись"] {
                 is(turn(&agents, Some("да, сделай пост"), &[wants(&[(tool, "x")])]).await, question, "");
                 is(turn(&agents, Some(no), &[]).await, "Понял.", "");
                 let messages = agents.store.chat(chat).unwrap().messages;
@@ -2791,6 +2793,13 @@ mod tests {
         is(turn(&agents, Some("ещё"), &[wants(&[("make_image", "k")])]).await, texts::IMAGE_QUESTION, "");
         agents.store.edit_chat(chat, |chat| chat.messages.push(Message::Release)).unwrap();
         is(turn(&agents, Some("да"), &[]).await, "Понял.", "");
+        // Новый порядок кадров вопроса не заслоняет.
+        media::lock(&service).orders.clear();
+        is(turn(&agents, Some("ещё"), &[wants(&[("make_image", "n")])]).await, texts::IMAGE_QUESTION, "");
+        let moved = Message::Version { n: 2, note: "другой порядок кадров".into() };
+        agents.store.edit_chat(chat, |chat| chat.messages.push(moved)).unwrap();
+        is(turn(&agents, Some("да"), &[]).await, "Понял.", "n");
+        media::lock(&service).orders.clear();
         // Под тем же именем оказался другой снимок: спросим о нём заново.
         is(turn(&agents, Some("ещё"), &[wants(&[("edit", "f")])]).await, texts::EDIT_QUESTION, "");
         let other = render::jpeg(&image::RgbImage::from_pixel(8, 8, image::Rgb([200, 0, 0])), 90).unwrap();

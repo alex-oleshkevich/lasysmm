@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnimationExt, AnyElement, App, Axis, Bounds, Context, Div, DragMoveEvent, Entity, ExternalPaths,
@@ -128,8 +128,8 @@ pub struct Workspace {
     pub open_steps: HashSet<usize>,
     pub open_groups: HashSet<String>,
     pub scroll: ScrollHandle,
-    /// Чат и вопрос о заказе, которые сейчас нарисованы: в базе уже может стоять новый.
-    pub painted: RefCell<Option<(i64, Asked)>>,
+    /// Чат, вопрос о заказе на экране и с какого времени он виден: в базе уже может стоять новый.
+    pub painted: RefCell<Option<(i64, Asked, Instant)>>,
     pub picture: Rc<Cell<Bounds<Pixels>>>,
     pub player: Option<Entity<PlayerView>>,
     pub track: Option<Track>,
@@ -614,15 +614,23 @@ impl Workspace {
         }
     }
 
+    /// Последняя строка чата видна целиком: под ней 20 точек отступа.
+    fn sees_end(&self) -> bool {
+        self.scroll.max_offset().y + self.scroll.offset().y < px(20.0)
+    }
+
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Поля сообщения здесь не видно: сочетание клавиш отправило бы забытый черновик.
         if matches!(self.place, Place::Library | Place::ClientSettings) {
             return;
         }
-        // Вопрос стоит в чате последним: выше по переписке его не видно.
-        let is_at_end = self.scroll.max_offset().y + self.scroll.offset().y < px(40.0);
-        let painted =
-            self.painted.borrow().clone().filter(|(id, _)| is_at_end && self.place == Place::Chat(*id));
+        // «Да», набранное до вопроса, могло уйти, едва он появился: так быстро его не прочитать.
+        let is_read = |since: &Instant| self.sees_end() && since.elapsed() > Duration::from_millis(500);
+        let painted = self
+            .painted
+            .borrow()
+            .clone()
+            .filter(|(id, _, since)| self.place == Place::Chat(*id) && is_read(since));
         self.notice = None;
         self.save_field(cx);
         self.close_caption(cx);
@@ -666,7 +674,7 @@ impl Workspace {
                 version,
                 files: draft.files,
             };
-            hub.agents.send(id, message, painted.as_ref().map(|(_, asked)| asked), &hub.settings)?;
+            hub.agents.send(id, message, painted.as_ref().map(|(_, asked, _)| asked), &hub.settings)?;
             hub.store.edit_chat(id, |chat| {
                 let parked = std::mem::take(&mut chat.draft.parked);
                 chat.draft = Draft { parked, ..Draft::default() };
@@ -1383,8 +1391,15 @@ impl Render for Workspace {
             self.composer.update(cx, |input, cx| input.set_placeholder(hint, window, cx));
         }
         self.composer_shown.set(false);
-        self.painted.take();
+        let before = self.painted.take();
         let body = self.body(window, cx);
+        let sees_end = self.sees_end();
+        if let (Some((id, asked, since)), Some(before)) = (self.painted.get_mut(), before)
+            && (*id, &*asked) == (before.0, &before.1)
+            && sees_end
+        {
+            *since = before.2;
+        }
         self.watch_voice(window, cx);
         div()
             .id("workspace")
