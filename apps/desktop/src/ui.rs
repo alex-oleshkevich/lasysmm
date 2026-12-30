@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use gpui::{Animation, AnimationElement, AnimationExt, accesskit::Role};
 use gpui::{
-    AnyElement, App, Asset, Div, ElementId, FontWeight, Hsla, ImageCacheError, ImageSource, ImgResourceLoader, ObjectFit,
+    App, Asset, Div, ElementId, FontWeight, Hsla, ImageCacheError, ImageSource, ImgResourceLoader, ObjectFit,
     Pixels, RenderImage, SharedString, Stateful, Svg, TimedTransformation, Transformation, Window, div,
     ease_out_quint, img, prelude::*, px, svg,
 };

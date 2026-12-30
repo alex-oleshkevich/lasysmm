@@ -38,6 +38,7 @@ icons!(
     "settings",
     "spinner",
     "spinner-track",
+    "stop",
     "trash",
     "undo",
     "warning",
