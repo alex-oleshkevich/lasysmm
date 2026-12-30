@@ -29,7 +29,7 @@ impl Workspace {
             .flex_col()
             .child(self.about_doc(false, cx))
             .children(self.notice.clone().map(|notice| {
-                div().flex_none().px(px(24.0)).py(px(12.0)).text_color(colors(cx).bad).child(notice)
+                div().flex_none().px(px(24.0)).py(px(12.0)).text_color(colors(cx).bad).child(ui::text(notice))
             }))
             .into_any_element()
     }
@@ -68,7 +68,7 @@ impl Workspace {
             }
             items.push(
                 ui::menu_item("about-edit", "Править", cx)
-                    .child("Править")
+                    .child(ui::text("Править"))
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.menu = None;
                         view.edit_about(window, cx);
@@ -78,7 +78,7 @@ impl Workspace {
             if is_studied && !is_busy {
                 items.push(
                     ui::menu_item("about-again", "Изучить заново", cx)
-                        .child("Изучить заново")
+                        .child(ui::text("Изучить заново"))
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.menu = None;
                             view.study_again(window, cx);
@@ -90,7 +90,7 @@ impl Workspace {
         if let Some(chat) = talk {
             items.push(
                 ui::menu_item("about-chat", "Разговор", cx)
-                    .child("Разговор")
+                    .child(ui::text("Разговор"))
                     .on_click(cx.listener(move |view, _, window, cx| view.go(Place::Chat(chat), window, cx)))
                     .into_any_element(),
             );
@@ -99,7 +99,7 @@ impl Workspace {
             items.push(div().h(px(1.0)).my(px(4.0)).bg(colors(cx).line).into_any_element());
             items.push(
                 ui::menu_item("about-folder", "Открыть папку", cx)
-                    .child("Открыть папку")
+                    .child(ui::text("Открыть папку"))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.menu = None;
                         cx.open_with_system(&folder);
@@ -172,7 +172,7 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .px(px(24.0))
-                .child(format!("Папки клиента нет на месте: {place}"))
+                .child(ui::text(format!("Папки клиента нет на месте: {place}")))
                 .into_any_element();
             return framed(missing);
         }
@@ -311,7 +311,7 @@ impl Workspace {
                             .text_size(px(28.0))
                             .line_height(px(36.0))
                             .font_weight(FontWeight::BOLD)
-                            .child("Кого ведём?"),
+                            .child(ui::text("Кого ведём?")),
                     )
                     .child(self.composer(56.0, cx))
                     .child(
@@ -321,8 +321,8 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(div().flex_none().text_color(c.dim).child("Файлы клиента"))
-                            .child(div().flex_1().min_w_0().truncate().child(shown))
+                            .child(div().flex_none().text_color(c.dim).child(ui::text("Файлы клиента")))
+                            .child(div().flex_1().min_w_0().truncate().child(ui::text(shown)))
                             .child(ui::quiet("choose-folder", "Выбрать папку", cx).on_click(
                                 cx.listener(|view, _, window, cx| view.ask_new_folder(window, cx)),
                             )),

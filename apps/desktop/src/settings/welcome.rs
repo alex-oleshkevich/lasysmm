@@ -173,12 +173,12 @@ impl SettingsView {
                             .text_size(px(28.0))
                             .line_height(px(36.0))
                             .font_weight(FontWeight::BOLD)
-                            .child("Посты для Инстаграма")
-                            .child("через чат"),
+                            .child(ui::text("Посты для Инстаграма"))
+                            .child(ui::text("через чат")),
                     )
-                    .child(div().mt(px(10.0)).mb(px(32.0)).text_color(c.dim).child(
+                    .child(div().mt(px(10.0)).mb(px(32.0)).text_color(c.dim).child(ui::text(
                         "Напишите, о чём пост. Агент соберёт картинку и подпись, а вы нажмёте на то, что поправить.",
-                    ))
+                    )))
                     .child(div().flex().flex_col().gap(px(20.0)).children(steps)),
             );
         div()
@@ -257,7 +257,7 @@ impl SettingsView {
                                 line.text_color(c.dim)
                             }
                         })
-                        .child(title)
+                        .child(ui::text(title))
                         .when(can_pay, |line| {
                             line.child(
                                 link("Пополнить счёт", "https://openrouter.ai/settings/credits", cx)
@@ -279,7 +279,7 @@ impl SettingsView {
                 .child(
                     buttons()
                         .child(ui::spinner(18.0, cx))
-                        .child(div().flex_1().child("Ждём вход"))
+                        .child(div().flex_1().child(ui::text("Ждём вход")))
                         .children(signing.url.clone().map(|url| {
                             ui::quiet("again", "Открыть ещё раз", cx)
                                 .on_click(move |_, _, cx| cx.open_url(&url))
@@ -434,11 +434,11 @@ fn buttons() -> Div {
 }
 
 fn note(text: &'static str, cx: &Context<SettingsView>) -> Div {
-    div().mb(px(4.0)).text_color(colors(cx).dim).child(text)
+    div().mb(px(4.0)).text_color(colors(cx).dim).child(ui::text(text))
 }
 
 fn trouble(error: Option<&String>, cx: &Context<SettingsView>) -> Option<Div> {
-    error.map(|error| div().text_color(colors(cx).bad).child(SharedString::from(error.clone())))
+    error.map(|error| div().text_color(colors(cx).bad).child(ui::text(SharedString::from(error.clone()))))
 }
 
 fn link(label: &'static str, address: &'static str, cx: &Context<SettingsView>) -> Stateful<Div> {
@@ -479,8 +479,8 @@ fn example(cx: &Context<SettingsView>) -> Div {
                 .text_size(px(25.0))
                 .line_height(px(32.0))
                 .text_color(rgb(0xf3ead8))
-                .child("Зима")
-                .child("без колючек"),
+                .child(ui::text("Зима"))
+                .child(ui::text("без колючек")),
         )
         .child(div().absolute().top(px(22.0)).right(px(44.0)).child(ui::pin(1)));
     let post = div()
@@ -510,7 +510,7 @@ fn example(cx: &Context<SettingsView>) -> Div {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("П"),
                 )
-                .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("petlya.wool"))
+                .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(ui::text("petlya.wool")))
                 .child(ui::icon("dots", 20.0, c.ink)),
         )
         .child(picture)
@@ -526,14 +526,14 @@ fn example(cx: &Context<SettingsView>) -> Div {
                         .child(icons(&["heart", "comment", "plane"]))
                         .child(icons(&["bookmark"])),
                 )
-                .child(div().mt(px(8.0)).child("Шарф, который не хочется снимать даже дома")),
+                .child(div().mt(px(8.0)).child(ui::text("Шарф, который не хочется снимать даже дома"))),
         );
     div()
         .flex()
         .flex_col()
         .items_end()
         .gap(px(12.0))
-        .child(said().child("пост про зимние шарфы, без скидок"))
+        .child(said().child(ui::text("пост про зимние шарфы, без скидок")))
         .child(post)
-        .child(said().child(ui::pin(1)).child("заголовок крупнее"))
+        .child(said().child(ui::pin(1)).child(ui::text("заголовок крупнее")))
 }

@@ -192,7 +192,9 @@ impl Workspace {
                 .text_color(gpui::white())
                 .text_size(px(13.0))
                 .line_height(px(18.0))
-                .child(format!("{}/{count}", self.slide + 1))
+                .block_mouse_except_scroll()
+                .cursor_text()
+                .child(ui::text(format!("{}/{count}", self.slide + 1)))
         });
         let picture = div().relative().size_full().child(picture).children(counter);
 
@@ -214,7 +216,13 @@ impl Workspace {
                     .gap(px(10.0))
                     .text_size(px(13.0))
                     .child(ui::avatar(client, &store, 30.0))
-                    .child(div().flex_1().truncate().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(ui::text(name.clone())),
+                    )
                     .child(ui::icon("dots", 20.0, c.ink)),
             )
             .child(self.frame(picture.into_any_element(), &self.layers(cx), width, height, room_w, cx))
@@ -250,8 +258,11 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .gap(px(8.0))
+                // Иначе нажатие на имя поставило бы метку на кадр.
+                .block_mouse_except_scroll()
+                .cursor_text()
                 .child(ui::avatar(client, &store, size))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(ui::text(name.clone())))
         };
         let over = div().absolute().inset_0().text_color(white).text_size(px(12.0)).line_height(px(16.0));
         let over = if scene.format == Format::Story {
@@ -292,8 +303,8 @@ impl Workspace {
                                 .id("caption")
                                 .truncate()
                                 .cursor_pointer()
-                                .child(words)
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(ui::text(words))
+                                .block_mouse_except_scroll()
                                 .on_click(cx.listener(|view, _, window, cx| view.open_caption(window, cx))),
                         ),
                 )
@@ -403,7 +414,7 @@ impl Workspace {
         if self.chat()?.version != Some(n) {
             return None;
         }
-        let item = ui::menu_item("save-slide", "Скачать кадр", cx).child("Скачать кадр").on_click(
+        let item = ui::menu_item("save-slide", "Скачать кадр", cx).child(ui::text("Скачать кадр")).on_click(
             cx.listener(move |view, _, _, cx| {
                 view.menu = None;
                 view.save_files(n, Download::Slide(i), cx);
@@ -684,14 +695,18 @@ impl Workspace {
                     .child(div().w(px(18.0)).when(is_on, |slot| slot.child(ui::icon("check", 18.0, c.ink))))
                     .child(
                         div()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Версия {n}")))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(ui::text(format!("Версия {n}"))),
+                            )
                             .child(
                                 div()
                                     .max_w(px(260.0))
                                     .truncate()
                                     .text_size(px(13.0))
                                     .text_color(c.dim)
-                                    .child(version.note.clone()),
+                                    .child(ui::text(version.note.clone())),
                             ),
                     )
                     .on_click(cx.listener(move |view, _, _, cx| view.set_version(n, cx)))
@@ -741,7 +756,7 @@ impl Workspace {
                     toggled.update(cx, |player, cx| player.toggle(window, cx));
                 }),
             ))
-            .child(format!("{} / {}", clock(at), clock(length)))
+            .child(ui::text(format!("{} / {}", clock(at), clock(length))))
     }
 }
 
@@ -776,7 +791,7 @@ fn caption(name: &str, text: &str, room: usize, cx: &Context<Workspace>) -> Div 
     };
     let line = format!("{name} {shown}{}", if is_cut { "ещё" } else { "" });
     let tail = line.len() - if is_cut { "ещё".len() } else { 0 };
-    let styled = gpui::StyledText::new(line.clone()).with_highlights([
+    let styled = ui::text(line.clone()).highlights([
         (
             0..name.len(),
             gpui::HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() },

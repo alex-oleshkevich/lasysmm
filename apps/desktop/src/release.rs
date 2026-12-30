@@ -464,7 +464,7 @@ impl Workspace {
                 .py(px(11.0))
                 .cursor_pointer()
                 .hover(|style| style.bg(c.stage))
-                .child("Добавить комментарий")
+                .child(ui::text("Добавить комментарий"))
                 .on_click(cx.listener(|view, _, window, cx| {
                     if let Some(form) = &mut view.release {
                         form.wants_comment = true;
@@ -485,7 +485,7 @@ impl Workspace {
             .children(
                 chat.release_error
                     .clone()
-                    .map(|error| div().px(px(14.0)).pb(px(12.0)).text_color(c.bad).child(error)),
+                    .map(|error| div().px(px(14.0)).pb(px(12.0)).text_color(c.bad).child(ui::text(error))),
             )
             .children(self.trouble_bar(chat, cx).map(|bar| bar.flex_wrap().m(px(8.0))))
             .into_any_element()
@@ -515,7 +515,7 @@ impl Workspace {
                 .cursor_pointer()
                 .hover(|style| style.bg(c.stage))
                 .font_weight(FontWeight::MEDIUM)
-                .child(text)
+                .child(ui::text(text))
                 .child(ui::icon("chevron-down", 16.0, c.ink))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.menu = if view.menu == Some(menu) { None } else { Some(menu) };
@@ -538,7 +538,7 @@ impl Workspace {
                         ui::menu_item(("when", i), text.clone(), cx)
                             .flex_none()
                             .when(is_on, |item| item.bg(c.stage).font_weight(FontWeight::SEMIBOLD))
-                            .child(text)
+                            .child(ui::text(text))
                             .on_click(cx.listener(move |view, _, _, cx| view.set_release_at(at, cx)))
                     }))
                     .on_mouse_down_out(cx.listener(|view, _, _, cx| {
@@ -626,7 +626,11 @@ impl Workspace {
             return match self.login_of(chat.client_id) {
                 Some(LoginState::Waiting) => row
                     .child(
-                        div().flex().gap(px(9.0)).child(ui::spinner(16.0, cx)).child("Жду вход в браузере"),
+                        div()
+                            .flex()
+                            .gap(px(9.0))
+                            .child(ui::spinner(16.0, cx))
+                            .child(ui::text("Жду вход в браузере")),
                     )
                     .child(ui::quiet("cancel-login", "Отменить", cx).on_click(cx.listener(
                         |view, _, _, cx| {
@@ -638,7 +642,7 @@ impl Workspace {
                     let client = chat.client_id;
                     row.flex_col()
                         .items_start()
-                        .child("Какой аккаунт?")
+                        .child(ui::text("Какой аккаунт?"))
                         .children(accounts.iter().cloned().enumerate().map(|(i, account)| {
                             ui::outlined(("account", i), format!("@{}", account.username), cx).on_click(
                                 cx.listener(move |view, _, _, cx| {
@@ -653,7 +657,7 @@ impl Workspace {
                         Some(LoginState::Failed(error)) => error.clone(),
                         _ => String::new(),
                     };
-                    row.child(div().flex_1().text_color(c.bad).child(error)).children(keep).child(
+                    row.child(div().flex_1().text_color(c.bad).child(ui::text(error))).children(keep).child(
                         ui::primary("login", "Войти в Инстаграм", cx)
                             .on_click(cx.listener(|view, _, _, cx| view.login(true, None, cx))),
                     )
@@ -673,7 +677,7 @@ impl Workspace {
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .when(can_change, |name| name.group_hover("account", |style| style.invisible()))
-                    .child(format!("@{}", account.username)),
+                    .child(ui::text(format!("@{}", account.username))),
             )
             .when(can_change, |name| {
                 name.child(
@@ -690,7 +694,12 @@ impl Workspace {
             let id = chat.id;
             if chat.release_error.as_deref() == Some(CHECKING) {
                 return row.child(
-                    div().flex().items_center().gap(px(6.0)).child(ui::spinner(16.0, cx)).child("Отменяю…"),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(ui::spinner(16.0, cx))
+                        .child(ui::text("Отменяю…")),
                 );
             }
             return row.child(
@@ -699,7 +708,7 @@ impl Workspace {
                     .items_center()
                     .gap(px(6.0))
                     .child(ui::spinner(16.0, cx))
-                    .child("Отправляю…")
+                    .child(ui::text("Отправляю…"))
                     .child(ui::quiet("cancel-sending", "Отменить", cx).on_click(cx.listener(
                         move |_, _, _, cx| {
                             hub(cx).releases.cancel(server(cx), id);
@@ -710,7 +719,9 @@ impl Workspace {
             );
         }
         match chat.status {
-            Status::Published if chat.link.is_empty() => row.child(div().text_color(c.ok).child("Вышел")),
+            Status::Published if chat.link.is_empty() => {
+                row.child(div().text_color(c.ok).child(ui::text("Вышел")))
+            }
             Status::Published => {
                 let link = chat.link.clone();
                 row.child(
@@ -733,7 +744,7 @@ impl Workspace {
                         .pr(px(8.0))
                         .text_color(c.ok)
                         .child(ui::icon("check", 18.0, c.ok))
-                        .child("В расписании"),
+                        .child(ui::text("В расписании")),
                 )
             }
             _ if chat.trouble.is_some()
@@ -768,7 +779,8 @@ impl Workspace {
 
     fn manual_line(&self, chat: &Chat, row: Div, cx: &mut Context<Self>) -> Div {
         let c = colors(cx);
-        let note = |text: &'static str| div().flex_1().min_w(px(120.0)).text_color(c.dim).child(text);
+        let note =
+            |text: &'static str| div().flex_1().min_w(px(120.0)).text_color(c.dim).child(ui::text(text));
         let done = |text: &'static str| {
             div()
                 .flex()
@@ -776,7 +788,7 @@ impl Workspace {
                 .gap(px(6.0))
                 .text_color(c.ok)
                 .child(ui::icon("check", 18.0, c.ok))
-                .child(text)
+                .child(ui::text(text))
         };
         let is_same = chat.kit.as_ref().is_some_and(|kit| is_same(chat, kit, &self.versions));
         match chat.status {
@@ -828,7 +840,7 @@ impl Workspace {
                             true => note.absolute().right_0().bottom(px(42.0)),
                             false => note.mr(px(6.0)),
                         })
-                        .child(format!("В расписании версия {}", kit.version)),
+                        .child(ui::text(format!("В расписании версия {}", kit.version))),
                 )
                 .child(download)
                 .child(
@@ -946,14 +958,19 @@ impl Workspace {
             .bg(c.stage);
         if self.place != Place::Chat(id) || self.tab != crate::app::Tab::Work {
             return bar
-                .child(div().flex_1().min_w(px(150.0)).child(format!("Пора выложить «{}»", chat.title)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(150.0))
+                        .child(ui::text(format!("Пора выложить «{}»", chat.title))),
+                )
                 .child(
                     ui::primary("open-due", "Открыть", cx).on_click(
                         cx.listener(move |view, _, window, cx| view.go(Place::Chat(id), window, cx)),
                     ),
                 );
         }
-        let bar = bar.child(div().w_full().font_weight(FontWeight::MEDIUM).child("Пора выложить"));
+        let bar = bar.child(div().w_full().font_weight(FontWeight::MEDIUM).child(ui::text("Пора выложить")));
         let kit = chat.kit.clone().unwrap_or_default();
         let copy = |id: &'static str, label: &'static str, text: String| {
             let label = if self.copied == Some(id) { "Скопировано" } else { label };
@@ -1029,11 +1046,11 @@ impl Workspace {
                 .rounded(px(10.0))
                 .bg(c.bad_soft)
                 .child(ui::icon("warning", 18.0, c.bad))
-                .child(div().flex_1().min_w_0().child(format!(
+                .child(div().flex_1().min_w_0().child(ui::text(format!(
                     "«{}»: {}.{error}",
                     chat.title,
                     trouble.text.trim_end_matches('.')
-                )))
+                ))))
                 .when(is_silent, |bar| {
                     bar.child(ui::quiet("forget", "Убрать из плана", cx).on_click(cx.listener(
                         move |view, _, _, cx| {
@@ -1078,9 +1095,9 @@ fn copy_as(files: &[std::path::PathBuf], first: &std::path::Path) -> std::io::Re
 
 /// Одно поле стоит на экране один раз: пока текст правят в посте, в карточке он просто написан.
 fn text_field(label: &'static str, input: &Entity<TextareaState>, is_elsewhere: bool, cx: &App) -> Div {
-    let field = div().child(div().text_size(px(12.0)).text_color(colors(cx).dim).child(label));
+    let field = div().child(div().text_size(px(12.0)).text_color(colors(cx).dim).child(ui::text(label)));
     if is_elsewhere {
-        return field.child(div().py(px(8.0)).child(input.read(cx).value()));
+        return field.child(div().py(px(8.0)).child(ui::text(input.read(cx).value())));
     }
     field.child(
         Textarea::new(input)

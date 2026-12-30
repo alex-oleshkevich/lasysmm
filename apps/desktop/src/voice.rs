@@ -259,7 +259,13 @@ impl Workspace {
             .flex_wrap()
             .items_center()
             .gap(px(8.0))
-            .child(div().flex_1().min_w_0().text_color(c.bad).child(format!("Не сохранилось: «{said}»")))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(c.bad)
+                    .child(ui::text(format!("Не сохранилось: «{said}»"))),
+            )
             .child(
                 ui::outlined("voice-save", "Сохранить", cx)
                     .on_click(cx.listener(|view, _, window, cx| view.save_said(window, cx))),
@@ -284,7 +290,7 @@ impl Workspace {
                     div()
                         .text_size(px(13.0))
                         .text_color(c.bad)
-                        .child(clock(since.elapsed().as_millis() as u64)),
+                        .child(ui::text(clock(since.elapsed().as_millis() as u64))),
                 )
                 .child(
                     ui::icon_button("cancel-voice", "close", "Отменить запись", cx)
@@ -318,7 +324,7 @@ impl Workspace {
             .flex_wrap()
             .items_center()
             .gap(px(8.0))
-            .child(div().flex_1().min_w_0().text_color(c.bad).child(text))
+            .child(div().flex_1().min_w_0().text_color(c.bad).child(ui::text(text)))
             .when(needs_settings, |card| {
                 card.child(
                     ui::outlined("voice-settings", "Открыть настройки", cx)

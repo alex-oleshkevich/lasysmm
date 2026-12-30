@@ -69,21 +69,21 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Указания агенту"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(ui::text("Указания агенту")))
             .children(self.instructions.as_ref().map(|field| {
                 Textarea::new(&field.input)
                     .aria_label("Указания агенту")
                     .text_size(px(15.0))
                     .line_height(px(25.0))
             }))
-            .child(div().text_color(c.dim).child(
+            .child(div().text_color(c.dim).child(ui::text(
                 "Добавляются после правил приложения и действуют во всех чатах этого клиента. Агент их не меняет.",
-            ))
+            )))
             .children(
                 [self.instructions.as_ref().and_then(|field| field.error.clone()), self.notice.clone()]
                     .into_iter()
                     .flatten()
-                    .map(|error| div().text_color(c.bad).child(error)),
+                    .map(|error| div().text_color(c.bad).child(ui::text(error))),
             );
         div()
             .id("client-settings")

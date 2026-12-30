@@ -171,7 +171,7 @@ impl Workspace {
         let c = colors(cx);
         let page =
             div().flex_1().min_w_0().h_full().flex().flex_col().children(self.notice.clone().map(|notice| {
-                div().flex_none().px(px(EDGE + 4.0)).pt(px(20.0)).text_color(c.bad).child(notice)
+                div().flex_none().px(px(EDGE + 4.0)).pt(px(20.0)).text_color(c.bad).child(ui::text(notice))
             }));
         let note = |text: &'static str| {
             div()
@@ -181,7 +181,7 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .gap(px(10.0))
-                .child(div().max_w(px(420.0)).text_center().text_color(c.dim).child(text))
+                .child(div().max_w(px(420.0)).text_center().text_color(c.dim).child(ui::text(text)))
         };
         if !self.library.is_read {
             return page.into_any_element();
@@ -245,7 +245,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(div().flex_1().child(format!("Выбрано {count}")))
+                .child(div().flex_1().child(ui::text(format!("Выбрано {count}"))))
                 .child(ui::quiet("library-drop", "Снять выбор", cx).on_click(cx.listener(
                     |view, _, _, cx| {
                         view.library.picked.clear();
@@ -341,7 +341,7 @@ impl Workspace {
             .flex_none()
             .cursor_pointer()
             .child(div().relative().size(size).child(picture).children(play).children(check).child(ring))
-            .child(div().mt(px(7.0)).truncate().text_size(px(13.0)).text_color(c.dim).child(label))
+            .child(div().mt(px(7.0)).truncate().text_size(px(13.0)).text_color(c.dim).child(ui::text(label)))
             .on_click(cx.listener(move |view, _, _, cx| {
                 let picked = &mut view.library.picked;
                 match picked.iter().position(|other| *other == name) {

@@ -1139,7 +1139,7 @@ impl Workspace {
         };
         let tabs = ui::segments(cx)
             .relative()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .occlude()
             .child(plate(self.tab == Tab::Schedule, cx))
             .child(tab(Tab::Work, "tab-work", "Работа", cx))
             .child(tab(Tab::Schedule, "tab-schedule", "Расписание", cx).when(self.has_trouble(), |tab| {
@@ -1162,13 +1162,17 @@ impl Workspace {
                 .items_center()
                 .gap(px(7.0))
                 .max_w(px(room))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .occlude()
                 .child(back(cx))
                 .child(avatar)
                 .child(
-                    div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(client.name.clone()),
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(ui::text(client.name.clone())),
                 )
-                .child(div().flex_1().min_w_0().truncate().text_color(c.dim).child(title))
+                .child(div().flex_1().min_w_0().truncate().text_color(c.dim).child(ui::text(title)))
         });
         let is_adding = self.tab == Tab::Work && self.place == Place::NewClient && !self.clients.is_empty();
         let leave = is_adding.then(|| {
@@ -1409,8 +1413,15 @@ impl Render for Workspace {
             })
             .child(self.bar(window, cx))
             .children(self.close_warning.clone().map(|warning| {
-                div().flex_none().px(px(16.0)).py(px(8.0)).bg(c.bad_soft).text_color(c.bad).child(warning)
+                div()
+                    .flex_none()
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .bg(c.bad_soft)
+                    .text_color(c.bad)
+                    .child(ui::text(warning))
             }))
             .child(body)
+            .child(ui::selection_guard())
     }
 }
