@@ -56,7 +56,9 @@ impl Workspace {
                     .child(div().flex_1().truncate().child(other.name.clone()))
                     .child(self.trash(Doomed::Client(id), cx))
                     .when(id == client.id, |item| item.child(ui::icon("check", 16.0, c.ink)))
-                    .on_click(cx.listener(move |view, _, window, cx| view.open_client(id, window, cx)))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.open_client(id, window, cx);
+                    }))
                     .into_any_element()
             });
             let list = ui::menu(cx)

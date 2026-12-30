@@ -80,9 +80,9 @@ impl Workspace {
                 "Добавляются после правил приложения и действуют во всех чатах этого клиента. Агент их не меняет.",
             ))
             .children(
-                self.instructions
-                    .as_ref()
-                    .and_then(|field| field.error.clone())
+                [self.instructions.as_ref().and_then(|field| field.error.clone()), self.notice.clone()]
+                    .into_iter()
+                    .flatten()
                     .map(|error| div().text_color(c.bad).child(error)),
             );
         div()

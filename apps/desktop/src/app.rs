@@ -539,13 +539,15 @@ impl Workspace {
         }
     }
 
-    /// Чужой чат закрывается вместе со сменой клиента.
-    pub fn open_client(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+    /// Чужой чат закрывается вместе со сменой клиента. `false` — не ушли: продолжать для него нельзя.
+    pub fn open_client(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.notice = None;
-        if self.keep_all(cx) {
-            self.pick_client(id, cx);
-            self.arrive(Place::New, window, cx);
+        if !self.keep_all(cx) {
+            return false;
         }
+        self.pick_client(id, cx);
+        self.arrive(Place::New, window, cx);
+        true
     }
 
     fn arrive(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
@@ -829,8 +831,7 @@ impl Workspace {
     pub fn open_folder(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         match open_folder(&hub(cx).store, &folder) {
             Ok((id, is_new)) => {
-                self.open_client(id, window, cx);
-                if is_new {
+                if self.open_client(id, window, cx) && is_new {
                     self.go(Place::About, window, cx);
                 }
             }

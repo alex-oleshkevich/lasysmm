@@ -148,7 +148,9 @@ impl Workspace {
 
     fn pick_topic(&mut self, client: i64, date: NaiveDate, window: &mut Window, cx: &mut Context<Self>) {
         self.schedule.asking = None;
-        self.open_client(client, window, cx);
+        if !self.open_client(client, window, cx) {
+            return;
+        }
         // Просьба встала бы на место набранного, а расшифровка дописалась бы уже к ней.
         if self.is_dictating() {
             self.notice = Some("Голос ещё не стал текстом. Подберите тему, когда он появится в поле".into());
@@ -308,8 +310,9 @@ impl Workspace {
                             view.schedule.only = Some(id);
                             view.schedule.moved.clear();
                             if view.client.as_ref().is_none_or(|client| client.id != id) {
-                                view.open_client(id, window, cx);
-                                view.show_tab(Tab::Schedule, window, cx);
+                                if view.open_client(id, window, cx) {
+                                    view.show_tab(Tab::Schedule, window, cx);
+                                }
                             }
                             cx.notify();
                         }))
