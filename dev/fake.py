@@ -47,6 +47,7 @@ VIDEO_PRICES = {
 
 # Платные заказы: что и в какую модель. Файл lost в папке снимков теряет заказ видео.
 # Файл deaf там же: модель не принимает звук. Файл broken: заказ картинки принят, а ответ потерян.
+# Файл busy: картинку просят заказать позже, через 15 секунд.
 ORDERS = []
 
 
@@ -578,6 +579,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/v1/images":
             time.sleep(DELAY)
             ORDERS.append(("images", body["model"]))
+            if os.path.exists(os.path.join(PHOTOS, "busy")):
+                self.send_response(429)
+                self.send_header("Retry-After", "15")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+                return
             if os.path.exists(os.path.join(PHOTOS, "broken")):
                 self.send_json(500, {"error": {"message": "broken", "code": 500}})
                 return

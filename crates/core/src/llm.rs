@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
@@ -79,6 +80,8 @@ pub struct Llm {
     /// Название модели и счётчик расходов; без счётчика только тесты.
     name: String,
     meter: Option<Meter>,
+    /// Нужен ли ещё заказ: спрашиваем перед каждой повторной отправкой.
+    is_wanted: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -144,7 +147,12 @@ impl Llm {
             model: model.id.clone(),
             name: model.name.clone(),
             meter: Some(meter.clone()),
+            is_wanted: None,
         })
+    }
+
+    pub fn wanted_while(self, is_wanted: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self { is_wanted: Some(Arc::new(is_wanted)), ..self }
     }
 
     fn charge(&self, kind: Kind) -> Charge {
@@ -196,6 +204,9 @@ impl Llm {
                 return Err(error);
             }
             sleep(Duration::from_secs(wait)).await;
+            if self.is_wanted.as_ref().is_some_and(|is_wanted| !is_wanted()) {
+                return Err(error);
+            }
             attempt += 1;
         }
     }
@@ -726,6 +737,7 @@ mod tests {
             model: "model".into(),
             name: "model".into(),
             meter: None,
+            is_wanted: None,
         };
         let serve = async {
             let mut asked = Vec::new();
