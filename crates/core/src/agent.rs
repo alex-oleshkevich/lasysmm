@@ -446,43 +446,6 @@ pub fn choose_idea(store: &Store, chat_id: i64, message: usize, index: usize) ->
     })
 }
 
-/// Новый порядок кадров карусели — это новая версия, рисовать заново ничего не нужно.
-pub fn reorder(store: &Store, chat_id: i64, from: usize, to: usize) -> Result<()> {
-    let old = store.chat(chat_id)?.version.context("версии нет")?;
-    let mut scene = store.version(chat_id, old)?.scene;
-    let count = scene.slides.len();
-    if from == to || from >= count || to >= count {
-        return Ok(());
-    }
-    let mut order: Vec<usize> = (0..count).collect();
-    let moved = order.remove(from);
-    order.insert(to, moved);
-    let (old_dir, dir) = (store.version_dir(chat_id, old), store.new_build(chat_id));
-    fs::create_dir_all(&dir)?;
-    for (new, old) in order.iter().enumerate() {
-        for size in ["", "s"] {
-            let name = |i: usize| format!("{size}{}.jpg", i + 1);
-            fs::copy(old_dir.join(name(*old)), dir.join(name(new)))?;
-        }
-    }
-    let moved = |slide: u32| order.iter().position(|old| *old == slide as usize).unwrap_or(0) as u32;
-    let mut layers = store.layers(chat_id, old);
-    for layer in &mut layers {
-        layer.slide = moved(layer.slide);
-    }
-    fs::write(dir.join("layers.json"), serde_json::to_vec(&layers)?)?;
-    scene.slides = order.iter().map(|old| scene.slides[*old].clone()).collect();
-    let note = String::from("другой порядок кадров");
-    let version = Version { parent: Some(old), note: note.clone(), scene, ..Version::default() };
-    let n = store.add_version(chat_id, version, &dir)?;
-    store.edit_chat(chat_id, |chat| {
-        for mark in &mut chat.draft.marks {
-            mark.slide = mark.slide.map(moved);
-        }
-        chat.messages.push(Message::Version { n, note, by_hand: false });
-    })
-}
-
 fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     let _ = fs::remove_dir_all(to);
     fs::create_dir_all(to)?;
