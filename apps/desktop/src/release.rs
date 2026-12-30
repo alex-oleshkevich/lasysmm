@@ -182,7 +182,10 @@ impl Workspace {
             }
         });
         match kept {
-            Ok(()) => form.seen = now,
+            Ok(()) => {
+                form.seen = now;
+                self.is_closing = false;
+            }
             Err(error) => {
                 self.notice = Some(format!("Текст поста не сохранился: {error}"));
                 cx.notify();

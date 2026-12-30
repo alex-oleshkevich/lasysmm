@@ -119,6 +119,9 @@ pub struct Workspace {
     pub about_edit: Option<AboutEdit>,
     /// Клиент, заведённый под брошенный файл ещё до первого сообщения.
     pub adopted: Option<i64>,
+    /// Какой по счёту новый клиент: файлы, приложенные к прежнему, в этот не попадут.
+    attempt: usize,
+    pub is_closing: bool,
     /// Папка, которую человек выбрал для нового клиента.
     folder: Option<PathBuf>,
     pub release: Option<ReleaseForm>,
@@ -196,8 +199,7 @@ impl Workspace {
         // Закрытое окно исчезает раньше, чем сработает on_app_quit.
         let closing = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = closing.update(cx, |view, cx| view.keep_all(cx));
-            true
+            closing.update(cx, |view, cx| view.may_close(cx)).unwrap_or(true)
         });
         let mut changes = hub(cx).store.watch();
         let watch = cx.spawn_in(window, async move |view, cx| {
@@ -250,6 +252,8 @@ impl Workspace {
             copied: None,
             about_edit: None,
             adopted: None,
+            attempt: 0,
+            is_closing: false,
             folder: None,
             release: None,
             login: None,
@@ -432,6 +436,17 @@ impl Workspace {
         self.keep_release(cx)
     }
 
+    /// Правка не записалась — окно остаётся. Второй раз подряд закрывается и без неё: диск мог не вернуться.
+    fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.keep_all(cx) || std::mem::replace(&mut self.is_closing, true) {
+            return true;
+        }
+        self.notice =
+            Some("Текст поста не сохранился. Закройте окно ещё раз, чтобы выйти без последней правки".into());
+        cx.notify();
+        false
+    }
+
     pub fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         self.notice = None;
         if self.keep_all(cx) {
@@ -452,6 +467,7 @@ impl Workspace {
         if place == Place::NewClient || self.place == Place::NewClient {
             self.fresh = Draft::default();
             self.folder = None;
+            self.attempt += 1;
         }
         self.deleting = None;
         self.copied = None;
@@ -780,7 +796,7 @@ impl Workspace {
                 return;
             }
         };
-        let (place, fresh) = (self.place, self.fresh_key());
+        let (place, fresh, attempt) = (self.place, self.fresh_key(), self.attempt);
         cx.spawn_in(window, async move |view, cx| {
             let copied = cx
                 .background_spawn(async move {
@@ -814,6 +830,9 @@ impl Workspace {
                         Ok(name) => names.push(name),
                         Err(error) => view.notice = Some(error.to_string()),
                     }
+                }
+                if fresh == 0 && attempt != view.attempt {
+                    return;
                 }
                 view.edit_draft_of(place, fresh, cx, |draft| draft.files.extend(names));
             });
@@ -989,8 +1008,9 @@ impl Workspace {
                     .text_size(px(13.0))
                     .text_color(c.ink)
                     .on_close_window(cx.listener(|view, _, window, cx| {
-                        view.keep_all(cx);
-                        window.remove_window();
+                        if view.may_close(cx) {
+                            window.remove_window();
+                        }
                     }))
                     .child(div().min_w_0().flex().children(head).children(leave).children(settings)),
             )

@@ -223,22 +223,23 @@ impl Chat {
         if was == now {
             return;
         }
-        let is_same =
-            |message: &Message| matches!(message, Message::Edited { part: other, .. } if *other == part);
+        // У другой версии свой текст: правки двух версий в одну запись не складываются.
+        let version = self.version;
+        let is_same = |message: &Message| match message {
+            Message::Edited { part: other, version: of, .. } => (*other, *of) == (part, version),
+            _ => false,
+        };
         let is_edit = |message: &&Message| matches!(message, Message::Edited { .. });
         let fresh = self.messages.iter().rev().take_while(is_edit).position(is_same);
         let fresh = fresh.filter(|_| !self.busy).map(|back| self.messages.len() - 1 - back);
-        // У другой версии свой текст: правки двух версий в одну запись не складываются.
-        let continues =
-            |at: &usize| matches!(&self.messages[*at], Message::Edited { now, .. } if *now == was);
-        let Some(at) = fresh.filter(continues) else {
-            self.messages.push(Message::Edited { part, was, now });
+        let Some(at) = fresh else {
+            self.messages.push(Message::Edited { part, version, was, now });
             return;
         };
         if let Message::Edited { was, .. } = self.messages.remove(at)
             && was != now
         {
-            self.messages.insert(at, Message::Edited { part, was, now });
+            self.messages.insert(at, Message::Edited { part, version, was, now });
         }
     }
 }
@@ -276,6 +277,8 @@ pub enum Message {
     /// Человек сам поправил текст поста.
     Edited {
         part: Part,
+        #[serde(default)]
+        version: Option<u32>,
         was: String,
         now: String,
     },
@@ -589,19 +592,23 @@ mod tests {
         chat.rewrite(Part::Caption, "б".into());
         chat.rewrite(Part::Comment, "к".into());
         chat.rewrite(Part::Caption, "в".into());
-        let edited = |part, was: &str, now: &str| Message::Edited { part, was: was.into(), now: now.into() };
+        let edited = |part, was: &str, now: &str| Message::Edited {
+            part,
+            version: None,
+            was: was.into(),
+            now: now.into(),
+        };
         assert_eq!(chat.messages, [edited(Part::Caption, "а", "в"), edited(Part::Comment, "", "к")]);
         chat.rewrite(Part::Caption, "а".into());
         assert_eq!(chat.messages, [edited(Part::Comment, "", "к")]);
-        chat.comment = "другая версия".into();
-        chat.rewrite(Part::Comment, "к".into());
-        assert_eq!(
-            chat.messages,
-            [edited(Part::Comment, "", "к"), edited(Part::Comment, "другая версия", "к")]
-        );
-        chat.busy = true;
+        chat.version = Some(2);
         chat.rewrite(Part::Comment, "".into());
+        let other =
+            Message::Edited { part: Part::Comment, version: Some(2), was: "к".into(), now: "".into() };
+        assert_eq!(chat.messages, [edited(Part::Comment, "", "к"), other]);
+        chat.busy = true;
+        chat.rewrite(Part::Comment, "ещё".into());
         assert_eq!(chat.messages.len(), 3);
-        assert_eq!((chat.caption.as_str(), chat.comment.as_str()), ("а", ""));
+        assert_eq!((chat.caption.as_str(), chat.comment.as_str()), ("а", "ещё"));
     }
 }

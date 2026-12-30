@@ -16,7 +16,8 @@ use tokio::time::sleep;
 use crate::RUNTIME;
 use crate::llm::{Call, Llm, LlmError, Reply, audio_part, image_part};
 use crate::model::{
-    Chat, ChatKind, Client, Fix, Format, Idea, Mark, Message, Part, Reference, Scene, Status, Topic, Version,
+    Chat, ChatKind, Client, Clip, Fix, Format, Idea, Mark, Message, Part, Reference, Scene, Status, Topic,
+    Version,
 };
 use crate::release::Server;
 use crate::settings::{ImageKind, Settings};
@@ -311,11 +312,26 @@ pub fn answer_proposal(store: &Store, chat_id: i64, message: usize, is_accepted:
     })
 }
 
+fn has_ext(name: &str, known: &[&str]) -> bool {
+    let ext = Path::new(name).extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    known.contains(&ext.as_str())
+}
+
+fn is_picture(name: &str) -> bool {
+    has_ext(name, &["jpg", "jpeg", "png", "webp"])
+}
+
 /// Те же куски в другом порядке — это один заход, а не два. Отрывки одной съёмки считаются разными кусками.
-fn check_pieces<'a>(scenes: impl Iterator<Item = &'a Scene>, material: usize) -> Result<()> {
+fn check_pieces<'a>(
+    scenes: impl Iterator<Item = &'a Scene>,
+    material: usize,
+    place: impl Fn(&str) -> PathBuf,
+) -> Result<()> {
+    // У снимка время внутри файла ничего не меняет.
+    let start = |clip: &Clip| if is_picture(&clip.file) { 0 } else { clip.from_ms / 1000 };
     let sets: Vec<BTreeSet<_>> = scenes
         .filter(|scene| scene.is_video())
-        .map(|scene| scene.clips.iter().map(|clip| (&clip.file, clip.from_ms / 1000)).collect())
+        .map(|scene| scene.clips.iter().map(|clip| (place(&clip.file), start(clip))).collect())
         .collect();
     let has_choice = material > 1 || sets.iter().flatten().collect::<BTreeSet<_>>().len() > 1;
     if has_choice && (1..sets.len()).any(|i| sets[..i].contains(&sets[i])) {
@@ -407,8 +423,9 @@ fn from_person(chat: &Chat) -> impl Iterator<Item = &Message> {
     chat.messages.iter().filter(|message| is_from_person(message))
 }
 
-fn edited(part: Part, was: &str, now: &str) -> Value {
-    let said = format!("{} — моя правка, без тебя.\nБыло: {was}\nСтало: {now}", part.title());
+fn edited(part: Part, version: Option<u32>, was: &str, now: &str) -> Value {
+    let of = version.map(|n| format!(", версия {n}")).unwrap_or_default();
+    let said = format!("{}{of} — моя правка, без тебя.\nБыло: {was}\nСтало: {now}", part.title());
     json!({ "role": "user", "content": said })
 }
 
@@ -752,7 +769,7 @@ impl Work {
                     is_asked = true;
                     news.push(self.user(&chat, text, marks, *version, files, true).await?);
                 }
-                Message::Edited { part, was, now } => news.push(edited(*part, was, now)),
+                Message::Edited { part, version, was, now } => news.push(edited(*part, *version, was, now)),
                 _ => {}
             }
         }
@@ -769,8 +786,8 @@ impl Work {
                     history.push(self.user(chat, text, marks, *version, files, is_last).await?);
                     continue;
                 }
-                Message::Edited { part, was, now } => {
-                    history.push(edited(*part, was, now));
+                Message::Edited { part, version, was, now } => {
+                    history.push(edited(*part, *version, was, now));
                     continue;
                 }
                 Message::Agent { text } => text.clone(),
@@ -1353,10 +1370,7 @@ impl Work {
     /// Сколько снимков и видео есть для поста: приложенные к чату, а без них все у клиента.
     fn material(&self) -> Result<usize> {
         let chat = self.store.chat(self.chat_id)?;
-        let is_media = |name: &&String| {
-            let ext = Path::new(name).extension().unwrap_or_default().to_string_lossy().to_lowercase();
-            ["jpg", "jpeg", "png", "webp", "mp4", "mov", "m4v", "webm"].contains(&ext.as_str())
-        };
+        let is_media = |name: &&String| is_picture(name) || has_ext(name, &["mp4", "mov", "m4v", "webm"]);
         let files = chat.messages.iter().filter_map(|message| match message {
             Message::User { files, .. } => Some(files),
             _ => None,
@@ -1376,7 +1390,10 @@ impl Work {
         if asked.ideas.len() < 3 {
             return Err(anyhow!("нужно три разных захода").into());
         }
-        check_pieces(asked.ideas.iter().map(|idea| &idea.scene), self.material()?)?;
+        let client_id = self.client_id()?;
+        // Модель называет один файл то с папкой files, то без неё.
+        let place = |name: &str| self.store.file(client_id, name).unwrap_or_else(|_| name.into());
+        check_pieces(asked.ideas.iter().map(|idea| &idea.scene), self.material()?, place)?;
         let set = Local::now().timestamp_micros();
         let mut ideas = Vec::new();
         for (i, idea) in asked.ideas.into_iter().take(3).enumerate() {
@@ -1890,7 +1907,6 @@ fn label(calls: &[Call], next_version: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Clip;
 
     #[test]
     fn a_rule_is_remembered_only_when_the_person_asked() {
@@ -1916,11 +1932,20 @@ mod tests {
             let clip = |file: &&str| Clip { file: (*file).into(), to_ms: 3000, ..Clip::default() };
             Scene { clips: files.iter().map(clip).collect(), ..Scene::default() }
         };
-        let check = |ideas: [&[&str]; 3]| check_pieces(ideas.map(reel).iter(), 1);
+        fn as_is(name: &str) -> PathBuf {
+            name.into()
+        }
+        let check = |ideas: [&[&str]; 3]| check_pieces(ideas.map(reel).iter(), 1, as_is);
         assert!(check([&["а", "б", "в"], &["в", "а", "б"], &["б"]]).is_err());
         assert!(check([&["а"], &["б"], &["а", "б"]]).is_ok());
         assert!(check([&["а"], &["а"], &["а"]]).is_ok());
-        assert!(check_pieces([reel(&["а"]), reel(&["а"])].iter(), 2).is_err());
+        assert!(check_pieces([reel(&["а"]), reel(&["а"])].iter(), 2, as_is).is_err());
+        for (file, is_new) in [("files/а.jpg", false), ("files/а.mp4", true)] {
+            let mut later = reel(&[file]);
+            later.clips[0].from_ms = 5000;
+            let pair = [reel(&[file]), later];
+            assert_eq!(check_pieces(pair.iter(), 2, as_is).is_ok(), is_new, "{file}");
+        }
     }
 
     #[test]
