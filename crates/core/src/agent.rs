@@ -348,7 +348,7 @@ fn check_pieces<'a>(
         .filter(|scene| scene.is_video())
         .map(|scene| scene.clips.iter().map(|clip| (place(&clip.file), start(clip))).collect())
         .collect();
-    let mut clips = sets.iter().flatten();
+    let clips = sets.iter().flatten();
     let has_choice = material > 1
         || clips.clone().any(|(file, _)| !is_picture(&file.to_string_lossy()))
         || clips.clone().collect::<BTreeSet<_>>().len() > 1;
