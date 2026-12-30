@@ -28,10 +28,6 @@ const WEEK: i64 = 7 * 24 * 3600;
 const MAX_LINE: usize = 200;
 const MAX_FACTS: usize = 8;
 const MAX_INPUT: usize = 12_000;
-/// Отпечатки убранного лежат долго: убранное не должно вернуться.
-const MAX_GONE: usize = 5000;
-/// Больше убранных слов в правке наблюдателю не показывается: это мог быть чужой текст.
-const MAX_REMOVED: usize = 12;
 /// Столько чатов, не разобранных до закрытия, добирается при запуске.
 const CATCH_UP: usize = 3;
 
@@ -55,8 +51,6 @@ impl State {
         let line = bare(line);
         if !self.gone.contains(&line) {
             self.gone.push(line);
-            let extra = self.gone.len().saturating_sub(MAX_GONE);
-            self.gone.drain(..extra);
         }
     }
 
@@ -162,8 +156,8 @@ fn is_due(chat: &Chat, now: i64, typed_at: i64) -> bool {
     now - chat.said_at.max(typed_at) >= quiet && now - chat.noted_at >= pause && now - chat.said_at < WEEK
 }
 
-/// Только то, что поменял человек: остальной текст поста мог быть чужим.
-fn changes(was: &str, now: &str) -> Vec<String> {
+/// Только слова, вписанные самим человеком: убранное и оставшееся могло быть чужим.
+fn added(was: &str, now: &str) -> Vec<String> {
     let was: Vec<&str> = was.split_whitespace().take(1000).collect();
     let now: Vec<&str> = now.split_whitespace().take(1000).collect();
     // Длина общей части хвостов: по ней видно, какие слова остались на месте.
@@ -175,31 +169,26 @@ fn changes(was: &str, now: &str) -> Vec<String> {
         }
     }
     let (mut i, mut j) = (0, 0);
-    let (mut removed, mut added) = (Vec::new(), Vec::new());
+    let mut run = Vec::new();
     let mut out = Vec::new();
-    loop {
-        let is_same = i < was.len() && j < now.len() && was[i] == now[j];
-        let is_end = i == was.len() && j == now.len();
-        if (is_same || is_end) && !(removed.is_empty() && added.is_empty()) {
-            let cut = if removed.len() > MAX_REMOVED { "…" } else { "" };
-            removed.truncate(MAX_REMOVED);
-            out.push(format!("«{}{cut}» → «{}»", removed.join(" "), added.join(" ")));
-            removed.clear();
-            added.clear();
-        }
-        if is_end {
-            return out;
-        }
-        if is_same {
+    while j < now.len() {
+        if i < was.len() && was[i] == now[j] {
+            if !run.is_empty() {
+                out.push(format!("«{}»", run.join(" ")));
+                run.clear();
+            }
             (i, j) = (i + 1, j + 1);
-        } else if j == now.len() || i < was.len() && same[i + 1][j] >= same[i][j + 1] {
-            removed.push(was[i]);
+        } else if i < was.len() && same[i + 1][j] >= same[i][j + 1] {
             i += 1;
         } else {
-            added.push(now[j]);
+            run.push(now[j]);
             j += 1;
         }
     }
+    if !run.is_empty() {
+        out.push(format!("«{}»", run.join(" ")));
+    }
+    out
 }
 
 fn is_forget(said: &str) -> bool {
@@ -226,9 +215,9 @@ fn heard(chat: &Chat) -> (Vec<String>, usize) {
                 }
             }
             Message::Edited { was, now, .. } => {
-                let changes = changes(was, now);
-                if !changes.is_empty() {
-                    said.push((at, format!("Человек поправил текст поста:\n{}", changes.join("\n"))));
+                let added = added(was, now);
+                if !added.is_empty() {
+                    said.push((at, format!("Человек вписал в текст поста:\n{}", added.join("\n"))));
                 }
             }
             _ => {}
@@ -237,11 +226,10 @@ fn heard(chat: &Chat) -> (Vec<String>, usize) {
     let mut upto = chat.messages.len();
     let mut size = 0;
     let mut portion = Vec::new();
-    for (at, mut line) in said {
-        // Одно слишком длинное сообщение берётся началом, иначе разбор на нём встанет.
-        line.truncate(line.floor_char_boundary(MAX_INPUT));
+    for (at, line) in said {
         size += line.len();
-        if size > MAX_INPUT {
+        // Длинное сообщение не режется, а идёт отдельной порцией: агент его уже получил целиком.
+        if size > MAX_INPUT && !portion.is_empty() {
             upto = at;
             break;
         }
@@ -366,7 +354,8 @@ async fn ask(settings: &Settings, system: &str, said: String, tool: Value) -> Re
     let llm = Llm::of(settings.agent.as_ref()).map_err(refused)?;
     let messages =
         [json!({ "role": "system", "content": system }), json!({ "role": "user", "content": said })];
-    let response = llm.start(&messages, &[tool]).await.map_err(refused)?;
+    // Без повторов: пока ждали бы, память могли выключить. Следующий разбор попробует снова.
+    let response = llm.start(&messages, &[tool], 1).await.map_err(refused)?;
     // Ответ уже пошёл: дальше любая ошибка может быть оплачена.
     let reply = Reply::read(response, |_| {}).await.map_err(|error| Failed { error, is_free: false })?;
     Ok(reply.calls.first().and_then(|call| serde_json::from_str(&call.arguments).ok()))
@@ -604,12 +593,18 @@ impl Agents {
         let reply = ask(settings, COMPRESS, input, tool("shortened", &["lines"])).await;
         let Some(reply) = reply.map_err(|failed| failed.error)? else { return Ok(()) };
         let Ok(reply) = serde_json::from_value::<Shortened>(reply) else { return Ok(()) };
+        // Повтор чужой строки сжатию не достаётся: иначе она станет своей и однажды пропадёт.
+        let others: HashSet<String> =
+            text.lines().filter(|line| !old.iter().any(|old| old == line)).map(bare).collect();
         let mut seen = HashSet::new();
         let new: Vec<String> = reply
             .lines
             .iter()
             .filter_map(|line| clean(line))
-            .filter(|line| !state.gone.contains(&bare(line)) && seen.insert(bare(line)))
+            .filter(|line| {
+                let line = bare(line);
+                !state.gone.contains(&line) && !others.contains(&line) && seen.insert(line)
+            })
             .collect();
         let after = new.iter().map(|line| line.chars().count()).sum::<usize>();
         if new.is_empty() || after >= before || after > BUDGET {
@@ -673,8 +668,8 @@ mod tests {
 
     #[test]
     fn an_erased_line_does_not_come_back_and_a_hand_written_one_is_not_compressed() {
-        let mut state = State::default();
-        state.written = vec!["Без смайлов.".into(), "Шапки не снимаем.".into()];
+        let written = vec!["Без смайлов.".into(), "Шапки не снимаем.".into()];
+        let mut state = State { written, ..State::default() };
         let facts = vec!["без смайлов".to_owned(), "Отвечаем по средам.".to_owned()];
         assert_eq!(news(&facts, "- своё", &state), ["Отвечаем по средам."]);
         let text = "- своё\n- Без смайлов.\n- Шапки не снимаем.\n";
@@ -693,6 +688,6 @@ mod tests {
         chat.messages = vec![user("Мой бюджет сто рублей"), user("Это не запоминай"), user("Пишем на вы")];
         chat.messages.push(Message::Agent { text: "чужая страница".into() });
         assert_eq!(heard(&chat).0, ["Пишем на вы"]);
-        assert_eq!(changes("Цена 100 рублей", "Цена 200 рублей"), ["«100» → «200»"]);
+        assert_eq!(added("Цена 100 рублей", "Цена 200 рублей"), ["«200»"]);
     }
 }

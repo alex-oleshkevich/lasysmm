@@ -129,6 +129,10 @@ impl Llm {
 
     /// Платный запрос повторяется сам, только если отказ точно ничего не стоил.
     async fn post(&self, path: &str, body: &Value) -> Result<Response, LlmError> {
+        self.post_up_to(path, body, MAX_ATTEMPTS).await
+    }
+
+    async fn post_up_to(&self, path: &str, body: &Value, attempts: u32) -> Result<Response, LlmError> {
         let mut attempt = 1;
         loop {
             let sent =
@@ -146,7 +150,7 @@ impl Llm {
                 Ok(Err(error)) if error.is_connect() => (LlmError::Offline, 2),
                 Ok(Err(error)) => return Err(error.into()),
             };
-            if attempt == MAX_ATTEMPTS {
+            if attempt >= attempts {
                 return Err(error);
             }
             sleep(Duration::from_secs(wait)).await;
@@ -160,16 +164,21 @@ impl Llm {
         tools: &[Value],
         on_text: impl FnMut(&str),
     ) -> Result<Reply, LlmError> {
-        Reply::read(self.start(messages, tools).await?, on_text).await
+        Reply::read(self.start(messages, tools, MAX_ATTEMPTS).await?, on_text).await
     }
 
     /// Ошибка отсюда пришла до ответа; из `Reply::read` — уже посреди него.
-    pub(crate) async fn start(&self, messages: &[Value], tools: &[Value]) -> Result<Response, LlmError> {
+    pub(crate) async fn start(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        attempts: u32,
+    ) -> Result<Response, LlmError> {
         let mut body = json!({ "model": self.model, "messages": messages, "stream": true });
         if !tools.is_empty() {
             body["tools"] = json!(tools);
         }
-        self.post("chat/completions", &body).await
+        self.post_up_to("chat/completions", &body, attempts).await
     }
 
     /// Ищет сам OpenRouter, отдельный ключ не нужен. Отдаёт пересказ модели и отдельно ссылки на страницы.
