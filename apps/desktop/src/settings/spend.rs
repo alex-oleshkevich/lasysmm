@@ -34,8 +34,8 @@ pub struct View {
     report: Report,
     /// Журнал не прочитался: ноль вместо суммы был бы неправдой.
     is_broken: bool,
-    open: BTreeSet<String>,
-    full: BTreeSet<String>,
+    open: BTreeSet<Option<i64>>,
+    full: BTreeSet<Option<i64>>,
 }
 
 impl View {
@@ -179,12 +179,11 @@ impl SettingsView {
     /// Строка клиента и, если она раскрыта, его чаты.
     fn spend_owner(&self, i: usize, owner: &Owner, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let c = colors(cx);
-        let name = owner.name.clone();
-        let is_open = self.spend.open.contains(&name);
+        let id = owner.id;
+        let is_open = self.spend.open.contains(&id);
         let avatar = owner.client.as_ref().map(|client| ui::avatar(client, &hub(cx).store, 22.0));
         let chevron = if is_open { "chevron-up" } else { "chevron-down" };
         let count = (owner.count > 0).then(|| format!("Чатов: {}", owner.count));
-        let toggled = name.clone();
         let head = row(cx)
             .id(("spend-client", i))
             .cursor_pointer()
@@ -195,8 +194,8 @@ impl SettingsView {
             .child(div().flex_1().text_size(px(13.0)).text_color(c.dim).children(count))
             .child(amount(&owner.sum, cx))
             .on_click(cx.listener(move |view, _, _, cx| {
-                if !view.spend.open.remove(&toggled) {
-                    view.spend.open.insert(toggled.clone());
+                if !view.spend.open.remove(&id) {
+                    view.spend.open.insert(id);
                 }
                 cx.notify();
             }));
@@ -204,7 +203,7 @@ impl SettingsView {
         if !is_open {
             return rows;
         }
-        let is_full = self.spend.full.contains(&name);
+        let is_full = self.spend.full.contains(&id);
         let shown = if is_full { owner.chats.len() } else { SHOWN };
         let chat = || div().flex_none().h(px(30.0)).pl(px(50.0)).flex().items_center().gap(px(12.0));
         rows.extend(owner.chats.iter().take(shown).map(|(title, sum)| {
@@ -224,7 +223,7 @@ impl SettingsView {
                     .text_color(c.dim)
                     .child(rest)
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        view.spend.full.insert(name.clone());
+                        view.spend.full.insert(id);
                         cx.notify();
                     }))
                     .into_any_element(),

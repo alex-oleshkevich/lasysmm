@@ -215,6 +215,10 @@ impl SettingsView {
             cx.observe_window_activation(window, |view, window, cx| {
                 if window.is_window_active() {
                     view.reread_memory(window, cx);
+                    // Окно могли оставить на ночь: «Сегодня» уже другое.
+                    if view.page == Page::Spend {
+                        view.refresh_spend(cx);
+                    }
                 }
             }),
             cx.observe_window_appearance(window, |_, window, cx| {

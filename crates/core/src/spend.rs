@@ -227,6 +227,8 @@ pub struct Line {
 }
 
 pub struct Owner {
+    /// Различает одноимённых; `None` у расходов без клиента.
+    pub id: Option<i64>,
     /// Пусто у расходов, не привязанных к клиенту, и у убранного клиента.
     pub client: Option<Client>,
     pub name: String,
@@ -306,7 +308,7 @@ pub fn report(
             let count = chats.keys().filter(|tag| !matches!(tag.as_str(), "" | "-")).count();
             let mut chats: Vec<_> = chats.into_values().collect();
             chats.sort_by(|a, b| order(&a.1, &b.1));
-            Owner { client, name, chats, count, sum }
+            Owner { id, client, name, chats, count, sum }
         })
         .collect();
     report.owners.sort_by(|a, b| order(&a.sum, &b.sum));
