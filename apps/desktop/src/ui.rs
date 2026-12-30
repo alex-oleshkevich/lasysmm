@@ -68,14 +68,6 @@ impl Words {
     }
 }
 
-impl IntoElement for Words {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Words {
     type RequestLayoutState = Selected;
     type PrepaintState = Hitbox;

@@ -4,6 +4,7 @@ use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use crate::app::Workspace;
 use crate::hub::hub;
 use crate::theme::colors;
+use crate::ui;
 
 /// Поле указаний того клиента, чей экран открыт.
 pub struct Instructions {
