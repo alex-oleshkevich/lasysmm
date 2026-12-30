@@ -303,7 +303,7 @@ pub fn swap_section(store: &Store, chat_id: i64, nth: usize) -> Result<()> {
     store.edit_about(store.chat(chat_id)?.client_id, |about| {
         // Пока документ не записан, в чате лежат оба текста: обрыв на любом шаге не потеряет ни один.
         store.edit_chat(chat_id, |chat| {
-            let Some(Message::Rewritten { section, other, kept, .. }) = rewritten(chat, nth) else {
+            let Some(Message::Rewritten { section, other, is_returned, kept }) = rewritten(chat, nth) else {
                 return about.to_owned();
             };
             let now = about::section(about, section).unwrap_or_default();
@@ -314,11 +314,11 @@ pub fn swap_section(store: &Store, chat_id: i64, nth: usize) -> Result<()> {
             let new = about::set_section(about, section, other);
             // Обмен оборвался, а раздел потом поправили руками: третий текст встаёт отдельной строкой.
             let third = kept.replace(now.clone()).filter(|text| *text != now);
-            let section = section.clone();
+            let (section, is_returned) = (section.clone(), !*is_returned);
             chat.messages.extend(third.map(|other| Message::Rewritten {
                 section,
                 other,
-                is_returned: true,
+                is_returned,
                 kept: None,
             }));
             new
@@ -2015,15 +2015,18 @@ mod tests {
         swap_section(&store, chat, 0).unwrap();
         assert_eq!(read(), "Новое, и моя правка.");
 
-        // После обрыва раздел поправили руками: текстов уже три.
+        // «Взять новый» оборвалось, потом раздел поправили руками: текстов уже три.
+        swap_section(&store, chat, 0).unwrap();
         fs::create_dir_all(store.client_dir(client).join("about.md.part/x")).unwrap();
         assert!(swap_section(&store, chat, 0).is_err());
         fs::remove_dir_all(store.client_dir(client).join("about.md.part")).unwrap();
         write("Третье.");
         swap_section(&store, chat, 0).unwrap();
-        assert_eq!(read(), "Прежнее.");
-        swap_section(&store, chat, 1).unwrap();
         assert_eq!(read(), "Новое, и моя правка.");
+        let messages = store.chat(chat).unwrap().messages;
+        assert!(matches!(&messages[2], Message::Rewritten { is_returned: false, .. }));
+        swap_section(&store, chat, 1).unwrap();
+        assert_eq!(read(), "Прежнее.");
         swap_section(&store, chat, 0).unwrap();
         assert_eq!(read(), "Третье.");
         fs::remove_dir_all(root).unwrap();
