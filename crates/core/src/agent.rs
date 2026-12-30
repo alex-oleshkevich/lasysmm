@@ -632,8 +632,13 @@ impl Work {
             Ok(Done::Built(n, _)) => {
                 Line::Did { did: format!("Собрал версию {n}"), failed: false }
             }
+            Ok(Done::Reused(ready, _)) => Line::Did { did: (*ready).into(), failed: false },
             Ok(_) => Line::Did { did: done, failed: false },
-            Err(_) => Line::Did { did: format!("{doing} — не вышло"), failed: true },
+            Err(_) => {
+                // Номер есть только в «Собираю версию N», а несобранной версии он не достался.
+                let doing = doing.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end();
+                Line::Did { did: format!("{doing} — не вышло"), failed: true }
+            }
         };
         self.edit_live(|live| live.lines.push(line));
     }
@@ -821,6 +826,10 @@ impl Work {
                 // В ошибках и прочих ответах бывает текст самой модели: он не делает адрес знакомым.
                 let is_source = result.is_ok()
                     && matches!(call.name.as_str(), "find_references" | "insta" | "read_page" | "read_file");
+                let result = result.map(|done| match done {
+                    Done::Reused(_, done) => *done,
+                    done => done,
+                });
                 let content = match result {
                     Ok(Done::Text(text) | Done::Built(_, text)) => text,
                     Ok(Done::Found(found)) => {
@@ -841,6 +850,7 @@ impl Work {
                         return Ok(say);
                     }
                     Err(Failed::Tool(error)) => format!("Не вышло: {error:#}"),
+                    Ok(Done::Reused(..)) => unreachable!("развёрнут выше"),
                     Err(Failed::Llm(error)) => return Err(error.into()),
                 };
                 // Страница могла повторить адрес, который модель сама вписала в ссылку.
@@ -1610,7 +1620,9 @@ impl Work {
         let prompt = format!("{}. Instrumental, steady {} BPM from the first beat.", asked.prompt, asked.bpm);
         let client_id = self.client_id()?;
         let order = format!(", bpm {}: {}", asked.bpm, asked.prompt);
-        let name = match self.made_before("музыка", &order)? {
+        let ready = self.made_before("музыка", &order)?;
+        let is_ready = ready.is_some();
+        let name = match ready {
             Some(name) => name,
             None => {
                 let sound = llm.music(&prompt).await?;
@@ -1624,11 +1636,12 @@ impl Work {
         let path = self.store.file(client_id, &name)?;
         let info = spawn_blocking(move || media::probe(&path)).await.map_err(anyhow::Error::from)?;
         let length = info.context("сервис прислал не звук")?.duration_ms;
-        Ok(Done::Text(format!(
+        let done = Done::Text(format!(
             "Готово, файл «{name}», {} с. Короткая музыка в ролике повторится сама. Теперь build с music и bpm {}.",
             length / 1000,
             asked.bpm
-        )))
+        ));
+        Ok(if is_ready { Done::Reused("Взял готовую музыку", Box::new(done)) } else { done })
     }
 
     async fn find_references(&self, query: &str) -> Result<Done, Failed> {
@@ -1755,7 +1768,8 @@ impl Work {
         let order = format!(": {} {:?}", asked.prompt, asked.references);
         if let Some(name) = self.made_before("картинка", &order)? {
             let seen = self.pictures(client_id, std::slice::from_ref(&name)).await?;
-            return Ok(Done::Look(format!("Уже готово, файл «{name}»."), seen));
+            let ready = Done::Look(format!("Уже готово, файл «{name}»."), seen);
+            return Ok(Done::Reused("Взял готовую картинку", Box::new(ready)));
         }
         let paths = asked
             .references
@@ -1830,7 +1844,9 @@ impl Work {
         let client_id = self.client_id()?;
         let image = asked.image.as_deref().unwrap_or("нет");
         let order = format!(", seconds {}, image {image}, prompt: {}", asked.seconds, asked.prompt);
-        let name = match self.made_before("видео", &order)? {
+        let ready = self.made_before("видео", &order)?;
+        let is_ready = ready.is_some();
+        let name = match ready {
             Some(name) => name,
             None => {
                 let id = match find_made(&self.store.chat(self.chat_id)?.made, ORDERED, &order) {
@@ -1879,10 +1895,11 @@ impl Work {
         if seen.is_empty() {
             return Err(anyhow!("файл «{name}» пришёл, но не открывается как видео").into());
         }
-        Ok(Done::Look(
+        let done = Done::Look(
             format!("Готово, файл «{name}». Кадры ниже, проверь. Теперь build с ним в clips."),
             seen,
-        ))
+        );
+        Ok(if is_ready { Done::Reused("Взял готовое видео", Box::new(done)) } else { done })
     }
 }
 
@@ -1985,6 +2002,8 @@ enum Done {
     Text(String),
     /// Номер собранной версии и ответ модели.
     Built(u32, String),
+    /// Оплаченное раньше: что написать в чате и обычный ответ модели.
+    Reused(&'static str, Box<Done>),
     Found(search::Found),
     Look(String, Vec<Value>),
     /// Последнее слово сказано, модель больше не нужна.
