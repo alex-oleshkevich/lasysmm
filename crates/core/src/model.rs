@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct Client {
     pub id: i64,
-    /// Вся работа по клиенту: файлы человека, about.md, а в `.lasysmm` — чаты и версии.
+    /// Вся работа по клиенту: файлы человека, about.md, готовые посты, а в `.lasysmm` — служебное.
     pub folder: std::path::PathBuf,
     pub name: String,
     pub color: u32,
@@ -38,12 +38,21 @@ pub struct Kit {
     /// Метка отправки: по ней видно, какой из комплектов дошёл до сервера.
     pub rev: String,
     pub version: u32,
+    /// Метка утверждённой сборки: у коллеги под тем же номером могла быть другая картинка.
+    pub build: String,
     pub caption: String,
     pub comment: String,
     pub account: Account,
     pub at: i64,
     /// Выложит сам человек: в это время придёт напоминание.
     pub is_manual: bool,
+}
+
+impl Kit {
+    /// У поста, утверждённого до появления меток, сверять нечего.
+    pub fn is_of(&self, version: &Version) -> bool {
+        self.build.is_empty() || self.build == version.key
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +144,12 @@ pub struct Chat {
     pub client_id: i64,
     pub kind: ChatKind,
     pub title: String,
+    /// Имя папки в `posts`. Пусто, пока у чата нет готовой версии.
+    pub folder: String,
+    /// Этот же ключ лежит меткой в папке поста: по нему её узнают под любым именем.
+    pub post_key: String,
+    /// Номер, который уже был у утверждённой версии: новой картинке он не достанется, даже если сама версия не приехала.
+    pub last_version: u32,
     pub messages: Vec<Message>,
     /// Столько первых сообщений пришло вместе с папкой: просьбами человека они не считаются.
     pub foreign: usize,
@@ -186,7 +201,14 @@ impl Chat {
         }
     }
 
-    pub fn show_version(&mut self, n: u32) {
+    pub fn open_version(&mut self, version: &Version) {
+        self.show_version(version.n);
+        if let Some((caption, comment)) = version.texts.clone() {
+            (self.caption, self.comment) = (caption, comment);
+        }
+    }
+
+    fn show_version(&mut self, n: u32) {
         if self.version == Some(n) {
             return;
         }
@@ -313,6 +335,10 @@ pub struct Version {
     /// Подпись и первый комментарий, с которыми версию оставили.
     #[serde(default)]
     pub texts: Option<(String, String)>,
+    /// Отличает сборку от чужой с тем же номером.
+    pub key: String,
+    /// Удаляют только эти файлы: рядом человек мог положить свои.
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -354,7 +380,7 @@ impl Scene {
     }
 
     pub fn duration_ms(&self) -> u64 {
-        self.clips.iter().map(Clip::length_ms).sum()
+        self.clips.iter().map(Clip::length_ms).fold(0, u64::saturating_add)
     }
 }
 

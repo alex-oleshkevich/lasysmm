@@ -26,7 +26,7 @@ pub const FONT_FILES: [&[u8]; 9] = [
     include_bytes!("../fonts/Caveat-Bold.ttf"),
 ];
 const LINE_HEIGHT: f32 = 1.16;
-const MAX_SLIDES: usize = 10;
+pub const MAX_SLIDES: usize = 10;
 const SMALL: u32 = 288;
 
 static OPTIONS: LazyLock<usvg::Options<'static>> = LazyLock::new(|| {

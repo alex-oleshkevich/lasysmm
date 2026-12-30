@@ -134,10 +134,13 @@ impl Workspace {
                 let choice = hub(cx).settings.theme;
                 theme::apply(choice, window.appearance(), cx);
             }),
-            // Документ могли поправить в другом редакторе.
+            // Документ могли поправить в другом редакторе, а папки постов переименовать.
             cx.observe_window_activation(window, |view, window, cx| {
                 if window.is_window_active() {
                     crate::motion::follow_system(cx);
+                    if let Some(client) = &view.client {
+                        let _ = hub(cx).store.relink(client.id);
+                    }
                     view.reload(window, cx);
                     crate::release::sync(cx);
                 } else {
@@ -443,6 +446,7 @@ impl Workspace {
 
     pub fn pick_client(&mut self, id: i64, cx: &mut Context<Self>) {
         self.client = self.clients.iter().find(|client| client.id == id).cloned();
+        let _ = hub(cx).store.relink(id);
         if hub(cx).settings.last_client != Some(id) {
             edit_settings(cx, |settings| settings.last_client = Some(id));
         }

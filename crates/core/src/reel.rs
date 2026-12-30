@@ -18,6 +18,10 @@ const WIDTH: u32 = 1080;
 pub const THUMBS_PER_SECOND: u64 = 4;
 pub const WAVE_POINTS: usize = 270;
 
+pub fn max_ms(format: Format) -> u64 {
+    if format == Format::Story { 60_000 } else { 90_000 }
+}
+
 struct Source {
     path: PathBuf,
     /// Пусто у неподвижного снимка.
@@ -113,7 +117,7 @@ fn arrange(mut scene: Scene, sources: &[Source]) -> Result<Scene> {
         to_beat(&mut scene, 60_000.0 / f64::from(bpm), &limits);
     }
     let total = scene.duration_ms();
-    let (min, max) = if scene.format == Format::Story { (3_000, 60_000) } else { (3_000, 90_000) };
+    let (min, max) = (3_000, max_ms(scene.format));
     if total < min || total > max {
         bail!("ролик длится {} с, а нужно от {} до {}", total / 1000, min / 1000, max / 1000);
     }

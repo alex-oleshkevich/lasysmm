@@ -108,7 +108,7 @@ impl Workspace {
                     .child(
                         ui::markdown(("about", id as u64), store.about(id))
                             .image_source(move |uri| match store.file(id, uri) {
-                                Ok(path) => ImageSource::from(path),
+                                Ok(path) => ui::file(path),
                                 Err(_) => ImageSource::from(std::path::PathBuf::new()),
                             })
                             .style(style()),

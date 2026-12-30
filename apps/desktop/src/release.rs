@@ -8,7 +8,7 @@ use gpui::{
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use lasysmm_core::RUNTIME;
 use lasysmm_core::dates;
-use lasysmm_core::model::{Account, Chat, CommentStatus, Kit, Message, Status};
+use lasysmm_core::model::{Account, Chat, CommentStatus, Kit, Message, Status, Version};
 use lasysmm_core::release::{CHECKING, NO_ACCOUNT, Server, is_manual, local, on_server};
 
 use crate::app::{Menu, Place, Workspace};
@@ -640,7 +640,10 @@ impl Workspace {
             }
             Status::Scheduled
                 if chat.trouble.is_none()
-                    && chat.kit.as_ref().is_some_and(|kit| !kit.is_manual && is_same(chat, kit)) =>
+                    && chat
+                        .kit
+                        .as_ref()
+                        .is_some_and(|kit| !kit.is_manual && is_same(chat, kit, &self.versions)) =>
             {
                 row.child(
                     div()
@@ -653,7 +656,11 @@ impl Workspace {
                         .child("В расписании"),
                 )
             }
-            _ if chat.trouble.is_some() && chat.kit.as_ref().is_some_and(|kit| is_same(chat, kit)) => row,
+            _ if chat.trouble.is_some()
+                && chat.kit.as_ref().is_some_and(|kit| is_same(chat, kit, &self.versions)) =>
+            {
+                row
+            }
             status => {
                 let label = if chat.kit.as_ref().is_some_and(|kit| kit.is_manual) {
                     "Передать на сервер"
@@ -691,7 +698,7 @@ impl Workspace {
                 .child(ui::icon("check", 18.0, c.ok))
                 .child(text)
         };
-        let is_same = chat.kit.as_ref().is_some_and(|kit| is_same(chat, kit));
+        let is_same = chat.kit.as_ref().is_some_and(|kit| is_same(chat, kit, &self.versions));
         match chat.status {
             Status::Published => row.child(done("Вышел")),
             _ if chat.trouble.is_some() && is_same => row.hidden(),
@@ -749,13 +756,17 @@ impl Workspace {
     fn save_files(&mut self, cx: &mut Context<Self>) {
         let Some(chat) = self.chat() else { return };
         let n = chat.kit.as_ref().map(|kit| kit.version).or(chat.version).unwrap_or(1);
-        let Some(scene) = self.versions.iter().find(|version| version.n == n).map(|v| v.scene.clone()) else {
+        let Some(version) = self.versions.iter().find(|version| version.n == n) else { return };
+        if chat.kit.as_ref().is_some_and(|kit| !kit.is_of(version)) {
+            self.notice = Some(format!("Версия {n} уже другая, проверьте пост и поставьте его заново"));
+            cx.notify();
             return;
-        };
-        let dir = hub(cx).store.version_dir(chat.id, n);
-        let files: Vec<_> = scene.files().into_iter().map(|name| dir.join(name)).collect();
+        }
+        let scene = version.scene.clone();
+        let (id, client) = (chat.id, chat.client_id);
+        let names = scene.files();
         let ext = if scene.is_video() { "mp4" } else { "jpg" };
-        let number = if files.len() > 1 { " 1" } else { "" };
+        let number = if names.len() > 1 { " 1" } else { "" };
         let name = format!("{}{number}.{ext}", chat.title.replace(['/', '\\'], "-"));
         let home = std::env::home_dir().unwrap_or_default();
         let asked = cx.prompt_for_new_path(&home, Some(&name));
@@ -763,6 +774,11 @@ impl Workspace {
             let asked = asked.await;
             let _ = view.update(cx, |view: &mut Self, cx| match asked {
                 Ok(Ok(Some(path))) => {
+                    // Пока окно было открыто, папки постов могли переименовать.
+                    let store = &hub(cx).store;
+                    let _ = store.relink(client);
+                    let dir = store.version_dir(id, n);
+                    let files: Vec<_> = names.iter().map(|name| dir.join(name)).collect();
                     if let Err(error) = copy_as(&files, &path) {
                         view.notice = Some(format!("Файл не сохранился: {error}"));
                         cx.notify();
@@ -808,7 +824,7 @@ impl Workspace {
             }))
         };
         // Пост поправили после постановки: сначала его надо заменить, иначе скопируется прежний.
-        let is_same = is_same(chat, &kit);
+        let is_same = is_same(chat, &kit, &self.versions);
         bar.when(is_same, |bar| {
             bar.child(
                 ui::outlined("due-file", "Сохранить файл", cx)
@@ -920,8 +936,9 @@ fn needs_account(chat: &Chat) -> bool {
     chat.release_error.as_deref() == Some(NO_ACCOUNT)
 }
 
-fn is_same(chat: &Chat, kit: &Kit) -> bool {
+fn is_same(chat: &Chat, kit: &Kit, versions: &[Version]) -> bool {
     chat.version == Some(kit.version)
+        && versions.iter().all(|version| version.n != kit.version || kit.is_of(version))
         && chat.release_at.is_none_or(|at| at == kit.at)
         && chat.caption.trim() == kit.caption
         && chat.comment.trim() == kit.comment
@@ -929,7 +946,16 @@ fn is_same(chat: &Chat, kit: &Kit) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::copy_as;
+    use super::*;
+
+    #[test]
+    fn a_build_that_was_swapped_must_be_approved_again() {
+        let chat = Chat { version: Some(2), ..Chat::default() };
+        let kit = Kit { version: 2, build: "моя".into(), ..Kit::default() };
+        let of = |key: &str| [Version { n: 2, key: key.into(), ..Version::default() }];
+        assert!(is_same(&chat, &kit, &of("моя")));
+        assert!(!is_same(&chat, &kit, &of("чужая")));
+    }
 
     #[test]
     fn carousel_frames_are_numbered_and_never_replace_a_file() {

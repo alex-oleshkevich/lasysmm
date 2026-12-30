@@ -218,7 +218,8 @@ impl Releases {
             None => bail!("Сначала войдите в Инстаграм"),
         };
         let n = chat.version.context("Поста ещё нет")?;
-        let has_caption = self.store.version(chat_id, n)?.scene.format.has_caption();
+        let version = self.store.version(chat_id, n)?;
+        let has_caption = version.scene.format.has_caption();
         let at = chat.release_at.context("Выберите время")?;
         // Срок ручного поста уже наступил, а подпись ещё правят: время остаётся прежним.
         let is_kept = is_manual && chat.kit.as_ref().is_some_and(|kit| kit.at == at);
@@ -234,6 +235,7 @@ impl Releases {
             post_id: if chat.post_id.is_empty() { new_id(chat_id) } else { chat.post_id },
             rev: String::new(),
             version: n,
+            build: version.key,
             caption,
             comment,
             account,
@@ -256,8 +258,14 @@ impl Releases {
     }
 
     async fn put_kit(&self, server: &Server, chat_id: i64, kit: &Kit) -> Result<()> {
+        // Папки постов могли поменять местами: наружу ушла бы чужая картинка.
+        self.store.relink(self.store.chat(chat_id)?.client_id)?;
         let dir = self.store.version_dir(chat_id, kit.version);
-        let scene = self.store.version(chat_id, kit.version)?.scene;
+        let version = self.store.version(chat_id, kit.version)?;
+        if !kit.is_of(&version) {
+            bail!("Версия {} уже другая, проверьте пост и поставьте его заново", kit.version);
+        }
+        let scene = version.scene;
         let mut files = Vec::new();
         for name in scene.files() {
             let bytes = tokio::fs::read(dir.join(&name)).await.with_context(|| {
@@ -542,7 +550,7 @@ fn apply(chat: &mut Chat, post: &Remote) {
     });
 }
 
-fn new_id(chat_id: i64) -> String {
+pub(crate) fn new_id(chat_id: i64) -> String {
     format!("{chat_id}-{:x}", Local::now().timestamp_nanos_opt().unwrap_or_default())
 }
 
@@ -553,6 +561,23 @@ pub fn local(at: i64) -> DateTime<Local> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn another_build_under_the_approved_number_is_not_published() {
+        let root = std::env::temp_dir().join(format!("lasysmm-swap-{}", std::process::id()));
+        let store = Arc::new(Store::open(root.clone()).unwrap());
+        let client = store.add_client("Петля").unwrap().id;
+        let chat = store.add_chat(client, crate::model::ChatKind::Post, "Шарф").unwrap();
+        let build = store.new_build(chat);
+        std::fs::create_dir_all(&build).unwrap();
+        let n = store.add_version(chat, Default::default(), &build).unwrap();
+        let releases = Releases::new(store.clone());
+        let server = Server::new("http://127.0.0.1:1", "k");
+        let kit = Kit { version: n, build: "чужая".into(), ..Kit::default() };
+        let error = releases.put_kit(&server, chat, &kit).await.unwrap_err();
+        assert!(error.to_string().contains("уже другая"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn a_post_accepted_before_the_answer_was_lost_is_found_again() {

@@ -1415,12 +1415,13 @@ impl Work {
         let version = Version { parent, note: asked.note.clone(), scene, ..Version::default() };
         // Метки, поставленные во время сборки, относятся к кадрам прежней версии.
         self.store.edit_chat(self.chat_id, Chat::park_marks)?;
+        // С первой версией у поста появляется папка, и названа она по чату.
+        self.rename(&asked.title)?;
         let n = self.store.add_version(self.chat_id, version, &build)?;
         self.store.edit_chat(self.chat_id, |chat| {
             chat.caption = asked.caption;
             chat.comment = asked.comment;
         })?;
-        self.rename(&asked.title)?;
         self.show(Message::Version { n, note: asked.note });
         Ok(Done::Text(format!("Версия {n} собрана, человек её видит.")))
     }
@@ -1975,7 +1976,7 @@ mod tests {
 
     #[test]
     fn neither_text_of_a_section_is_lost_when_it_is_taken_back() {
-        let root = std::env::temp_dir().join(format!("lasysmm-swap-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("lasysmm-section-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let store = Store::open(root.clone()).unwrap();
         let client = add_client(&store, "Петля").unwrap();
@@ -1999,7 +2000,7 @@ mod tests {
         assert_eq!(read(), "Новое, и моя правка.");
 
         // На месте временного файла непустая папка: документ не запишется.
-        fs::create_dir_all(store.client_dir(client).join("about.md.part/x")).unwrap();
+        fs::create_dir_all(store.client_dir(client).join(".about.md.part/x")).unwrap();
         assert!(swap_section(&store, chat, 0).is_err());
         assert_eq!(read(), "Новое, и моя правка.");
         let messages = store.chat(chat).unwrap().messages;
@@ -2008,7 +2009,7 @@ mod tests {
         );
 
         // Документ записан, а приложение закрылось раньше, чем это попало в чат.
-        fs::remove_dir_all(store.client_dir(client).join("about.md.part")).unwrap();
+        fs::remove_dir_all(store.client_dir(client).join(".about.md.part")).unwrap();
         write("Прежнее.");
         swap_section(&store, chat, 0).unwrap();
         assert_eq!(read(), "Прежнее.");
@@ -2017,9 +2018,9 @@ mod tests {
 
         // «Взять новый» оборвалось, потом раздел поправили руками: текстов уже три.
         swap_section(&store, chat, 0).unwrap();
-        fs::create_dir_all(store.client_dir(client).join("about.md.part/x")).unwrap();
+        fs::create_dir_all(store.client_dir(client).join(".about.md.part/x")).unwrap();
         assert!(swap_section(&store, chat, 0).is_err());
-        fs::remove_dir_all(store.client_dir(client).join("about.md.part")).unwrap();
+        fs::remove_dir_all(store.client_dir(client).join(".about.md.part")).unwrap();
         write("Третье.");
         swap_section(&store, chat, 0).unwrap();
         assert_eq!(read(), "Новое, и моя правка.");
