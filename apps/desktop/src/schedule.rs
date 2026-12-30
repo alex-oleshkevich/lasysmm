@@ -309,10 +309,10 @@ impl Workspace {
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.schedule.only = Some(id);
                             view.schedule.moved.clear();
-                            if view.client.as_ref().is_none_or(|client| client.id != id) {
-                                if view.open_client(id, window, cx) {
-                                    view.show_tab(Tab::Schedule, window, cx);
-                                }
+                            if view.client.as_ref().is_none_or(|client| client.id != id)
+                                && view.open_client(id, window, cx)
+                            {
+                                view.show_tab(Tab::Schedule, window, cx);
                             }
                             cx.notify();
                         }))
