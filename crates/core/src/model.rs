@@ -342,7 +342,7 @@ impl Scene {
     }
 
     pub fn duration_ms(&self) -> u64 {
-        self.clips.iter().map(Clip::length_ms).sum()
+        self.clips.iter().map(Clip::length_ms).fold(0, u64::saturating_add)
     }
 }
 
