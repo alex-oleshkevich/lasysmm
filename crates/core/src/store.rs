@@ -517,8 +517,10 @@ impl Store {
                 n += 1;
             }
             let dir = post.join(format!("v{n}"));
-            let files = fs::read_dir(build)?.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
-            let mut version = Version { n, files: files.collect(), ..version };
+            let files: Vec<String> =
+                fs::read_dir(build)?.filter_map(|entry| entry.ok()?.file_name().into_string().ok()).collect();
+            let stamps = files.iter().map(|name| stamp(&build.join(name))).collect();
+            let mut version = Version { n, files, stamps, is_approved: false, ..version };
             sign(&key, &mut version, build)?;
             fs::rename(build, &dir)?;
             db.execute(
@@ -531,33 +533,23 @@ impl Store {
         Ok(n)
     }
 
-    /// Новая сборка на месте версии. `false` — на месте нового файла лежит чужой, нужна другая версия.
-    pub fn replace_version(&self, chat_id: i64, n: u32, scene: Scene, build: &Path) -> Result<bool> {
-        let old = self.version(chat_id, n)?;
+    /// Убирает версию, в папке которой только нетронутые файлы приложения. `false` — оставлена как есть.
+    pub fn drop_version(&self, chat_id: i64, n: u32) -> Result<bool> {
+        let version = self.version(chat_id, n)?;
         let dir = self.version_dir(chat_id, n);
-        if !is_real_dir(&dir) || old.key.is_empty() {
+        if version.is_approved || self.chat(chat_id)?.version == Some(n) || !is_untouched(&dir, &version) {
             return Ok(false);
         }
-        let files: Vec<String> =
-            fs::read_dir(build)?.filter_map(|entry| entry.ok()?.file_name().into_string().ok()).collect();
-        let is_taken = |name: &String| !old.files.contains(name) && dir.join(name).symlink_metadata().is_ok();
-        if files.iter().any(is_taken) {
-            return Ok(false);
-        }
-        let mut version = Version { scene, files, ..old.clone() };
-        sign(&self.chat(chat_id)?.post_key, &mut version, build)?;
-        for name in version.files.iter().map(String::as_str).chain([VERSION, OWN]) {
-            fs::rename(build.join(name), dir.join(name))?;
-        }
-        let gone =
-            old.files.iter().filter(|name| !version.files.contains(name) && can_make(&old.scene, name));
-        for name in gone {
-            let _ = fs::remove_file(dir.join(name));
-        }
-        let _ = fs::remove_dir(build);
-        self.save_version(chat_id, &version)?;
+        self.db().execute("DELETE FROM version WHERE chat_id = ?1 AND n = ?2", params![chat_id, n])?;
+        let _ = fs::remove_dir_all(dir);
         self.touch();
         Ok(true)
+    }
+
+    /// Утверждённую версию правки руками больше не убирают, даже снятую с расписания.
+    pub fn keep_forever(&self, chat_id: i64, n: u32) -> Result<()> {
+        let version = self.version(chat_id, n)?;
+        self.save_version(chat_id, &Version { is_approved: true, ..version })
     }
 
     pub fn open_version(&self, chat_id: i64, n: u32) -> Result<()> {
@@ -1287,6 +1279,25 @@ fn can_make(scene: &Scene, name: &str) -> bool {
             number(prefix).is_some_and(|n| (1..=slides).contains(&n) && name == format!("{prefix}{n}.jpg"))
         }),
     }
+}
+
+fn stamp(file: &Path) -> (u64, u64) {
+    let Ok(meta) = file.symlink_metadata() else { return (0, 0) };
+    let changed = meta.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+    (meta.len(), changed.map_or(0, |since| since.as_nanos() as u64))
+}
+
+fn is_untouched(dir: &Path, version: &Version) -> bool {
+    let is_ours = |entry: std::io::Result<fs::DirEntry>| {
+        let Ok(entry) = entry else { return false };
+        let name = entry.file_name();
+        if name == OWN || name == VERSION {
+            return true;
+        }
+        let at = version.files.iter().position(|file| name == file.as_str());
+        at.and_then(|at| version.stamps.get(at)).is_some_and(|was| *was == stamp(&entry.path()))
+    };
+    is_real_dir(dir) && fs::read_dir(dir).is_ok_and(|mut entries| entries.all(is_ours))
 }
 
 fn sign(post_key: &str, version: &mut Version, build: &Path) -> Result<()> {

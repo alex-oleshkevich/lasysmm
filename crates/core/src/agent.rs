@@ -1101,6 +1101,13 @@ impl Work {
             let (marks, is_video) = (marks.to_vec(), current.scene.is_video());
             let slides = current.scene.slides.len() as u32;
             let length = current.scene.duration_ms();
+            // После правки руками агент видит все кадры, а не только отмеченные.
+            let is_hand_edited = chat
+                .messages
+                .iter()
+                .rev()
+                .take_while(|message| !matches!(message, Message::Agent { .. }))
+                .any(|message| matches!(message, Message::Version { by_hand: true, .. }));
             let (frames, shown) = spawn_blocking(move || {
                 if is_video {
                     return clip_frames(&dir.join("video.mp4"), length, &marks);
@@ -1113,7 +1120,7 @@ impl Work {
                             .filter(|(_, mark)| mark.slide.unwrap_or(0) == slide)
                             .map(|(i, mark)| (i + 1, mark))
                             .collect();
-                        if on_slide.is_empty() && slide > 0 {
+                        if on_slide.is_empty() && slide > 0 && !is_hand_edited {
                             return None;
                         }
                         let picture = render::open(&dir.join(format!("{}.jpg", slide + 1))).ok()?;

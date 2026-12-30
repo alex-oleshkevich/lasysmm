@@ -505,6 +505,7 @@ impl Workspace {
         if self.keep_widths.take().is_some() {
             edit_settings(cx, |_| {});
         }
+        self.finish_writing(cx);
         self.save_field(cx);
         self.keep_text(cx);
         self.save_about(cx);
@@ -519,6 +520,12 @@ impl Workspace {
             }
             self.close_warning =
                 Some("Не всё сохранилось. Закройте окно ещё раз, чтобы выйти без последней правки".into());
+        } else if self.hand.is_building() {
+            if std::mem::replace(&mut self.is_closing, true) {
+                return true;
+            }
+            self.close_warning =
+                Some("Кадр ещё собирается. Закройте окно ещё раз, чтобы выйти без последней правки".into());
         } else if self.warn_of_reading() {
             // Оплаченный текст пропал бы вместе с программой.
             self.close_warning =
@@ -608,9 +615,8 @@ impl Workspace {
         }
         self.notice = None;
         // Агент взял бы кадр без последней правки.
-        if self.is_assembling() {
-            self.notice = Some("Кадр ещё собирается. Отправьте через секунду".into());
-            return cx.notify();
+        if !self.settle_hand(cx) {
+            return;
         }
         self.save_field(cx);
         self.close_caption(cx);
@@ -704,6 +710,9 @@ impl Workspace {
     }
 
     pub fn retry(&mut self, cx: &mut Context<Self>) {
+        if !self.settle_hand(cx) {
+            return;
+        }
         let hub = hub(cx).clone();
         if let Place::Chat(id) = self.place
             && let Err(error) = hub.agents.start(id, &hub.settings)
@@ -725,6 +734,9 @@ impl Workspace {
         if self.chat().is_some_and(|chat| chat.busy) {
             self.notice = Some("Агент ещё собирает. Выберите заход, когда он закончит".into());
             cx.notify();
+            return;
+        }
+        if !self.settle_hand(cx) {
             return;
         }
         if let Err(error) = choose_idea(&hub(cx).store, id, message, index) {
@@ -1029,6 +1041,9 @@ impl Workspace {
     }
 
     pub fn set_version(&mut self, n: u32, cx: &mut Context<Self>) {
+        if !self.settle_hand(cx) {
+            return;
+        }
         self.save_field(cx);
         if !self.keep_release(cx) {
             return;

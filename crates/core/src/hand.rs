@@ -10,7 +10,13 @@ use crate::store::Store;
 use crate::{reel, render};
 
 /// Собирает файлы поста в `dir`: одна дорога и для агента, и для правки руками.
-pub(crate) async fn build(store: Arc<Store>, client_id: i64, scene: Scene, dir: PathBuf) -> Result<Scene> {
+pub(crate) async fn build(
+    store: Arc<Store>,
+    client_id: i64,
+    mut scene: Scene,
+    dir: PathBuf,
+) -> Result<Scene> {
+    scene.part_ids();
     if let Some(problem) = scene.misfit() {
         bail!("{problem}");
     }
@@ -45,16 +51,23 @@ pub fn commit(store: &Store, chat_id: i64, from: u32, scene: Scene, dir: &Path) 
     } else {
         "кадр поправлен"
     });
+    let before = store.version(chat_id, from)?;
     // Чужие слова после правки или утверждение закрывают версию: дальше новая.
     let is_open = chat.messages.len() > chat.foreign
         && matches!(chat.messages.last(), Some(Message::Version { n, by_hand: true, .. }) if *n == from)
+        && !before.is_approved
         && [&chat.kit, &chat.sent].into_iter().flatten().all(|kit| kit.version != from);
-    if is_open && store.replace_version(chat_id, from, scene.clone(), dir)? {
-        return Ok(from);
-    }
-    let version = Version { parent: Some(from), note: note.clone(), scene, ..Version::default() };
+    let parent = if is_open { before.parent } else { Some(from) };
+    let version = Version { parent, note: note.clone(), scene, ..Version::default() };
     let n = store.add_version(chat_id, version, dir)?;
-    store.edit_chat(chat_id, |chat| chat.messages.push(Message::Version { n, note, by_hand: true }))?;
+    // Сначала новая, потом прежняя: при обрыве останутся обе.
+    let is_replaced = is_open && store.drop_version(chat_id, from)?;
+    store.edit_chat(chat_id, |chat| {
+        if is_replaced {
+            chat.messages.pop();
+        }
+        chat.messages.push(Message::Version { n, note, by_hand: true });
+    })?;
     Ok(n)
 }
 
@@ -63,7 +76,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::model::{ChatKind, Kit, Slide};
+    use crate::model::{ChatKind, Slide};
 
     #[test]
     fn hand_edits_never_touch_what_the_agent_made_or_what_is_scheduled() {
@@ -83,19 +96,22 @@ mod tests {
         let first = store.add_version(chat, agent, &built("агент")).unwrap();
         let read = |n| fs::read_to_string(store.version_dir(chat, n).join("1.jpg")).unwrap();
 
+        let has = |n| store.version(chat, n).is_ok();
         let second = commit(&store, chat, first, scene(0.1), &built("раз")).unwrap();
-        fs::write(store.version_dir(chat, second).join("моё.txt"), "x").unwrap();
-        assert_eq!(commit(&store, chat, second, scene(0.2), &built("два")).unwrap(), second);
-        assert_eq!((read(first).as_str(), read(second).as_str()), ("агент", "два"));
-        assert_eq!(store.version(chat, second).unwrap().scene, scene(0.2));
-        assert!(store.version_dir(chat, second).join("моё.txt").is_file());
+        let third = commit(&store, chat, second, scene(0.2), &built("два")).unwrap();
+        assert!(!has(second));
+        assert_eq!((read(first).as_str(), read(third).as_str()), ("агент", "два"));
+        assert_eq!(store.version(chat, third).unwrap().parent, Some(first));
 
-        let kit = Kit { version: second, ..Kit::default() };
-        store.edit_chat(chat, |chat| chat.kit = Some(kit)).unwrap();
-        let third = commit(&store, chat, second, scene(0.3), &built("три")).unwrap();
-        assert!(third > second);
-        assert_eq!(read(second), "два");
-        assert!(commit(&store, chat, second, scene(0.4), &built("старое")).is_err());
+        fs::write(store.version_dir(chat, third).join("1.jpg"), "ретушь человека").unwrap();
+        let fourth = commit(&store, chat, third, scene(0.3), &built("три")).unwrap();
+        assert_eq!(read(third), "ретушь человека");
+
+        store.keep_forever(chat, fourth).unwrap();
+        let fifth = commit(&store, chat, fourth, scene(0.4), &built("четыре")).unwrap();
+        assert!(fifth > fourth);
+        assert_eq!(read(fourth), "три");
+        assert!(commit(&store, chat, fourth, scene(0.5), &built("старое")).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -72,6 +72,8 @@ struct Crop {
     shade: Entity<SliderState>,
     /// Где держат фото и где была середина, когда его взяли.
     held: Option<((f32, f32), (f32, f32))>,
+    /// Номер загрузки: опоздавшая от прежнего открытия не подменит фото.
+    seq: u64,
     _listen: [Subscription; 2],
 }
 
@@ -89,6 +91,7 @@ struct Drag {
     text: Text,
     layer: Layer,
     is_moving: bool,
+    seq: u64,
 }
 
 struct Parts {
@@ -111,6 +114,10 @@ impl Hand {
         if let Some(parts) = self.parts.take() {
             self.old.extend(parts.under.into_iter().chain(parts.over));
         }
+    }
+
+    pub fn is_building(&self) -> bool {
+        !self.working.is_empty()
     }
 
     pub fn let_go(&mut self) {
@@ -174,7 +181,10 @@ impl Workspace {
 
     /// Кадр с ещё не собранными правками.
     fn hand_scene(&self) -> Option<Scene> {
-        self.working().map(|working| working.scene.clone()).or_else(|| self.scene().cloned())
+        let mut scene =
+            self.working().map(|working| working.scene.clone()).or_else(|| self.scene().cloned())?;
+        scene.part_ids();
+        Some(scene)
     }
 
     /// Пока версия собирается, рамки стоят по новым местам, а не по прежним.
@@ -257,11 +267,16 @@ impl Workspace {
                     Ok(_) => {}
                     Err(error) => {
                         view.notice = Some(format!("Правка не сохранилась: {error}"));
-                        view.hand.of = None;
+                        if view.hand.of == Some((id, from)) {
+                            view.hand.of = None;
+                        }
                         let _ = std::fs::remove_dir_all(&dir);
                     }
                 }
-                if view.hand.drag.is_none() {
+                if view.chat().is_some_and(|chat| chat.id == id)
+                    && view.hand.drag.is_none()
+                    && view.hand.crop.is_none()
+                {
                     view.hand.forget_parts();
                 }
                 cx.notify();
@@ -338,7 +353,8 @@ impl Workspace {
         let Some((scene, text)) = self.picked() else { return };
         let layer = layer_of(&text, scene.format);
         self.hand.is_picking_font = false;
-        self.hand.drag = Some(Drag { kind, from, now: from, text, layer, is_moving: false });
+        self.hand.drag =
+            Some(Drag { kind, from, now: from, text, layer, is_moving: false, seq: self.hand.turn });
         cx.notify();
     }
 
@@ -447,7 +463,11 @@ impl Workspace {
         let (Some(slide), client) = (scene.slides.get(self.slide).cloned(), chat.client_id) else { return };
         let (store, format) = (hub(cx).store.clone(), scene.format);
         let at = center(&layer_of(&text, format));
-        let id = text.id.clone();
+        self.hand.turn += 1;
+        let seq = self.hand.turn;
+        if let Some(drag) = &mut self.hand.drag {
+            drag.seq = seq;
+        }
         let work = cx.background_spawn(async move {
             let under = render::without(&slide, format, &text.id, &|name| store.file(client, name))?;
             let over = render::lettering(&[text], format)?;
@@ -456,7 +476,7 @@ impl Workspace {
         cx.spawn(async move |view, cx| {
             let Ok((under, over)) = work.await else { return };
             let _ = view.update(cx, |view, cx| {
-                if view.hand.drag.as_ref().is_some_and(|drag| drag.text.id == id) {
+                if view.hand.drag.as_ref().is_some_and(|drag| drag.seq == seq) {
                     view.hand.forget_parts();
                     view.hand.parts = Some(Parts { under: Some(under), over: Some(over), center: at });
                     cx.notify();
@@ -487,8 +507,19 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Перед тем, что заберёт кадр: набранное дописывается, а незаконченная сборка не даёт идти дальше.
+    pub fn settle_hand(&mut self, cx: &mut Context<Self>) -> bool {
+        self.finish_writing(cx);
+        if !self.is_assembling() {
+            return true;
+        }
+        self.notice = Some("Кадр ещё собирается. Повторите через секунду".into());
+        cx.notify();
+        false
+    }
+
     /// Пустые слова прежний текст не стирают: для этого есть «Удалить».
-    fn finish_writing(&mut self, cx: &mut Context<Self>) {
+    pub fn finish_writing(&mut self, cx: &mut Context<Self>) {
         let Some(writing) = self.hand.writing.take() else { return };
         let words = writing.input.read(cx).value().trim().to_owned();
         cx.notify();
@@ -545,7 +576,9 @@ impl Workspace {
         ];
         self.hand.picked = None;
         self.hand.forget_parts();
-        self.hand.crop = Some(Crop { slide: slide.clone(), zoom, shade, held: None, _listen: listen });
+        self.hand.turn += 1;
+        let seq = self.hand.turn;
+        self.hand.crop = Some(Crop { slide: slide.clone(), zoom, shade, held: None, seq, _listen: listen });
         window.focus(&self.focus, cx);
         let store = hub(cx).store.clone();
         let work = cx.background_spawn(async move {
@@ -556,13 +589,15 @@ impl Workspace {
         cx.spawn(async move |view, cx| {
             let done = work.await;
             let _ = view.update(cx, |view, cx| {
+                if view.hand.crop.as_ref().is_none_or(|crop| crop.seq != seq) {
+                    return;
+                }
                 match done {
-                    Ok((under, over)) if view.hand.crop.is_some() => {
+                    Ok((under, over)) => {
                         view.hand.forget_parts();
                         view.hand.parts =
                             Some(Parts { under: Some(under), over: Some(over), center: (0.5, 0.5) });
                     }
-                    Ok(_) => {}
                     Err(error) => {
                         view.hand.crop = None;
                         view.notice = Some(format!("Фото не открылось: {error}"));

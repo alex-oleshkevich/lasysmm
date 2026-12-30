@@ -365,6 +365,7 @@ impl Workspace {
                 .child(ui::photo(picture.clone()).w(px(72.0)).h(px(90.0)).rounded(px(4.0)))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.save_field(cx);
+                    view.finish_writing(cx);
                     view.hand.let_go();
                     view.slide = i;
                     cx.notify();
@@ -442,6 +443,9 @@ impl Workspace {
     }
 
     fn move_slide(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if !self.settle_hand(cx) {
+            return;
+        }
         self.save_field(cx);
         // После перестановки под тем же номером другой кадр.
         self.saved = None;
