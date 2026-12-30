@@ -815,7 +815,11 @@ impl Work {
                 if is_source && call.name == "read_page" {
                     let url = arguments::<ReadPage>(call)?.url;
                     // Профиль открыт и по имени от модели, поэтому ссылкам с него веры нет.
-                    if search::is_profile(&url) {
+                    // Короткая ссылка тоже может привести в профиль: смотрим и на то, куда пришли.
+                    let arrived = content.lines().next().unwrap_or_default().trim_start_matches("Адрес: ");
+                    let is_profile =
+                        |address: &str| search::is_profile(address.split('?').next().unwrap_or(""));
+                    if is_profile(&url) || is_profile(arrived) {
                         self.learn(&profile_addresses(&content))?;
                     } else if self.is_given(&url)? {
                         // Страница могла повторить адрес, который модель сама вписала в ссылку.
