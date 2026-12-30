@@ -68,10 +68,9 @@ Select shots by function, not prettiness. Keep a beautiful generated shot only i
 - Temporal logic: if a cup is full, then empty, then full, the timeline needs a reason.
 - Spatial scale: avoid cutting from macro to wide if the viewer cannot identify the object being magnified.
 
-When continuity fails, choose one:
+When continuity fails:
 
 - Hide it: cut away, crop, use a reaction, or trim unstable frames.
-- Regenerate/replace it: if the continuity problem corrupts identity, factual claims, product trust, or safety.
 
 ## Montage
 

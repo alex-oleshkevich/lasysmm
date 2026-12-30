@@ -87,6 +87,4 @@ Diagnose lighting failures by visible symptom:
 - **Blown highlights**: specify "retain detail in lamp shade/forehead/logo," lower practical intensity, use soft rolloff.
 - **Plastic skin**: ask for natural skin texture, broad soft source, no beauty-retouch haze, no over-smoothed speculars.
 - **Chaotic product reflections**: specify the reflected environment: white cards, black flags, strip softbox, clean studio, no room clutter.
-- **Inconsistent shot sequence**: restate lighting bible and regenerate the outlier only.
 - **Wrong time of day**: describe shadow length, sun height, color, and sky fill; do not rely on "morning" or "night" alone.
-When iterating, change one lighting variable at a time unless the output is fundamentally wrong.

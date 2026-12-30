@@ -50,5 +50,3 @@ Calibrate to the reference, but never set the count to zero.
 - At least three located imperfections, each with a place.
 - Sharpness and grading clauses present.
 - Anything the model likes to add but the brief does not contain — glasses, earrings, a second person, signage, captions — is listed as absent.
-## When the result still misses the reference
-Treat every mismatch as a variable that was under-specified, not as a bad roll. Split the offending description into finer sub-facts, add or sharpen its `Constraints` line, and re-run the same prompt — one change per iteration. Re-rolling an unchanged prompt returns the prior.

@@ -25,7 +25,7 @@ Before generating, fix the **Style DNA** in four lines:
 - **Material language** — the specific physical ingredients, listed densely. Whatever carries the style: torn edges and tape, or risograph misregistration, or letterpress bite, or airbrush gradients.
 - **Structural rule** — what the material is allowed to do. Usually the line between a real style and a costume version of it: "paper layers are the composition" vs "paper is a border effect".
 - **Color direction** — a default plus one or two named alternatives, each tied to a mood the user might ask for.
-After generating, run the **Reject Checklist**. Reject and re-prompt naming the specific failure — do not accept and patch. Generic entries that apply to almost any style:
+After generating, run the **Reject Checklist**. Generic entries that apply to almost any style:
 - The style has been reduced to a decorative border around an otherwise clean layout.
 - The result looks like a generic template for the format (event flyer, certificate, dashboard, presentation page).
 - The subject sits in a clean rectangular frame when the style calls for it to be embedded.

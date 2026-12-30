@@ -59,8 +59,6 @@ Why it works: it scores the ethical stance, not just the sadness.
 
 ## Iteration and repair
 
-When music is "wrong," diagnose before regenerating:
-
 | Symptom | Likely cause | Repair |
 |---|---|---|
 | Feels cheesy | Over-explicit emotion, generic harmony, too many trailer devices | Reduce arrangement, change harmony, score subtext, use silence. |

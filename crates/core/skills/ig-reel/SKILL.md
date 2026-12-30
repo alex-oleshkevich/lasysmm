@@ -18,8 +18,6 @@ LAST 3s       THE PAYOFF  deliver what the hook promised, then the single ask.
 LAST LINE     THE LOOP    echo one word from the hook so the replay lands clean.
 ```
 
-Length: 15 to 45 seconds is the working range.
-
 ## The loop
 
 **Pick three hooks, not one.** Choose

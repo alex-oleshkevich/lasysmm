@@ -587,7 +587,9 @@ impl Work {
                 messages.push(json!({ "role": "user", "content": pictures }));
             }
             messages.extend(news);
-            self.now("Думаю");
+            if reply.calls.iter().any(|call| call.name != "open_skill") {
+                self.now("Думаю");
+            }
         }
         Err(anyhow!("слишком много шагов, остановился").into())
     }
@@ -851,7 +853,7 @@ impl Work {
             }
             "open_skill" => {
                 let OpenSkill { name } = arguments(call)?;
-                Ok(Done::Text(skills::open(&name)?.to_owned()))
+                Ok(Done::Text(skills::open(&name)?))
             }
             "search" => {
                 let Search { query } = arguments(call)?;
