@@ -200,7 +200,7 @@ impl Workspace {
                         .items_center()
                         .text_size(px(13.0))
                         .text_color(c.dim)
-                        .child(*label)
+                        .child(ui::text(*label))
                 }))
                 .child(
                     div()
@@ -220,6 +220,8 @@ impl Workspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                                // Протяжка по дорожке ставит отрезок, а не выделяет текст.
+                                cx.stop_propagation();
                                 view.start_pull(event, window, cx);
                             }),
                         )
