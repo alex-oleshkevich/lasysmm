@@ -156,8 +156,7 @@ fn is_due(chat: &Chat, now: i64, typed_at: i64) -> bool {
     let quiet = seconds("LASYSMM_QUIET_SECONDS", 120);
     let pause = seconds("LASYSMM_PAUSE_SECONDS", 900);
     // Сервис сломан, а нового не сказали: каждый следующий повтор ждёт вдвое дольше.
-    let repeats = if chat.said_at > chat.noted_at { 0 } else { chat.failed_notes.saturating_sub(1).min(16) };
-    let pause = pause << repeats;
+    let pause = pause << chat.failed_notes.saturating_sub(1).min(16);
     now - chat.said_at.max(typed_at) >= quiet && now - chat.noted_at >= pause && now - chat.said_at < WEEK
 }
 
@@ -341,22 +340,22 @@ fn can_repeat(error: &LlmError) -> bool {
 }
 
 /// Отметка стоит до запроса: закрытое на полпути приложение не заплатит второй раз.
-fn take_up(chat: &mut Chat, now: i64) -> (Vec<String>, u32) {
+fn take_up(chat: &mut Chat, now: i64) -> Vec<String> {
     let (said, upto) = heard(chat);
-    // Новые слова начинают счёт неудач заново.
-    let failed_notes = if chat.said_at > chat.noted_at { 0 } else { chat.failed_notes };
     (chat.noting, chat.noted) = (chat.noted, upto);
-    (chat.is_released, chat.failed_notes) = (false, 0);
+    chat.is_released = false;
     if !said.is_empty() {
         chat.noted_at = now;
     }
-    (said, failed_notes)
+    said
 }
 
 /// Сообщения ждут следующего разбора. Ошибку сервера могли посчитать, поэтому такие повторы редеют.
-fn put_back(chat: &mut Chat, error: &LlmError, failed_notes: u32) {
+fn put_back(chat: &mut Chat, error: &LlmError, now: i64) {
     chat.noted = chat.noting.min(chat.noted);
-    chat.failed_notes = failed_notes + u32::from(matches!(error, LlmError::Server(_)));
+    // Пауза идёт от ошибки, а не от запроса: компьютер мог спать, пока она не пришла.
+    chat.noted_at = now;
+    chat.failed_notes += u32::from(matches!(error, LlmError::Server(_)));
 }
 
 fn tool(name: &str, lists: &[&str]) -> Value {
@@ -547,7 +546,7 @@ impl Agents {
         let id = chat.id;
         // Список прочитан раньше: с тех пор агент мог начать работу и сдвинуть сообщения.
         let taken = store.edit_chat(id, |chat| is_due(chat, now, typed_at).then(|| take_up(chat, now)))?;
-        let Some((said, failed_notes)) = taken else { return Ok(()) };
+        let Some(said) = taken else { return Ok(()) };
         if said.is_empty() {
             return Ok(());
         }
@@ -575,10 +574,13 @@ impl Agents {
         let meter = Meter::chat(store, id);
         let noted: Noted =
             match ask(settings, &meter, OBSERVE, input, tool("noted", &["client", "everyone"])).await {
-                Ok(reply) => reply.and_then(|reply| serde_json::from_value(reply).ok()).unwrap_or_default(),
+                Ok(reply) => {
+                    store.edit_chat(id, |chat| chat.failed_notes = 0)?;
+                    reply.and_then(|reply| serde_json::from_value(reply).ok()).unwrap_or_default()
+                }
                 Err(Failed { error, can_repeat }) => {
                     if can_repeat {
-                        store.edit_chat(id, |chat| put_back(chat, &error, failed_notes))?;
+                        store.edit_chat(id, |chat| put_back(chat, &error, self::now()))?;
                     }
                     // Без связи и денег остальные чаты добирать незачем.
                     if matches!(error, LlmError::Offline | LlmError::Money | LlmError::Key) {
@@ -710,31 +712,33 @@ mod tests {
         let mut chat = Chat { said_at: 1000, noted: 1, ..Chat::default() };
         chat.messages = vec![user("Уже разобрано"), user("Фон всегда белый")];
         let mut asked = Vec::new();
-        for now in (1120..1000 + 2 * WEEK).step_by(10) {
+        let mut now = 1120;
+        while now < 1000 + 2 * WEEK {
             if is_due(&chat, now, 0) {
-                let (said, failed_notes) = take_up(&mut chat, now);
-                assert_eq!(said, ["Фон всегда белый"]);
+                assert_eq!(take_up(&mut chat, now), ["Фон всегда белый"]);
                 assert!(!is_due(&chat, now + 3 * 900, 0));
-                assert!(can_repeat(&LlmError::Server(503)));
-                put_back(&mut chat, &LlmError::Server(503), failed_notes);
-                chat.is_released = true;
                 asked.push(now);
+                // Ошибка приходит не сразу, а между ними бывает отказ другого рода.
+                now += 1200;
+                let error = if asked.len() == 3 { LlmError::Rate } else { LlmError::Server(503) };
+                assert!(can_repeat(&error));
+                put_back(&mut chat, &error, now);
+                chat.is_released = true;
+                assert!(!is_due(&chat, now + 890, 0));
             }
+            now += 10;
         }
-        assert!(asked[1] - asked[0] >= 900);
-        assert!((5..=10).contains(&asked.len()), "{asked:?}");
-        // Отказ другого рода между ними счёт не обнуляет.
-        let failed = chat.failed_notes;
-        put_back(&mut chat, &LlmError::Rate, failed);
-        assert_eq!(chat.failed_notes, failed);
-        // Новые слова обычной паузы не удлиняют, и прежние идут вместе с ними.
+        assert!(asked.windows(3).all(|a| a[2] - a[1] >= a[1] - a[0]), "{asked:?}");
+        assert!((5..=11).contains(&asked.len()), "{asked:?}");
+        // «Повторить» в чате счёт не обнуляет, новые слова обнуляют, и прежние идут вместе с ними.
+        (chat.noted_at, chat.said_at) = (now - 1, now);
+        assert!(!is_due(&chat, now + 900, 0));
         chat.messages.push(user("Пишем на вы"));
-        chat.said_at = chat.noted_at + 1000;
+        chat.stamp();
         let now = chat.said_at + 120;
         assert!(is_due(&chat, now, 0));
-        let (said, failed_notes) = take_up(&mut chat, now);
-        assert_eq!(said, ["Фон всегда белый", "Пишем на вы"]);
-        put_back(&mut chat, &LlmError::Server(500), failed_notes);
+        assert_eq!(take_up(&mut chat, now), ["Фон всегда белый", "Пишем на вы"]);
+        put_back(&mut chat, &LlmError::Server(500), now);
         assert!(!is_due(&chat, now + 890, 0) && is_due(&chat, now + 900, 0));
         // Оборванный посреди ответ могли посчитать: он не повторяется.
         assert!(!can_repeat(&LlmError::Network) && !can_repeat(&LlmError::Timeout));
