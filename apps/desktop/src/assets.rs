@@ -30,6 +30,7 @@ icons!(
     "file",
     "grid",
     "heart",
+    "mic",
     "music",
     "pause",
     "plane",
