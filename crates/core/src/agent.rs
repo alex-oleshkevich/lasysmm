@@ -491,12 +491,24 @@ fn is_silent(chat: &Chat, read: usize) -> bool {
         })
 }
 
-fn tools_for(kind: ChatKind, silent: bool) -> Vec<Value> {
-    match kind {
+fn tools_for(kind: ChatKind, silent: bool, publishes: bool) -> Vec<Value> {
+    let mut tools = match kind {
         ChatKind::About => prompt::recon_tools(),
         ChatKind::Post if silent => prompt::silent_tools(),
         ChatKind::Post => prompt::post_tools(),
+    };
+    // Без сервера публикации инструменту неоткуда взять посты.
+    if !publishes {
+        tools.retain(|tool| tool["function"]["name"] != "insta");
     }
+    tools
+}
+
+/// Из прочитанного профиля знакомы только его адрес и картинки: на него ссылаются, с него берут аватар.
+fn profile_addresses(page: &str) -> String {
+    let own = page.lines().next().unwrap_or_default();
+    let pictures = page.split_once("\nКартинки:\n").and_then(|(_, rest)| rest.split_once("\nСсылки:"));
+    format!("{own}\n{}", pictures.map_or("", |(pictures, _)| pictures))
 }
 
 fn is_offered(tools: &[Value], name: &str) -> bool {
@@ -727,7 +739,7 @@ impl Work {
         self.read.store(from_person(&chat).count(), Ordering::Relaxed);
         *media::lock(&self.base) = base(&chat);
         let mut silent = is_silent(&chat, self.read.load(Ordering::Relaxed));
-        let mut tools = tools_for(chat.kind, silent);
+        let mut tools = tools_for(chat.kind, silent, self.settings.publishes);
 
         for _ in 0..MAX_STEPS {
             let reply = self.ask(&llm, &messages, &tools).await?;
@@ -746,7 +758,7 @@ impl Work {
             let asked_with = tools.clone();
             if silent {
                 silent = is_silent(&self.store.chat(self.chat_id)?, self.read.load(Ordering::Relaxed));
-                tools = tools_for(chat.kind, silent);
+                tools = tools_for(chat.kind, silent, self.settings.publishes);
             }
             if reply.calls.is_empty() {
                 if !is_asked {
@@ -800,10 +812,20 @@ impl Work {
                     Err(Failed::Tool(error)) => format!("Не вышло: {error:#}"),
                     Err(Failed::Llm(error)) => return Err(error.into()),
                 };
-                // Страница могла повторить адрес, который модель сама вписала в ссылку.
-                if is_source
-                    && (call.name != "read_page" || self.is_given(&arguments::<ReadPage>(call)?.url)?)
-                {
+                if is_source && call.name == "read_page" {
+                    let url = arguments::<ReadPage>(call)?.url;
+                    // Профиль открыт и по имени от модели, поэтому ссылкам с него веры нет.
+                    // Короткая ссылка тоже может привести в профиль: смотрим и на то, куда пришли.
+                    let arrived = content.lines().next().unwrap_or_default().trim_start_matches("Адрес: ");
+                    let is_profile =
+                        |address: &str| search::is_profile(address.split('?').next().unwrap_or(""));
+                    if is_profile(&url) || is_profile(arrived) {
+                        self.learn(&profile_addresses(&content))?;
+                    } else if self.is_given(&url)? {
+                        // Страница могла повторить адрес, который модель сама вписала в ссылку.
+                        self.learn(&content)?;
+                    }
+                } else if is_source {
                     self.learn(&content)?;
                 }
                 messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": content }));
@@ -835,7 +857,7 @@ impl Work {
     /// Чужая страница может уговорить модель собрать адрес с данными клиента внутри и так их унести.
     /// Поэтому словам самой модели тут веры нет, а в документ она новых адресов внести не может.
     fn check_address(&self, address: &str) -> Result<()> {
-        if self.is_said(|text| search::names_site(text, address))? {
+        if search::is_profile(address) || self.is_said(|text| search::names_site(text, address))? {
             return Ok(());
         }
         self.check_given(address)
@@ -2328,9 +2350,9 @@ mod tests {
         let recon = Chat { messages: vec![said("")], kind: ChatKind::About, ..Chat::default() };
         assert!(!is_silent(&recon, 1));
         for name in ["ideas", "build", "make_image", "make_video", "compose"] {
-            assert!(!is_offered(&tools_for(ChatKind::Post, true), name), "{name}");
-            assert!(!is_offered(&tools_for(ChatKind::About, false), name), "{name}");
-            assert!(is_offered(&tools_for(ChatKind::Post, false), name), "{name}");
+            assert!(!is_offered(&tools_for(ChatKind::Post, true, false), name), "{name}");
+            assert!(!is_offered(&tools_for(ChatKind::About, false, false), name), "{name}");
+            assert!(is_offered(&tools_for(ChatKind::Post, false, false), name), "{name}");
         }
     }
 
