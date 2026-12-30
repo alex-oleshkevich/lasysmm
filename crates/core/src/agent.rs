@@ -743,7 +743,7 @@ impl Work {
             *media::lock(&self.seen) = (before, *media::lock(&self.base));
             let (news, is_asked) = self.news().await?;
             // Пока агент работал, человек мог написать, что делать: тогда со следующего шага собирать можно.
-            let offered = tools.clone();
+            let asked_with = tools.clone();
             if silent {
                 silent = is_silent(&self.store.chat(self.chat_id)?, self.read.load(Ordering::Relaxed));
                 tools = tools_for(chat.kind, silent);
@@ -764,13 +764,11 @@ impl Work {
             messages.push(assistant(&text, &reply.calls));
             self.now(&label(&reply.calls, self.store.next_version(self.chat_id)?));
 
+            let offered = &asked_with;
             let results = join_all(reply.calls.iter().map(|call| async move {
                 // Модель может позвать и то, чего ей не давали.
-                if !is_offered(&offered, &call.name) {
-                    return Err(Failed::Tool(anyhow!(
-                        "{} сейчас недоступен: если не ясно, что нужно, спроси человека",
-                        call.name
-                    )));
+                if !is_offered(offered, &call.name) {
+                    return Err(Failed::Tool(anyhow!("инструмент {} сейчас недоступен", call.name)));
                 }
                 self.call(call).await
             }))
