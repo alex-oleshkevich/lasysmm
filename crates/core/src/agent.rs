@@ -482,12 +482,21 @@ fn from_person(chat: &Chat) -> impl Iterator<Item = &Message> {
     chat.messages.iter().filter(|message| is_from_person(message))
 }
 
-/// Пришли только файлы: ни слов, ни меток, ни готового поста.
-fn is_silent(chat: &Chat) -> bool {
-    chat.version.is_none()
-        && from_person(chat).all(|message| {
+/// В чате поста пришли только файлы: ни слов, ни меток, ни готового поста. `read` — сколько сообщений человека видела модель.
+fn is_silent(chat: &Chat, read: usize) -> bool {
+    chat.kind == ChatKind::Post
+        && chat.version.is_none()
+        && from_person(chat).take(read).all(|message| {
             matches!(message, Message::User { text, marks, .. } if text.trim().is_empty() && marks.is_empty())
         })
+}
+
+fn tools_for(kind: ChatKind, silent: bool) -> Vec<Value> {
+    match kind {
+        ChatKind::About => prompt::recon_tools(),
+        ChatKind::Post if silent => prompt::silent_tools(),
+        ChatKind::Post => prompt::post_tools(),
+    }
 }
 
 fn edited(part: Part, version: Option<u32>, was: &str, now: &str) -> Value {
@@ -713,12 +722,8 @@ impl Work {
         }
         self.read.store(from_person(&chat).count(), Ordering::Relaxed);
         *media::lock(&self.base) = base(&chat);
-        let mut silent = is_silent(&chat);
-        let mut tools = match chat.kind {
-            ChatKind::About => prompt::recon_tools(),
-            ChatKind::Post if silent => prompt::silent_tools(),
-            ChatKind::Post => prompt::post_tools(),
-        };
+        let mut silent = is_silent(&chat, self.read.load(Ordering::Relaxed));
+        let mut tools = tools_for(chat.kind, silent);
 
         for _ in 0..MAX_STEPS {
             let reply = self.ask(&llm, &messages, &tools).await?;
@@ -733,11 +738,11 @@ impl Work {
             let before = self.read.load(Ordering::Relaxed);
             *media::lock(&self.seen) = (before, *media::lock(&self.base));
             let (news, is_asked) = self.news().await?;
-            // Слова пришли, пока агент смотрел файлы: со следующего шага собирать можно.
+            // Пока агент работал, человек мог написать, что делать: тогда со следующего шага собирать можно.
             let was_silent = silent;
-            if silent && is_asked {
-                silent = false;
-                tools = prompt::post_tools();
+            if silent {
+                silent = is_silent(&self.store.chat(self.chat_id)?, self.read.load(Ordering::Relaxed));
+                tools = tools_for(chat.kind, silent);
             }
             if reply.calls.is_empty() {
                 if !is_asked {
@@ -2306,13 +2311,17 @@ mod tests {
             let files = vec!["files/а.jpg".into()];
             Message::User { text: text.into(), marks: Vec::new(), version: None, files }
         };
-        let mut chat = Chat { messages: vec![said(" ")], ..Chat::default() };
-        assert!(is_silent(&chat));
+        let mut chat = Chat { messages: vec![said(" "), said("")], ..Chat::default() };
+        assert!(is_silent(&chat, 2));
         chat.messages.push(said("сделай пост"));
-        assert!(!is_silent(&chat));
+        // Пока модель этих слов не видела, заказывать по ним нечего.
+        assert!(is_silent(&chat, 2));
+        assert!(!is_silent(&chat, 3));
         // Файл к уже готовому посту: что с ним делать, видно по разговору.
         let made = Chat { messages: vec![said("")], version: Some(1), ..Chat::default() };
-        assert!(!is_silent(&made));
+        assert!(!is_silent(&made, 1));
+        let recon = Chat { messages: vec![said("")], kind: ChatKind::About, ..Chat::default() };
+        assert!(!is_silent(&recon, 1));
     }
 
     #[test]
