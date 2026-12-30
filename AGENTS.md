@@ -28,6 +28,9 @@ uvx --from apm-cli==0.40.2 apm install
 
 Edit own skills in `.apm/skills/`. `.claude/skills` and `.agents/skills` are generated.
 
+`epic-orchestrator` ends with an approval gate, a local merge and no push. Here that ending does not apply: finish through a pull
+request, reviewed and merged as `~/.claude/AGENTS.md` says.
+
 ## Builds
 
 `cargo` on this computer is a queue for all projects: three builds at once, a wait can last over an hour. Each command takes its own
