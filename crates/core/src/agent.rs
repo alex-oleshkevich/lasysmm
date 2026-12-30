@@ -1964,22 +1964,18 @@ impl Work {
         .await
         .map_err(anyhow::Error::from)?;
         let aspect = if matches!(asked.format, Format::Story | Format::Reel) { "9:16" } else { "4:5" };
-        let about = format!(": {} {:?}", asked.prompt, asked.references);
+        let about = format!("{} {:?}", asked.prompt, asked.references);
         let head = format!(", {:?}, {aspect}, ", asked.kind);
         let print = references.as_ref().ok().map(|references| print_of(references));
-        let ready = self.made_before("картинка", |made| {
-            // Без вида, формата и отпечатка картинки записывала прежняя версия приложения.
-            // Исходник мог пропасть: за готовое всё равно второй раз не платят.
-            let rest = made.strip_prefix(&head).and_then(|made| made.strip_suffix(&about));
-            made == about || rest.is_some_and(|was| print.as_ref().is_none_or(|print| print == was))
-        })?;
+        let ready =
+            self.made_before("картинка", |made| is_drawn(made, &head, print.as_deref(), &about))?;
         if let Some(name) = ready {
             let seen = self.pictures(client_id, std::slice::from_ref(&name)).await?;
             let ready = Done::Look(format!("Уже готово, файл «{name}»."), seen);
             return Ok(Done::Reused("Взял готовую картинку", Box::new(ready)));
         }
         let references = references?;
-        let order = format!("{head}{}{about}", print_of(&references));
+        let order = format!("{head}{}: {about}", print_of(&references));
         let question =
             if asked.kind == ImageKind::Edit { texts::EDIT_QUESTION } else { texts::IMAGE_QUESTION };
         let ask = order_of(call, &llm, question, &references);
@@ -2117,6 +2113,15 @@ fn find_made(made: &[String], kind: &str, is_same: impl Fn(&str) -> bool) -> Opt
         let (name, about) = made.strip_prefix(kind)?.strip_prefix(" «")?.split_once('»')?;
         is_same(about).then(|| name.to_owned())
     })
+}
+
+/// Исходник мог пропасть, тогда `print` нет: за готовое всё равно второй раз не платят.
+fn is_drawn(made: &str, head: &str, print: Option<&str>, about: &str) -> bool {
+    let Some((was, made)) = made.strip_prefix(head).and_then(|made| made.split_once(": ")) else {
+        // Без вида, формата и отпечатка картинки записывала прежняя версия приложения.
+        return made.strip_prefix(": ") == Some(about);
+    };
+    made == about && print.is_none_or(|print| print == was)
 }
 
 /// Отказ ничего не стоил, а в его тексте обычно сказано, что поправить.
@@ -2747,6 +2752,19 @@ mod tests {
             other => format!("{other:?}"),
         };
         (last, media::lock(service).orders.join(" "))
+    }
+
+    #[test]
+    fn a_ready_picture_is_taken_only_for_the_same_order() {
+        let head = ", Edit, 4:5, ";
+        let made = ", Edit, 4:5, print: зима: красный шарф [\"files/а.jpg\"]";
+        let same = "зима: красный шарф [\"files/а.jpg\"]";
+        assert!(is_drawn(made, head, Some("print"), same));
+        assert!(!is_drawn(made, head, Some("другой"), same));
+        // Исходника уже нет: своя правка находится, похожая чужая — нет.
+        assert!(is_drawn(made, head, None, same));
+        assert!(!is_drawn(made, head, None, "красный шарф [\"files/а.jpg\"]"));
+        assert!(is_drawn(&format!(": {same}"), head, None, same));
     }
 
     #[tokio::test]
