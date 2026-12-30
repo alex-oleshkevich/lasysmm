@@ -459,7 +459,8 @@ fn body_error(status: u16, error: &Value) -> LlmError {
         StatusCode::TOO_MANY_REQUESTS => LlmError::Rate,
         StatusCode::REQUEST_TIMEOUT => LlmError::Timeout,
         status if status.is_server_error() => LlmError::Server(status.as_u16()),
-        _ => match error["message"].as_str() {
+        // У Ollama ошибка это просто строка.
+        _ => match error["message"].as_str().or(error.as_str()) {
             Some(message) => LlmError::Refused(message.chars().take(200).collect()),
             None => LlmError::Server(status),
         },
