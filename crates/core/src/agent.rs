@@ -313,15 +313,6 @@ pub fn answer_proposal(store: &Store, chat_id: i64, message: usize, is_accepted:
     })
 }
 
-fn has_ext(name: &str, known: &[&str]) -> bool {
-    let ext = Path::new(name).extension().unwrap_or_default().to_string_lossy().to_lowercase();
-    known.contains(&ext.as_str())
-}
-
-fn is_picture(name: &str) -> bool {
-    has_ext(name, &["jpg", "jpeg", "png", "webp"])
-}
-
 /// Те же куски в другом порядке — это один заход, а не два. Отрывки одной съёмки считаются разными кусками.
 fn check_pieces<'a>(
     scenes: impl Iterator<Item = &'a Scene>,
@@ -329,7 +320,9 @@ fn check_pieces<'a>(
     place: impl Fn(&str) -> PathBuf,
 ) -> Result<()> {
     // У снимка время внутри файла ничего не меняет.
-    let start = |clip: &Clip| if is_picture(&clip.file) { 0 } else { clip.from_ms / 1000 };
+    let start = |clip: &Clip| {
+        if library::kind(&clip.file) == Some(library::Kind::Picture) { 0 } else { clip.from_ms / 1000 }
+    };
     let sets: Vec<BTreeSet<_>> = scenes
         .filter(|scene| scene.is_video())
         .map(|scene| scene.clips.iter().map(|clip| (place(&clip.file), start(clip))).collect())
@@ -478,8 +471,8 @@ struct Work {
     /// Сколько она видела, когда просила нынешние инструменты.
     seen: AtomicUsize,
     has_video: AtomicBool,
-    /// Файлы, которые модель правда видела: только им она может дать описание.
-    looked: Mutex<HashSet<PathBuf>>,
+    /// Файлы, которые модель правда видела, и их размер: только им она может дать описание.
+    looked: Mutex<HashMap<PathBuf, u64>>,
 }
 
 enum Outcome {
@@ -931,15 +924,21 @@ impl Work {
             .filter_map(|name| Some((name.clone(), self.store.file(client_id, name).ok()?)))
             .collect();
         let shown = spawn_blocking(move || {
-            let parts = paths.into_iter().map(|(name, path)| (file_parts(&name, &path), path));
-            parts.filter(|(parts, _)| !parts.is_empty()).collect::<Vec<_>>()
+            let show = |(name, path): (String, PathBuf)| {
+                let size = path.metadata().map_or(0, |info| info.len());
+                (file_parts(&name, &path), path, size)
+            };
+            paths.into_iter().map(show).collect::<Vec<_>>()
         })
         .await?;
         let mut looked = self.looked.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(shown
             .into_iter()
-            .flat_map(|(parts, path)| {
-                looked.insert(path);
+            .flat_map(|(parts, path, size)| {
+                // Без картинки в ответе одни технические данные: описывать по ним нечего.
+                if parts.len() > 1 {
+                    looked.insert(path, size);
+                }
                 parts
             })
             .collect())
@@ -972,7 +971,10 @@ impl Work {
     fn describe_seen(&self, name: &str, about: &str) -> Result<()> {
         let path = self.store.file(self.client_id()?, name);
         let looked = self.looked.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let is_seen = path.is_ok_and(|path| looked.contains(&path));
+        // Файл могли заменить, пока модель отвечала.
+        let is_seen = path.is_ok_and(|path| {
+            looked.get(&path).is_some_and(|size| path.metadata().is_ok_and(|info| info.len() == *size))
+        });
         drop(looked);
         if is_seen {
             self.describe(name, about);

@@ -295,7 +295,7 @@ impl Workspace {
         let is_picked = place.is_some();
         let picture = div().size_full().rounded(px(7.0)).bg(c.track).map(|frame| match asset.kind {
             Kind::Sound => frame.flex().items_center().justify_center().child(ui::icon("music", 44.0, c.ink)),
-            _ if self.library.ready.contains_key(&asset.name) => {
+            _ if self.library.ready.get(&asset.name) == Some(&asset.modified) => {
                 frame.child(ui::photo(poster).size_full().rounded(px(7.0)))
             }
             _ => frame,

@@ -28,9 +28,12 @@ pub struct Asset {
 pub fn kind(name: &str) -> Option<Kind> {
     let ext = Path::new(name).extension()?.to_str()?.to_lowercase();
     match ext.as_str() {
-        "jpg" | "jpeg" | "png" | "webp" => Some(Kind::Picture),
-        "mp4" | "mov" | "m4v" | "webm" | "mkv" => Some(Kind::Video),
-        "mp3" | "wav" | "m4a" | "aac" | "ogg" | "flac" => Some(Kind::Sound),
+        "jpg" | "jpeg" | "jfif" | "png" | "webp" => Some(Kind::Picture),
+        "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi" | "3gp" | "mts" | "m2ts" | "mpg" | "mpeg" | "wmv"
+        | "ogv" => Some(Kind::Video),
+        "mp3" | "wav" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "flac" | "aif" | "aiff" | "wma" | "amr" => {
+            Some(Kind::Sound)
+        }
         _ => None,
     }
 }
@@ -47,6 +50,35 @@ pub fn assets(store: &Store, client_id: i64) -> Vec<Asset> {
         .collect()
 }
 
+const ENDINGS: [&str; 48] = [
+    "иями", "ями", "ами", "ого", "его", "ому", "ему", "ыми", "ими", "иях", "ией", "ая", "яя", "ое", "ее",
+    "ые", "ие", "ый", "ий", "ой", "ей", "ую", "юю", "ою", "ею", "ом", "ем", "ым", "им", "ам", "ям", "ах",
+    "ях", "ых", "их", "ов", "ев", "ья", "ью", "а", "я", "о", "е", "ы", "и", "у", "ю", "s",
+];
+
+/// Основы слова: окончание с виду не отличить от конца корня, поэтому их несколько.
+/// Рядом та же основа без беглой гласной: «лёд» и «льду», «шапок» и «шапка».
+fn stems(word: &str) -> Vec<(String, String)> {
+    let cut = ENDINGS.iter().filter_map(|end| word.strip_suffix(end)).filter(|stem| stem.chars().count() > 1);
+    std::iter::once(word)
+        .chain(cut)
+        .map(|stem| {
+            let full: Vec<char> = stem.chars().filter(|c| !matches!(c, 'ь' | 'ъ' | 'й')).collect();
+            let mut bare = full.clone();
+            if let [.., 'е' | 'о', last] = full[..]
+                && !"аеиоуыэюя".contains(last)
+            {
+                bare.remove(full.len() - 2);
+            }
+            (full.into_iter().collect(), bare.into_iter().collect())
+        })
+        .collect()
+}
+
+fn is_same_word(a: &[(String, String)], b: &[(String, String)]) -> bool {
+    a.iter().any(|(full, bare)| b.iter().any(|(other, thin)| full == other || full == thin || bare == other))
+}
+
 /// Каждое слово запроса есть в пути или в описании. Окончания не мешают: «синего шарфа» найдёт «синий шарф».
 pub fn is_match(query: &str, name: &str, about: &str) -> bool {
     if query.trim().is_empty() {
@@ -54,13 +86,13 @@ pub fn is_match(query: &str, name: &str, about: &str) -> bool {
     }
     let plain = |text: &str| text.to_lowercase().replace('ё', "е");
     let text = plain(&format!("{name} {about}"));
-    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).collect();
-    plain(query).split_whitespace().all(|asked| {
-        text.contains(asked)
-            || words.iter().any(|word| {
-                let same = word.chars().zip(asked.chars()).take_while(|(a, b)| a == b).count();
-                same >= 3 && word.chars().count() - same <= 3 && asked.chars().count() - same <= 3
-            })
+    let words: Vec<_> =
+        text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(stems).collect();
+    let query = plain(query);
+    let mut asked = query.split(|c: char| c.is_whitespace() || c == ',').filter(|word| !word.is_empty());
+    asked.all(|asked| {
+        let asked_stems = stems(asked);
+        text.contains(asked) || words.iter().any(|word| is_same_word(&asked_stems, word))
     })
 }
 
@@ -128,11 +160,28 @@ mod tests {
     #[test]
     fn words_are_found_in_any_form_but_all_of_them() {
         let (name, about) = ("files/kadr-2.jpg", "Синий шарф крупной вязки на снегу");
-        for query in ["шарф", "синего шарфа", "kadr", "СНЕГ", "вязка", ""] {
+        for query in ["шарф", "синего шарфа", "шарф, снег", "kadr", "СНЕГ", "вязка", ""]
+        {
             assert!(is_match(query, name, about), "{query}");
         }
         for query in ["шапка", "синяя шапка", "гитара"] {
             assert!(!is_match(query, name, about), "{query}");
+        }
+        for (query, about) in [
+            ("лёд", "коньки на льду"),
+            ("льда", "тонкий лёд"),
+            ("пса", "белый пёс"),
+            ("шапка", "пять шапок"),
+            ("день", "три дня"),
+            ("альбом", "страница альбома"),
+            ("горы", "снег в горах"),
+            ("окна", "вид из окон"),
+        ] {
+            assert!(is_match(query, "files/1.jpg", about), "{query}: {about}");
+        }
+        for (query, about) in [("горы", "ночной город"), ("бег", "древний бог"), ("кот", "синий кит")]
+        {
+            assert!(!is_match(query, "files/1.jpg", about), "{query}: {about}");
         }
     }
 }

@@ -13,6 +13,7 @@ use gpui_component::input::{InputEvent, RopeExt, TextareaState};
 use gpui_component::resizable::{HandleEdge, resize_handle};
 use gpui_component::{TitleBar, window_paddings};
 use lasysmm_core::agent::{add_client, answer_proposal, choose_idea, folder_for, hand_over, open_folder};
+use lasysmm_core::library::kind;
 use lasysmm_core::model::{Chat, ChatKind, Client, Draft, Mark, Message, Version};
 use lasysmm_core::store::{Store, write_whole};
 use lasysmm_core::{media, render, search};
@@ -816,6 +817,11 @@ impl Workspace {
                     paths
                         .iter()
                         .map(|path| {
+                            // Библиотека узнаёт файлы по имени: неизвестное имя в ней потерялось бы.
+                            if kind(&path.to_string_lossy()).is_none() {
+                                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                                anyhow::bail!("«{name}» не подойдёт: нужны снимки, видео или музыка");
+                            }
                             if render::open(path).is_ok() {
                                 return store.import_file(client, path);
                             }

@@ -9,6 +9,7 @@ use gpui::{
     ease_out_quint, img, prelude::*, px, svg,
 };
 use gpui_component::text::TextView;
+use lasysmm_core::library::{Kind, kind};
 use lasysmm_core::model::Client;
 use lasysmm_core::store::Store;
 
@@ -252,12 +253,8 @@ pub fn cover(dir: &Path) -> Option<PathBuf> {
 pub fn tile(client_id: i64, name: &str, size: f32, store: &Store, cx: &App) -> Option<Div> {
     let path = store.file(client_id, name).ok()?;
     let poster = store.poster(client_id, name);
-    let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-    let picture = if poster.is_file() {
-        Some(poster)
-    } else {
-        matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp").then_some(path)
-    };
+    let picture =
+        if poster.is_file() { Some(poster) } else { (kind(name) == Some(Kind::Picture)).then_some(path) };
     let c = colors(cx);
     let tile = div().size(px(size)).flex_none().rounded(px(6.0)).overflow_hidden();
     Some(match picture {

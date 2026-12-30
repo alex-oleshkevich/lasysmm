@@ -808,7 +808,11 @@ impl Store {
         if notes.len() > MAX_FILES {
             bail!("описаний уже слишком много");
         }
-        write_json(&dir.join(OWN).join(NOTES), &notes)
+        let bytes = serde_json::to_vec(&notes)?;
+        if bytes.len() as u64 > MAX_NOTES_BYTES {
+            bail!("описаний уже слишком много");
+        }
+        write_whole(&dir.join(OWN).join(NOTES), &bytes)
     }
 
     /// Сделанное агентом и приложенное в чат, новые сверху. Приложенное из папки клиента остаётся на своём месте.
@@ -839,7 +843,12 @@ impl Store {
 
     /// Пути от папки клиента вместе с подпапками, новые сверху.
     pub fn files(&self, client_id: i64) -> Vec<String> {
-        let files = self.walk(client_id, self.client_dir(client_id));
+        // Из-за множества исходников в папке сделанное агентом не должно выпасть из списка.
+        let mut files = self.materials(client_id);
+        let known: HashSet<String> = files.iter().map(|(_, name)| name.clone()).collect();
+        let rest = self.walk(client_id, self.client_dir(client_id));
+        files.extend(rest.into_iter().filter(|(_, name)| !known.contains(name)));
+        files.sort_by(|a, b| b.cmp(a));
         files.into_iter().map(|(_, name)| name).collect()
     }
 
