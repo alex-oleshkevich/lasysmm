@@ -6,10 +6,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use chrono::Local;
 use futures::future::join_all;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::task::{AbortHandle, spawn_blocking};
 use tokio::time::sleep;
 
@@ -586,7 +589,11 @@ fn hear(chat: &mut Chat, message: &Message, shown: Option<&Asked>) -> bool {
     }
     let Some(mut asked) = chat.asked.take() else { return false };
     let Message::User { text, marks, files, .. } = message else { return false };
-    asked.is_agreed = shown == Some(&asked)
+    // Ниже вопроса встало другое, например карточка выпуска: «да» относится уже к нему.
+    let is_last = chat.messages.iter().rfind(|message| !matches!(message, Message::Edited { .. }))
+        == Some(&Message::Agent { text: asked.question.clone() });
+    asked.is_agreed = is_last
+        && shown == Some(&asked)
         && marks.is_empty()
         && files.is_empty()
         && texts::agrees_to_pay(text, &asked.question);
@@ -722,8 +729,12 @@ impl Work {
                 // Вопрос о следующем заказе работу не заканчивает: оплаченное до него ещё понадобится.
                 chat.made.retain(|made| is_question || made.starts_with(ORDERED));
                 let (read, mut seen) = (self.read.load(Ordering::Relaxed), 0);
-                let answered = from_person(chat).take(read);
-                chat.answered = answered.filter(|message| matches!(message, Message::User { .. })).count();
+                // Просьба ещё выполняется: её «не запоминай» действует и после «да».
+                if !is_question {
+                    let answered = from_person(chat).take(read);
+                    chat.answered =
+                        answered.filter(|message| matches!(message, Message::User { .. })).count();
+                }
                 (late, chat.messages) = std::mem::take(&mut chat.messages).into_iter().partition(|message| {
                     let is_own = is_from_person(message);
                     seen += usize::from(is_own);
@@ -738,13 +749,17 @@ impl Work {
                 chat.asked = None;
             }
             push_steps(chat, live.map(|live| live.lines).unwrap_or_default());
-            if let Outcome::Answer(text) = &outcome
-                && !text.is_empty()
-                && !is_early
-            {
-                chat.messages.push(Message::Agent { text: text.clone() });
-            }
+            let answer = match &outcome {
+                Outcome::Answer(text) if !text.is_empty() && !is_early => {
+                    Some(Message::Agent { text: text.clone() })
+                }
+                _ => None,
+            };
+            // Вопрос о заказе стоит ниже карточек: отвечают на последнее.
+            let (above, below) = if is_question { (None, answer) } else { (answer, None) };
+            chat.messages.extend(above);
             chat.messages.extend(shown);
+            chat.messages.extend(below);
             match outcome {
                 Outcome::Answer(_) => {}
                 Outcome::Failed(error) => {
@@ -1513,12 +1528,11 @@ impl Work {
     /// Все платные заказы идут только отсюда. Без согласия `order` не начинается и возвращается `None`.
     async fn paid<T>(
         &self,
-        call: &Call,
-        llm: &Llm,
+        asked: &Asked,
         order: impl Future<Output = Result<T, LlmError>>,
     ) -> Result<Option<Result<T, LlmError>>> {
         // Согласие тратится до запроса: ни обрыв, ни «Остановить», ни перезапуск не закажут по нему ещё раз.
-        let agreed = self.take_consent(call, llm)?;
+        let agreed = self.take_consent(asked)?;
         if agreed.is_none() {
             return Ok(None);
         }
@@ -1529,12 +1543,9 @@ impl Work {
         Ok(Some(made))
     }
 
-    fn take_consent(&self, call: &Call, llm: &Llm) -> Result<Option<Asked>> {
-        self.store.edit_chat(self.chat_id, |chat| {
-            chat.asked.take_if(|asked| {
-                asked.is_agreed && *asked == Asked { is_agreed: true, ..order_of(call, llm, &asked.question) }
-            })
-        })
+    fn take_consent(&self, asked: &Asked) -> Result<Option<Asked>> {
+        let agreed = Asked { is_agreed: true, ..asked.clone() };
+        self.store.edit_chat(self.chat_id, |chat| chat.asked.take_if(|asked| *asked == agreed))
     }
 
     async fn save_picture(&self, asked: SavePicture) -> Result<Done, Failed> {
@@ -1736,8 +1747,9 @@ impl Work {
         let name = match ready {
             Some(name) => name,
             None => {
-                let Some(sound) = self.paid(call, &llm, llm.music(&prompt)).await? else {
-                    return Ok(Done::Ask(order_of(call, &llm, texts::MUSIC_QUESTION)));
+                let ask = order_of(call, &llm, texts::MUSIC_QUESTION, &[]);
+                let Some(sound) = self.paid(&ask, llm.music(&prompt)).await? else {
+                    return Ok(Done::Ask(ask));
                 };
                 let sound = sound?;
                 let ext = if sound.starts_with(b"RIFF") { "wav" } else { "mp3" };
@@ -1899,8 +1911,9 @@ impl Work {
         let aspect = if matches!(asked.format, Format::Story | Format::Reel) { "9:16" } else { "4:5" };
         let question =
             if asked.kind == ImageKind::Edit { texts::EDIT_QUESTION } else { texts::IMAGE_QUESTION };
-        let Some(drawn) = self.paid(call, &llm, llm.image(&asked.prompt, &references, aspect)).await? else {
-            return Ok(Done::Ask(order_of(call, &llm, question)));
+        let ask = order_of(call, &llm, question, &references);
+        let Some(drawn) = self.paid(&ask, llm.image(&asked.prompt, &references, aspect)).await? else {
+            return Ok(Done::Ask(ask));
         };
         let drawn = drawn.map_err(refused)?;
         let store = self.store.clone();
@@ -1924,7 +1937,7 @@ impl Work {
         call: &Call,
         asked: &AskedVideo,
         order: &str,
-    ) -> Result<Option<String>, Failed> {
+    ) -> Result<Result<String, Asked>, Failed> {
         if !(1..=MAX_VIDEO_SECONDS).contains(&asked.seconds) {
             return Err(anyhow!("длина видео — от 1 до {MAX_VIDEO_SECONDS} секунд").into());
         }
@@ -1937,10 +1950,11 @@ impl Work {
             None => None,
         };
         let ordered = llm.order_video(&asked.prompt, first_frame.as_deref(), asked.seconds);
-        let Some(id) = self.paid(call, llm, ordered).await? else { return Ok(None) };
+        let ask = order_of(call, llm, texts::VIDEO_QUESTION, first_frame.as_slice());
+        let Some(id) = self.paid(&ask, ordered).await? else { return Ok(Err(ask)) };
         let id = id.map_err(refused)?;
         self.remember_made(format!("{ORDERED} «{id}»{order}"))?;
-        Ok(Some(id))
+        Ok(Ok(id))
     }
 
     async fn make_video(&self, call: &Call, asked: AskedVideo) -> Result<Done, Failed> {
@@ -1972,10 +1986,10 @@ impl Work {
                             )
                             .into());
                         }
-                        let Some(id) = self.order_video(&llm, call, &asked, &order).await? else {
-                            return Ok(Done::Ask(order_of(call, &llm, texts::VIDEO_QUESTION)));
-                        };
-                        id
+                        match self.order_video(&llm, call, &asked, &order).await? {
+                            Ok(id) => id,
+                            Err(ask) => return Ok(Done::Ask(ask)),
+                        }
                     }
                 };
                 let ordered = format!("{ORDERED} «{id}»{order}");
@@ -2007,12 +2021,17 @@ impl Work {
     }
 }
 
-fn order_of(call: &Call, llm: &Llm, question: &str) -> Asked {
+fn order_of(call: &Call, llm: &Llm, question: &str, sources: &[Vec<u8>]) -> Asked {
+    let mut print = Sha256::new();
+    for source in sources {
+        print.update(Sha256::digest(source));
+    }
     Asked {
         question: question.into(),
         tool: call.name.clone(),
         arguments: call.arguments.clone(),
         model: llm.name(),
+        sources: BASE64_URL_SAFE_NO_PAD.encode(print.finalize()),
         is_agreed: false,
     }
 }
@@ -2378,7 +2397,6 @@ fn label(name: &str, next_version: u32, is_many: bool) -> Option<(String, String
 
 #[cfg(test)]
 mod tests {
-    use base64::Engine;
     use base64::prelude::BASE64_STANDARD;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2761,8 +2779,25 @@ mod tests {
             is(ask(&agents, settings, None, &[]).await, text, ordered);
         }
 
-        // Согласованный заказ сорвался до отправки: другой по тому же «да» не уходит.
         media::lock(&service).orders.clear();
+        // Пока заказ ждёт ответа, просьба не запоминать ещё действует.
+        is(
+            turn(&agents, Some("цену не запоминай"), &[wants(&[("make_image", "k")])]).await,
+            texts::IMAGE_QUESTION,
+            "",
+        );
+        assert!(has_refusal(&agents.store.chat(chat).unwrap(), is_told_to_forget));
+        // Ниже вопроса встала карточка выпуска: «да» уже не о заказе.
+        is(turn(&agents, Some("ещё"), &[wants(&[("make_image", "k")])]).await, texts::IMAGE_QUESTION, "");
+        agents.store.edit_chat(chat, |chat| chat.messages.push(Message::Release)).unwrap();
+        is(turn(&agents, Some("да"), &[]).await, "Понял.", "");
+        // Под тем же именем оказался другой снимок: спросим о нём заново.
+        is(turn(&agents, Some("ещё"), &[wants(&[("edit", "f")])]).await, texts::EDIT_QUESTION, "");
+        let other = render::jpeg(&image::RgbImage::from_pixel(8, 8, image::Rgb([200, 0, 0])), 90).unwrap();
+        fs::write(agents.store.file(client, "files/а.jpg").unwrap(), other).unwrap();
+        is(turn(&agents, Some("да"), &[]).await, texts::EDIT_QUESTION, "");
+
+        // Согласованный заказ сорвался до отправки: другой по тому же «да» не уходит.
         is(turn(&agents, Some("ещё"), &[wants(&[("edit", "f")])]).await, texts::EDIT_QUESTION, "");
         fs::remove_file(agents.store.file(client, "files/а.jpg").unwrap()).unwrap();
         is(turn(&agents, Some("да"), &[wants(&[("make_image", "g")])]).await, texts::IMAGE_QUESTION, "");

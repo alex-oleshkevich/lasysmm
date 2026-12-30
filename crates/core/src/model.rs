@@ -200,6 +200,8 @@ pub struct Asked {
     pub arguments: String,
     /// Сервис и модель: у другой и цена другая.
     pub model: String,
+    /// Отпечаток исходных снимков: под тем же именем может оказаться другой.
+    pub sources: String,
     pub is_agreed: bool,
 }
 

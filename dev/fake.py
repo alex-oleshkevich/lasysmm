@@ -613,6 +613,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(status, {"error": {"message": word, "code": status}})
                 return
         is_music = "audio" in body.get("modalities", [])
+        if is_music:
+            ORDERS.append(("music", body["model"]))
         text, calls = ("", []) if is_music else answer(messages)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")

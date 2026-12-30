@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -16,7 +16,7 @@ use lasysmm_core::agent::{
     add_client, answer_proposal, choose_idea, folder_for, hand_over, open_folder, swap_section,
 };
 use lasysmm_core::library::{kind, make_poster};
-use lasysmm_core::model::{Chat, ChatKind, Client, Draft, Mark, Message, Version};
+use lasysmm_core::model::{Asked, Chat, ChatKind, Client, Draft, Mark, Message, Version};
 use lasysmm_core::store::Store;
 use lasysmm_core::{media, render, search};
 
@@ -128,6 +128,8 @@ pub struct Workspace {
     pub open_steps: HashSet<usize>,
     pub open_groups: HashSet<String>,
     pub scroll: ScrollHandle,
+    /// Чат и вопрос о заказе, которые сейчас нарисованы: в базе уже может стоять новый.
+    pub painted: RefCell<Option<(i64, Asked)>>,
     pub picture: Rc<Cell<Bounds<Pixels>>>,
     pub player: Option<Entity<PlayerView>>,
     pub track: Option<Track>,
@@ -286,6 +288,7 @@ impl Workspace {
             open_steps: HashSet::new(),
             open_groups: HashSet::new(),
             scroll: ScrollHandle::new(),
+            painted: RefCell::default(),
             picture: Rc::default(),
             player: None,
             track: None,
@@ -616,6 +619,10 @@ impl Workspace {
         if matches!(self.place, Place::Library | Place::ClientSettings) {
             return;
         }
+        // Вопрос стоит в чате последним: выше по переписке его не видно.
+        let is_at_end = self.scroll.max_offset().y + self.scroll.offset().y < px(40.0);
+        let painted =
+            self.painted.borrow().clone().filter(|(id, _)| is_at_end && self.place == Place::Chat(*id));
         self.notice = None;
         self.save_field(cx);
         self.close_caption(cx);
@@ -641,9 +648,6 @@ impl Workspace {
             return;
         }
         let hub = hub(cx).clone();
-        // Вопрос стоит в чате последним: выше по переписке его не видно.
-        let is_seen = self.scroll.max_offset().y + self.scroll.offset().y < px(40.0);
-        let shown = self.chat().and_then(|chat| chat.asked.clone()).filter(|_| is_seen);
         let sent = (|| -> anyhow::Result<i64> {
             let id = match (self.place, &self.client) {
                 (Place::Chat(id), _) => id,
@@ -662,7 +666,7 @@ impl Workspace {
                 version,
                 files: draft.files,
             };
-            hub.agents.send(id, message, shown.as_ref(), &hub.settings)?;
+            hub.agents.send(id, message, painted.as_ref().map(|(_, asked)| asked), &hub.settings)?;
             hub.store.edit_chat(id, |chat| {
                 let parked = std::mem::take(&mut chat.draft.parked);
                 chat.draft = Draft { parked, ..Draft::default() };
@@ -1379,6 +1383,7 @@ impl Render for Workspace {
             self.composer.update(cx, |input, cx| input.set_placeholder(hint, window, cx));
         }
         self.composer_shown.set(false);
+        self.painted.take();
         let body = self.body(window, cx);
         self.watch_voice(window, cx);
         div()

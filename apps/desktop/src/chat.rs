@@ -141,6 +141,7 @@ impl Workspace {
 
     fn messages(&self, is_wide: bool, cx: &mut Context<Self>) -> AnyElement {
         let chat = self.chat();
+        self.painted.replace(chat.and_then(|chat| Some((chat.id, chat.asked.clone()?))));
         let mut items: Vec<AnyElement> = Vec::new();
         let all = chat.map(|chat| chat.messages.as_slice()).unwrap_or_default();
         for (i, message) in all.iter().enumerate() {
