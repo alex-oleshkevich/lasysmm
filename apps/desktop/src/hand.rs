@@ -9,10 +9,15 @@ use gpui::{
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use image::{DynamicImage, Frame, RgbaImage};
-use lasysmm_core::hand::{self, Shift};
-use lasysmm_core::library::{Kind, kind};
+use lasysmm_core::cut;
+use lasysmm_core::hand::{self, AbortHandle, Shift};
+use lasysmm_core::library::{Kind, kind, make_poster};
 use lasysmm_core::model::{Align, Format, Layer, Scene, Slide, Text};
 use lasysmm_core::render::{self, FONTS, MAX_SLIDES};
+
+mod reel;
+
+pub use reel::Part;
 
 use crate::app::{Place, Workspace};
 use crate::hub::hub;
@@ -23,7 +28,7 @@ actions!(
     hand,
     [
         Left, Right, Up, Down, FarLeft, FarRight, FarUp, FarDown, Remove, Double, Undo, Redo, NewText,
-        MarkIt, Write
+        MarkIt, Write, Split
     ]
 );
 
@@ -52,6 +57,7 @@ pub struct Hand {
     picker: Option<Pick>,
     /// Выбран кадр на ленте, а не на самом кадре: Del удаляет его.
     pub is_strip: bool,
+    pub reel: reel::Reel,
     working: HashMap<i64, Working>,
     turn: u64,
     /// Чат и версия, к которым относится отмена.
@@ -70,6 +76,8 @@ struct Step {
 #[derive(Clone, Copy)]
 pub enum Pick {
     Add,
+    /// Кусок ролика: видео или снимок.
+    Clip,
     Replace(usize),
 }
 
@@ -82,6 +90,8 @@ struct Working {
     shift: Option<Shift>,
     /// Это отмена: обратный шаг лежит в `future`.
     is_back: bool,
+    /// Обрывает сборку, которую заменила следующая правка.
+    abort: Option<AbortHandle>,
 }
 
 struct Writing {
@@ -153,6 +163,7 @@ impl Hand {
         self.is_picking_font = false;
         self.picker = None;
         self.is_strip = false;
+        self.reel.let_go();
         self.forget_parts();
     }
 }
@@ -192,14 +203,17 @@ fn snap(at: f32, half: f32, edges: (f32, f32), near: f32) -> (f32, Option<f32>) 
 impl Workspace {
     /// Руками правят только готовый кадр, и не тогда, когда над ним работает агент.
     fn is_reshaping(&self) -> bool {
-        self.working().is_some_and(|working| working.shift.is_some())
+        let is_moved = |shift: &Shift| !shift.moves.is_empty();
+        self.working().is_some_and(|working| working.shift.as_ref().is_some_and(is_moved))
     }
 
     /// Пока кадры переставляются, номера на экране ещё прежние: править нельзя.
     pub fn can_hand(&self) -> bool {
-        !self.is_reshaping()
-            && self.chat().is_some_and(|chat| !chat.busy && chat.version.is_some())
-            && self.scene().is_some_and(|scene| !scene.is_video())
+        self.can_edit() && self.scene().is_some_and(|scene| !scene.is_video())
+    }
+
+    fn can_edit(&self) -> bool {
+        !self.is_reshaping() && self.chat().is_some_and(|chat| !chat.busy && chat.version.is_some())
     }
 
     pub fn is_assembling(&self) -> bool {
@@ -268,7 +282,7 @@ impl Workspace {
         edit: impl FnOnce(&mut Scene),
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.can_hand() {
+        if !self.can_edit() {
             return false;
         }
         let (Some(before), Some(chat)) = (self.hand_scene(), self.chat()) else { return false };
@@ -369,18 +383,50 @@ impl Workspace {
     /// Открывает снимки из библиотеки клиента.
     pub fn open_picker(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
         self.save_field(cx);
-        if !self.settle_hand(cx) || !self.can_hand() {
+        let is_ready = if matches!(pick, Pick::Clip) {
+            // Ролик правят и пока прежняя правка собирается.
+            self.finish_writing(cx);
+            self.can_cut()
+        } else {
+            self.settle_hand(cx) && self.can_hand()
+        };
+        if !is_ready {
             return;
+        }
+        if matches!(pick, Pick::Clip) {
+            self.draw_posters(cx);
         }
         self.hand.picker = Some(pick);
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
+    /// Кадры роликов для выбора: пока в «Библиотеку» не заходили, их может не быть.
+    fn draw_posters(&self, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat() else { return };
+        let (client, store) = (chat.client_id, hub(cx).store.clone());
+        let work = cx.background_spawn(async move {
+            for name in store.files(client).into_iter().filter(|name| kind(name) == Some(Kind::Video)) {
+                if let Err(error) = make_poster(&store, client, &name) {
+                    tracing::warn!(error = format!("{error:#}"), name, "миниатюра");
+                }
+            }
+        });
+        cx.spawn(async move |view, cx| {
+            work.await;
+            let _ = view.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
     fn pick_photo(&mut self, name: String, cx: &mut Context<Self>) {
         let Some(pick) = self.hand.picker.take() else { return };
+        if matches!(pick, Pick::Clip) {
+            return self.add_clip(name, cx);
+        }
         let photo = Slide { image: Some(name), ..Slide::default() };
         match pick {
+            Pick::Clip => {}
             Pick::Add => {
                 let count = self.hand_scene().map_or(0, |scene| scene.slides.len());
                 self.reshape(
@@ -416,11 +462,14 @@ impl Workspace {
     }
 
     pub fn photo_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.hand.picker?;
+        let is_clip = matches!(self.hand.picker?, Pick::Clip);
         let client = self.chat()?.client_id;
         let store = hub(cx).store.clone();
         let c = colors(cx);
-        let names = store.files(client).into_iter().filter(|name| kind(name) == Some(Kind::Picture));
+        let names = store
+            .files(client)
+            .into_iter()
+            .filter(|name| kind(name) == Some(Kind::Picture) || (is_clip && kind(name) == Some(Kind::Video)));
         let names: Vec<String> = names.collect();
         let (is_empty, rows) = (names.is_empty(), names.len().div_ceil(ACROSS));
         // Рисуются только видимые ряды: снимков в библиотеке могут быть сотни.
@@ -438,6 +487,11 @@ impl Workspace {
                             .take(ACROSS)
                             .filter_map(|(i, name)| {
                                 let tile = ui::tile(client, name, 96.0, &store, cx)?;
+                                // Кадр ролика не отличить от фото без значка.
+                                let tile = tile.relative().when(kind(name) == Some(Kind::Video), |tile| {
+                                    let play = ui::icon("play", 18.0, gpui::white());
+                                    tile.child(div().absolute().left(px(6.0)).bottom(px(6.0)).child(play))
+                                });
                                 let name = name.clone();
                                 Some(
                                     ui::menu_item(("photo", i), name.clone(), cx)
@@ -459,9 +513,13 @@ impl Workspace {
             .w(px(452.0))
             .p(px(12.0))
             .gap(px(10.0))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Фото из библиотеки"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(ui::text(if is_clip {
+                "Видео и фото из библиотеки"
+            } else {
+                "Фото из библиотеки"
+            })))
             .when(is_empty, |panel| {
-                panel.child(div().text_color(c.dim).child("В библиотеке клиента нет снимков"))
+                panel.child(div().text_color(c.dim).child(ui::text("В библиотеке клиента пока пусто")))
             })
             .child(photos)
             .on_mouse_down_out(cx.listener(|view, _, _, cx| {
@@ -492,8 +550,10 @@ impl Workspace {
         let dir = store.new_build(id);
         self.hand.turn += 1;
         let turn = self.hand.turn;
-        let working = Working { turn, from, scene, then: None, shift: None, is_back: false };
-        self.hand.working.insert(id, working);
+        let working = Working { turn, from, scene, then: None, shift: None, is_back: false, abort: None };
+        if let Some(abort) = self.hand.working.insert(id, working).and_then(|old| old.abort) {
+            abort.abort();
+        }
         self.notice = None;
         // Согласие выйти без прежней правки на новую не переходит.
         self.is_closing = false;
@@ -506,7 +566,11 @@ impl Workspace {
                 let count = latest.scene.slides.len();
                 let order = latest.shift.as_ref().map_or_else(Vec::new, |shift| shift.back(count).moves);
                 let scene = latest.scene.clone();
-                Some(hand::assemble(store.clone(), client, (id, from), scene, order, dir.clone()))
+                let build = hand::assemble(store.clone(), client, (id, from), scene, order, dir.clone());
+                if let Some(latest) = view.hand.working.get_mut(&id) {
+                    latest.abort = Some(build.abort_handle());
+                }
+                Some(build)
             });
             let Ok(Some(work)) = work else { return };
             let built = work.await;
@@ -524,10 +588,19 @@ impl Workspace {
                 if shift.is_some() && view.chat().is_some_and(|chat| chat.id == id) {
                     view.save_field(cx);
                 }
-                let done = built
-                    .map_err(anyhow::Error::from)
-                    .and_then(|scene| scene)
-                    .and_then(|scene| hand::commit(&store, id, from, scene, &dir, shift.as_ref()));
+                let built = built.map_err(anyhow::Error::from).and_then(|scene| scene);
+                // Открытая метка ролика помнит время прежней сборки.
+                let is_shown = view.chat().is_some_and(|chat| chat.id == id && chat.version == Some(from));
+                let old = view.scene().filter(|_| is_shown).map(|scene| scene.clips.clone());
+                let new = built.as_ref().ok().map(|scene| scene.clips.clone());
+                let done =
+                    built.and_then(|scene| hand::commit(&store, id, from, scene, &dir, shift.as_ref()));
+                if done.is_ok()
+                    && let (Some(old), Some(new), Some(field)) = (old, new, &mut view.field)
+                    && old != new
+                {
+                    cut::move_mark(&mut field.mark, &old, &new);
+                }
                 match done {
                     Ok((n, gone)) => {
                         if view.hand.of == Some((id, from)) {
@@ -569,7 +642,7 @@ impl Workspace {
 
     fn can_undo(&self) -> bool {
         let now = self.chat().map(|chat| (chat.id, chat.version.unwrap_or(1)));
-        self.can_hand() && self.hand.of.is_some() && self.hand.of == now
+        self.can_edit() && self.hand.of.is_some() && self.hand.of == now
     }
 
     fn step_history(&mut self, is_back: bool, cx: &mut Context<Self>) {
@@ -587,6 +660,7 @@ impl Workspace {
         let (from, to) =
             if is_back { (&mut hand.past, &mut hand.future) } else { (&mut hand.future, &mut hand.past) };
         let Some(Step { scene, shift }) = from.pop() else { return };
+        hand.reel.let_go();
         let count = scene.slides.len();
         to.push(Step { scene: now, shift: shift.as_ref().map(|shift| shift.back(count)) });
         self.assemble(scene, cx);
@@ -600,7 +674,7 @@ impl Workspace {
 
     /// Кнопки отмены рядом с выбором версии.
     pub fn undo_buttons(&self, cx: &mut Context<Self>) -> Option<Div> {
-        (self.can_hand() || self.is_reshaping()).then(|| {
+        (self.can_edit() || self.is_reshaping()).then(|| {
             let button = |name: &'static str,
                           label: &'static str,
                           is_on: bool,
@@ -627,6 +701,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if id == "subtitles" && self.can_cut() {
+            let at = self.share(event.position);
+            self.grab_subtitle(at.1, window, cx);
+            return true;
+        }
         if !self.can_hand() || self.hand.crop.is_some() {
             return false;
         }
@@ -661,6 +740,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         self.hand.is_strip = false;
+        if self.drop_pick(window, cx) {
+            return true;
+        }
         let at = self.share(event.position);
         if let Some(crop) = &mut self.hand.crop {
             crop.held = Some((at, (crop.slide.focus_x, crop.slide.focus_y)));
@@ -725,6 +807,9 @@ impl Workspace {
             self.pan(at, cx);
             return;
         }
+        if self.lift_subtitle(at.1, cx) {
+            return;
+        }
         let bounds = self.picture.get();
         let Some(drag) = &mut self.hand.drag else { return };
         drag.now = at;
@@ -742,6 +827,9 @@ impl Workspace {
     pub fn hand_up(&mut self, cx: &mut Context<Self>) {
         if let Some(crop) = &mut self.hand.crop {
             crop.held = None;
+            return;
+        }
+        if self.drop_subtitle(cx) {
             return;
         }
         let bounds = self.picture.get();
@@ -822,6 +910,7 @@ impl Workspace {
 
     /// Пустые слова прежний текст не стирают: для этого есть «Удалить».
     pub fn finish_writing(&mut self, cx: &mut Context<Self>) {
+        self.finish_words(cx);
         let Some(writing) = self.hand.writing.take() else { return };
         let words = writing.input.read(cx).value().trim().to_owned();
         cx.notify();
@@ -972,7 +1061,9 @@ impl Workspace {
             || hand.writing.take().is_some()
             || hand.drag.take().is_some()
             || hand.crop.take().is_some()
-            || hand.picked.take().is_some();
+            || hand.picked.take().is_some()
+            || hand.reel.picked.take().is_some();
+        hand.reel.let_go();
         if !is_closed {
             return false;
         }
@@ -1085,7 +1176,13 @@ impl Workspace {
                 .gap(px(10.0))
                 .child(ui::text(label))
                 .child(div().w(px(110.0)).child(Slider::new(state).accessibility_label(label)))
-                .child(div().w(px(36.0)).text_color(c.dim).child(ui::text(format!("{:.0}%", value * 100.0))))
+                .child(
+                    div()
+                        .w(px(44.0))
+                        .whitespace_nowrap()
+                        .text_color(c.dim)
+                        .child(ui::text(format!("{:.0}%", value * 100.0))),
+                )
         };
         let bar = ui::menu(cx)
             .flex_row()
@@ -1329,6 +1426,9 @@ impl Workspace {
     }
 
     fn remove_picked(&mut self, cx: &mut Context<Self>) {
+        if self.picked_part().is_some() {
+            return self.remove_part(cx);
+        }
         let Some((_, text)) = self.picked() else {
             if self.hand.is_strip {
                 self.remove_slide(self.slide, cx);
@@ -1369,6 +1469,7 @@ impl Workspace {
             .on_action(cx.listener(|view, _: &FarUp, _, cx| view.nudge(0.0, -FAR, cx)))
             .on_action(cx.listener(|view, _: &FarDown, _, cx| view.nudge(0.0, FAR, cx)))
             .on_action(cx.listener(|view, _: &Remove, _, cx| view.remove_picked(cx)))
+            .on_action(cx.listener(|view, _: &Split, _, cx| view.split_clip(cx)))
             .on_action(cx.listener(|view, _: &Double, _, cx| view.double_picked(cx)))
             .on_action(cx.listener(|view, _: &Undo, _, cx| view.step_history(true, cx)))
             .on_action(cx.listener(|view, _: &Redo, _, cx| view.step_history(false, cx)))

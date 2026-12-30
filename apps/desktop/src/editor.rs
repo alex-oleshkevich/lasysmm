@@ -68,7 +68,8 @@ impl Workspace {
             _ => (0.0, 13.0),
         };
         let stage = if is_tall {
-            let below = if scene.is_video() { 82.0 } else { 78.0 };
+            // У ролика над плеером стоит панель правки.
+            let below = if scene.is_video() { 124.0 } else { 78.0 };
             let height = (room_h - panel - 31.0 - below).min((room_w - 40.0) * 16.0 / 9.0).max(200.0);
             self.tall_frame(&scene, height * 9.0 / 16.0, height, room_w, cx)
         } else {
@@ -121,7 +122,8 @@ impl Workspace {
             .children(self.timeline(room_w, cx).filter(|_| scene.is_video()))
             .child(self.versions_menu(cx).bottom(px(bottom)))
             .children(self.release_corner(room_w < 700.0, cx).map(|corner| corner.bottom(px(bottom))))
-            .children(self.crop_bar(bottom, cx))
+            .children(self.crop_bar(if is_carousel { panel - 42.0 } else { bottom }, cx))
+            .children(self.cut_bar(bottom, cx))
             .children(self.photo_picker(cx))
             .children(self.slide_menu(cx))
             .into_any_element()
@@ -176,7 +178,7 @@ impl Workspace {
                 && layer.from_ms.is_none_or(|from| from <= at)
                 && layer.to_ms.is_none_or(|to| at < to)
         });
-        layers
+        self.lifted(layers)
     }
 
     fn post_card(&self, scene: &Scene, width: f32, height: f32, room_w: f32, cx: &mut Context<Self>) -> Div {
