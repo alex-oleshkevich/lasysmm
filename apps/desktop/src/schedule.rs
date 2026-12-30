@@ -155,7 +155,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn schedule_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn schedule_page(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let today = Local::now().date_naive();
         let monday = today - Days::new(u64::from(today.weekday().num_days_from_monday()));
@@ -219,7 +219,7 @@ impl Workspace {
             .child(names)
             .children(weeks)
             .child(self.planner_line(cx));
-        let side = self.schedule_side(cx);
+        let side = self.schedule_side(window, cx);
         div()
             .flex_1()
             .min_h_0()
@@ -229,7 +229,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn schedule_side(&self, cx: &mut Context<Self>) -> Div {
+    fn schedule_side(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let c = colors(cx);
         let store = hub(cx).store.clone();
         let now = Local::now();
@@ -310,7 +310,7 @@ impl Workspace {
                 .collect();
         div()
             .relative()
-            .w(px(self.side_width(cx)))
+            .w(px(self.side_width(window, cx)))
             .flex_none()
             .h_full()
             .flex()

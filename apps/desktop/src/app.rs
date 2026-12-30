@@ -1049,15 +1049,16 @@ impl Workspace {
         back.child(ui::appear((id, self.turns), 180, (shift, 0.0), part))
     }
 
-    pub fn side_width(&self, cx: &App) -> f32 {
-        hub(cx).settings.side_width.unwrap_or(232.0).clamp(180.0, 360.0)
+    /// Календарю остаётся не меньше 800 пикселей: в узких днях обрезается «Подобрать тему».
+    pub fn side_width(&self, window: &Window, cx: &App) -> f32 {
+        let is_schedule = self.tab == Tab::Schedule;
+        let widest = if is_schedule { (room(window) - 800.0).clamp(180.0, 360.0) } else { 360.0 };
+        hub(cx).settings.side_width.unwrap_or(232.0).clamp(180.0, widest)
     }
 
     /// Посту всегда остаётся не меньше 600 пикселей.
     pub fn chat_width(&self, window: &Window, cx: &App) -> f32 {
-        let shadow = window_paddings(window);
-        let room = f32::from(window.viewport_size().width - shadow.left - shadow.right);
-        hub(cx).settings.chat_width.unwrap_or(440.0).clamp(360.0, (room - 600.0).max(360.0))
+        hub(cx).settings.chat_width.unwrap_or(440.0).clamp(360.0, (room(window) - 600.0).max(360.0))
     }
 
     fn pull_edge(&mut self, event: &DragMoveEvent<Edge>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1065,7 +1066,7 @@ impl Workspace {
         match *event.drag(cx) {
             Edge::Side => {
                 cx.global_mut::<Hub>().settings.side_width = width;
-                let width = self.side_width(cx);
+                let width = self.side_width(window, cx);
                 cx.global_mut::<Hub>().settings.side_width = Some(width);
             }
             Edge::Chat => {
@@ -1096,7 +1097,7 @@ impl Workspace {
             self.turn(shift, cx);
         }
         if page == Page::Schedule {
-            return self.schedule_page(cx);
+            return self.schedule_page(window, cx);
         }
         let row = div().flex_1().min_h_0().flex();
         if self.is_split() {
@@ -1132,7 +1133,7 @@ impl Workspace {
             let start = self.start_page(cx);
             return row.child(self.arriving("start", self.shift, c.paper, start)).into_any_element();
         }
-        let side = self.sidebar(cx);
+        let side = self.sidebar(window, cx);
         let main = match self.place {
             Place::New | Place::NewClient => self.new_chat(cx),
             Place::About => self.about_page(cx),
@@ -1142,6 +1143,11 @@ impl Workspace {
             .child(self.arriving("main", self.shift, c.paper, main))
             .into_any_element()
     }
+}
+
+fn room(window: &Window) -> f32 {
+    let shadow = window_paddings(window);
+    f32::from(window.viewport_size().width - shadow.left - shadow.right)
 }
 
 const WORK: f32 = 82.0;
