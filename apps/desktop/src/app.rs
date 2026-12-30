@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -25,12 +25,14 @@ use crate::editor::Field;
 use crate::hub::{Hub, edit_settings, hub};
 use crate::library::Library;
 use crate::player::PlayerView;
+use crate::release::Download;
 use crate::release::{Login, ReleaseForm};
 use crate::schedule::Schedule;
 use crate::settings::{SettingsView, Welcomed};
 use crate::theme::{self, colors};
 use crate::timeline::{Pull, Track};
 use crate::ui;
+use crate::voice::{Target, Trouble, Voice};
 
 actions!(lasysmm, [OpenSettings, NewChat, SendAll, Escape, TogglePlay, CloseSettings, Quit]);
 
@@ -68,6 +70,8 @@ pub enum Doomed {
 pub enum Menu {
     Clients,
     Versions,
+    /// Меню кадра карусели: версия, номер кадра и место клика.
+    Slide(u32, usize, gpui::Point<gpui::Pixels>),
     Day,
     Time,
 }
@@ -120,12 +124,24 @@ pub struct Workspace {
     /// Открытый кадр карусели.
     pub slide: usize,
     pub notice: Option<String>,
+    /// Почему окно не закрылось: видно на любом экране, в отличие от notice.
+    pub close_warning: Option<String>,
+    pub voice: Option<Voice>,
+    /// Сколько записей отдано на разбор.
+    pub asked_voice: u64,
+    pub troubles: HashMap<(i64, i64), Trouble>,
+    /// Расшифровки, которые не записались в черновик.
+    pub unsaved: HashMap<(i64, i64), (Target, String)>,
+    /// Есть ли на экране поле сообщения: его ставит сама отрисовка поля.
+    pub composer_shown: Cell<bool>,
     pub copied: Option<&'static str>,
+    /// Что только что скачали: чат, версия и откуда, там это и видно.
+    pub saved: Option<(i64, u32, Download)>,
     pub about_edit: Option<AboutEdit>,
     /// Клиент, заведённый под брошенный файл ещё до первого сообщения.
     pub adopted: Option<i64>,
     /// Какой по счёту новый клиент: файлы, приложенные к прежнему, в этот не попадут.
-    attempt: i64,
+    pub attempt: i64,
     /// Черновики, для которых ещё копируются файлы.
     importing: Vec<(i64, i64)>,
     pub is_closing: bool,
@@ -225,14 +241,14 @@ impl Workspace {
                 cx.background_executor().timer(Duration::from_millis(60)).await;
             }
         });
-        // Строка с секундами у долгого шага.
+        // Строки с секундами: долгий шаг и запись голоса.
         cx.spawn(async move |view, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let ticked = view.update(cx, |view: &mut Self, cx| {
-                    if let Place::Chat(id) = view.place
-                        && hub(cx).agents.live(id).is_some()
-                    {
+                    let is_working =
+                        matches!(view.place, Place::Chat(id) if hub(cx).agents.live(id).is_some());
+                    if is_working || view.is_recording() {
                         cx.notify();
                     }
                 });
@@ -263,7 +279,14 @@ impl Workspace {
             pull: None,
             slide: 0,
             notice: None,
+            close_warning: None,
+            voice: None,
+            asked_voice: 0,
+            troubles: HashMap::new(),
+            unsaved: HashMap::new(),
+            composer_shown: Cell::new(false),
             copied: None,
+            saved: None,
             about_edit: None,
             adopted: None,
             attempt: 0,
@@ -395,12 +418,12 @@ impl Workspace {
         }
     }
 
-    fn fresh_key(&self) -> i64 {
+    pub fn fresh_key(&self) -> i64 {
         self.client.as_ref().filter(|_| self.place != Place::NewClient).map_or(0, |client| client.id)
     }
 
     /// Чей сейчас черновик: чата, клиента или ещё не заведённого клиента.
-    fn draft_key(&self) -> (i64, i64) {
+    pub fn draft_key(&self) -> (i64, i64) {
         match (self.place, self.fresh_key()) {
             (Place::Chat(id), _) => (id, 0),
             (_, 0) => (0, -self.attempt),
@@ -412,13 +435,14 @@ impl Workspace {
         self.edit_draft_of(self.place, self.fresh_key(), cx, edit);
     }
 
-    fn edit_draft_of(
+    pub fn edit_draft_of(
         &mut self,
         place: Place,
         fresh: i64,
         cx: &mut Context<Self>,
         edit: impl FnOnce(&mut Draft),
-    ) {
+    ) -> bool {
+        let mut is_saved = true;
         match place {
             Place::New | Place::NewClient | Place::About | Place::Library if fresh == 0 => {
                 edit(&mut self.fresh)
@@ -433,12 +457,16 @@ impl Workspace {
                         let known = self.clients.iter_mut().chain(&mut self.client);
                         known.filter(|client| client.id == fresh).for_each(|client| *client = saved.clone());
                     }
-                    Err(error) => self.notice = Some(format!("Черновик не сохранился: {error}")),
+                    Err(error) => {
+                        is_saved = false;
+                        self.notice = Some(format!("Черновик не сохранился: {error}"));
+                    }
                 }
             }
             Place::Chat(id) => {
                 let store = &hub(cx).store;
                 if let Err(error) = store.edit_chat(id, |chat| edit(&mut chat.draft)) {
+                    is_saved = false;
                     self.notice = Some(format!("Черновик не сохранился: {error}"));
                 }
                 if let Ok(fresh) = store.chat(id)
@@ -449,6 +477,7 @@ impl Workspace {
             }
         }
         cx.notify();
+        is_saved
     }
 
     pub fn keep_text(&mut self, cx: &mut Context<Self>) {
@@ -471,11 +500,19 @@ impl Workspace {
 
     /// Правка не записалась — окно остаётся. Второй раз подряд закрывается и без неё: диск мог не вернуться.
     fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.keep_all(cx) || std::mem::replace(&mut self.is_closing, true) {
+        if !self.keep_all(cx) || !self.unsaved.is_empty() {
+            if std::mem::replace(&mut self.is_closing, true) {
+                return true;
+            }
+            self.close_warning =
+                Some("Не всё сохранилось. Закройте окно ещё раз, чтобы выйти без последней правки".into());
+        } else if self.warn_of_reading() {
+            // Оплаченный текст пропал бы вместе с программой.
+            self.close_warning =
+                Some("Запись ещё разбирается. Закройте окно ещё раз, чтобы выйти без её текста".into());
+        } else {
             return true;
         }
-        self.notice =
-            Some("Текст поста не сохранился. Закройте окно ещё раз, чтобы выйти без последней правки".into());
         cx.notify();
         false
     }
@@ -503,6 +540,7 @@ impl Workspace {
             self.attempt += 1;
             self.drop_adopted(cx);
         }
+        self.close_warning = None;
         self.deleting = None;
         self.copied = None;
         self.is_caption_open = false;
@@ -560,11 +598,15 @@ impl Workspace {
         self.keep_text(cx);
         let mut draft = self.draft().clone();
         // Не сохранилось — в черновике прежний текст, отправлять его нельзя.
-        if draft.is_empty() || self.notice.is_some() {
+        if (draft.is_empty() && !self.is_dictating()) || self.notice.is_some() {
             return;
         }
         if self.importing.contains(&self.draft_key()) {
             self.notice = Some("Файлы ещё копируются. Отправьте, когда они появятся".into());
+            return cx.notify();
+        }
+        if self.is_dictating() {
+            self.notice = Some("Голос ещё не стал текстом. Отправьте, когда он появится в поле".into());
             return cx.notify();
         }
         if draft.text.trim().to_lowercase() == "открой настройки" {
@@ -735,9 +777,22 @@ impl Workspace {
         if self.hides_site(&title) {
             return cx.notify();
         }
+        // Тема встаёт на место набранного, а отправить её сейчас нельзя.
+        if self.is_dictating() {
+            self.notice = Some("Голос ещё не стал текстом. Выберите тему, когда он появится в поле".into());
+            return cx.notify();
+        }
         self.drop_topic(&title, false, cx);
-        self.composer.update(cx, |input, cx| input.set_value(title, window, cx));
-        self.send(window, cx);
+        // Набранное не пропадает: тема дописывается, а отправляет человек.
+        let typed = self.composer.read(cx).value().trim().to_string();
+        let is_empty = typed.is_empty();
+        let text = if is_empty { title } else { format!("{typed} {title}") };
+        self.composer.update(cx, |input, cx| input.set_value(text, window, cx));
+        if is_empty {
+            self.send(window, cx);
+        } else {
+            self.keep_text(cx);
+        }
     }
 
     pub fn drop_topic(&mut self, title: &str, is_rejected: bool, cx: &mut Context<Self>) {
@@ -971,6 +1026,9 @@ impl Workspace {
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_recording() {
+            return self.cancel_voice(cx);
+        }
         if self.menu.take().is_none() && (self.field.take().is_some() || self.close_caption(cx)) {
             self.composer.update(cx, |input, cx| input.focus(window, cx));
         }
@@ -1004,6 +1062,13 @@ impl Workspace {
         };
         match deleted {
             Ok(()) => {
+                let client = match doomed {
+                    Doomed::Client(id) => Some((0, id)),
+                    Doomed::Chat(_) => None,
+                };
+                self.forget_voice(|key| {
+                    Some(key) == client || doomed_chats.iter().any(|chat| key == (chat.id, 0))
+                });
                 self.schedule.reply = None;
                 if let Doomed::Client(id) = doomed {
                     self.schedule.only = self.schedule.only.filter(|only| *only != id);
@@ -1277,7 +1342,9 @@ impl Render for Workspace {
         if std::mem::replace(&mut self.hint, hint) != hint {
             self.composer.update(cx, |input, cx| input.set_placeholder(hint, window, cx));
         }
+        self.composer_shown.set(false);
         let body = self.body(window, cx);
+        self.watch_voice(window, cx);
         div()
             .id("workspace")
             .key_context("Workspace")
@@ -1308,6 +1375,9 @@ impl Render for Workspace {
                     }))
             })
             .child(self.bar(window, cx))
+            .children(self.close_warning.clone().map(|warning| {
+                div().flex_none().px(px(16.0)).py(px(8.0)).bg(c.bad_soft).text_color(c.bad).child(warning)
+            }))
             .child(body)
     }
 }

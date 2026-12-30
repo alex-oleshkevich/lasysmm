@@ -378,6 +378,7 @@ impl SettingsView {
             .child(self.model_row(Use::Agent, "Агент", cx))
             .child(self.model_row(Use::Images, "Картинки", cx))
             .child(self.model_row(Use::Music, "Музыка", cx))
+            .child(self.model_row(Use::Voice, "Голос", cx))
             .children(trouble(trouble_now, cx))
             .child(
                 buttons()
