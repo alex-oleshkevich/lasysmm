@@ -532,6 +532,8 @@ impl Workspace {
     pub fn settle_hand(&mut self, cx: &mut Context<Self>) -> bool {
         self.finish_writing(cx);
         if !self.is_assembling() {
+            // Кадрирование и выделение не переезжают на другой кадр или версию.
+            self.hand.let_go();
             return true;
         }
         self.notice = Some("Кадр ещё собирается. Повторите через секунду".into());
