@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
@@ -13,9 +14,10 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
-use crate::model::{Chat, ChatKind, Client, Draft, Fix, Layer, Message, Scene, Status, Version};
+use crate::model::{Chat, ChatKind, Client, Draft, Fix, Format, Layer, Message, Scene, Status, Version};
 use crate::reel::{MAX_MS, THUMBS_PER_SECOND};
 use crate::release::new_id;
+use crate::render::MAX_SLIDES;
 
 const NEW: &str = "new-";
 /// Превью, черновые сборки и служебные копии чатов. Агент туда не смотрит.
@@ -858,7 +860,7 @@ impl Store {
             .flatten()
             .filter(|chat| chat.file_type().is_ok_and(|kind| kind.is_dir()));
         for entry in chats.flat_map(|chat| fs::read_dir(chat.path()).into_iter().flatten().flatten()) {
-            if entry.file_name().to_string_lossy().starts_with(NEW) {
+            if is_draft(&entry) && entry.file_name().to_string_lossy().starts_with(NEW) {
                 let _ = fs::remove_dir_all(entry.path());
             }
         }
@@ -975,8 +977,23 @@ fn is_post(dir: &Path) -> bool {
 
 /// Версия без метки остаётся на диске и после удаления чата. Она не материал клиента.
 fn is_build(dir: &Path) -> bool {
-    let n = dir.file_name().and_then(|name| name.to_str()?.strip_prefix('v')?.parse::<u32>().ok());
-    n.is_some() && dir.join(VERSION).is_file()
+    dir.file_name().and_then(number_of).is_some() && dir.join(VERSION).is_file()
+}
+
+/// `v01` рядом с `v1` завёл человек.
+fn number_of(name: &OsStr) -> Option<u32> {
+    let n = name.to_str()?.strip_prefix('v')?.parse().ok()?;
+    (name == &*format!("v{n}")).then_some(n)
+}
+
+/// Сборки и заходы называет приложение: `new-12-3`, `ideas-1798-1`, а недоделанные ещё и с `.part`.
+fn is_draft(entry: &fs::DirEntry) -> bool {
+    let name = entry.file_name().to_string_lossy().into_owned();
+    let name = name.strip_suffix(".part").unwrap_or(&name);
+    let rest =
+        [NEW, "ideas-"].iter().find_map(|own| name.strip_prefix(own)).and_then(|rest| rest.split_once('-'));
+    let is_number = |text: &str| text.parse::<u64>().is_ok_and(|n| n.to_string() == text);
+    rest.is_some_and(|(a, b)| is_number(a) && is_number(b)) && is_real_dir(&entry.path())
 }
 
 fn own_post(client: &Path, name: &str, key: &str) -> Option<PathBuf> {
@@ -1011,9 +1028,7 @@ fn versions_in(dir: &Path) -> Result<Vec<Version>> {
     let mut versions = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let n = entry.file_name().to_str().and_then(|name| name.strip_prefix('v')?.parse::<u32>().ok());
-        // `v01` рядом с `v1` завёл человек.
-        let Some(n) = n.filter(|n| entry.file_name() == *format!("v{n}")) else { continue };
+        let Some(n) = number_of(&entry.file_name()) else { continue };
         match read_json::<Version>(&entry.path().join(VERSION)) {
             Ok(version) => versions.extend(version.filter(|version| version.n == n)),
             Err(error) => tracing::warn!(error = format!("{error:#}"), "версия не прочиталась"),
@@ -1043,6 +1058,7 @@ fn old_build(version: &Version, dir: &Path) -> Vec<String> {
 
 /// Список файлов приходит и из присланной папки: лишнее имя в нём не повод удалить файл человека.
 fn can_make(scene: &Scene, name: &str) -> bool {
+    let slides = scene.slides.len().min(if scene.format == Format::Carousel { MAX_SLIDES } else { 1 });
     let frames = scene.duration_ms().min(MAX_MS) * THUMBS_PER_SECOND / 1000 + 2;
     let number = |prefix: &str| -> Option<usize> {
         let digits = name.strip_prefix(prefix)?.strip_suffix(".jpg")?;
@@ -1056,8 +1072,7 @@ fn can_make(scene: &Scene, name: &str) -> bool {
             number("t").is_some_and(|n| (1..=frames).contains(&(n as u64)) && name == format!("t{n:03}.jpg"))
         }
         _ => ["", "s"].into_iter().any(|prefix| {
-            number(prefix)
-                .is_some_and(|n| (1..=scene.slides.len()).contains(&n) && name == format!("{prefix}{n}.jpg"))
+            number(prefix).is_some_and(|n| (1..=slides).contains(&n) && name == format!("{prefix}{n}.jpg"))
         }),
     }
 }
@@ -1092,13 +1107,11 @@ fn remove_made(dir: &Path, version: &Version) {
 fn clear_own(dir: &Path) {
     let entries = is_real_dir(dir).then(|| fs::read_dir(dir).ok()).flatten();
     for entry in entries.into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if [CHAT, REFERENCES].contains(&name.as_str())
-            || [NEW, "ideas-"].iter().any(|own| name.starts_with(own))
-        {
-            let _ = fs::remove_dir_all(entry.path()).or_else(|_| fs::remove_file(entry.path()));
+        if entry.file_name() == REFERENCES || is_draft(&entry) {
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
+    let _ = fs::remove_file(dir.join(CHAT));
     // Номер чата достанется следующему, поэтому оставшееся убираем с его места.
     if fs::remove_dir(dir).is_err() && dir.is_dir() {
         let _ = fs::rename(dir, dir.with_file_name(format!("left-{}", new_id(0))));
@@ -1581,6 +1594,8 @@ mod tests {
         fs::write(old.join("1.jpg"), "чужая").unwrap();
         fs::create_dir_all(old.with_file_name("v1-копия")).unwrap();
         fs::write(old.with_file_name("v1-копия").join("1.jpg"), "x").unwrap();
+        fs::write(old.with_file_name("new-logo.jpg"), "x").unwrap();
+        fs::create_dir(old.with_file_name("ideas-1-1")).unwrap();
         assert_eq!(store.version_dir(chats[0], 1), mine);
         store.move_versions(chats[0]).unwrap();
         assert_eq!(store.version_dir(chats[0], 1), mine);
@@ -1610,7 +1625,9 @@ mod tests {
         let left =
             fs::read_dir(chats_dir).unwrap().flatten().find(|entry| entry.path().join("v1/1.jpg").exists());
         assert!(left.is_some_and(|left| {
-            left.path() != old.parent().unwrap() && left.path().join("v1-копия/1.jpg").exists()
+            left.path() != old.parent().unwrap()
+                && ["v1-копия/1.jpg", "new-logo.jpg"].iter().all(|own| left.path().join(own).exists())
+                && !left.path().join("ideas-1-1").exists()
         }));
         assert!(away.join("v1/1.jpg").exists() && away.join("chat.json").exists());
         assert!(
@@ -1623,6 +1640,11 @@ mod tests {
         fs::write(post.join("v1/version.json"), "{}").unwrap();
         assert!(store.file(id, "posts/Другой/v1/2026.jpg").is_err());
         assert!(!store.files(id).iter().any(|name| name.starts_with("posts/Другой/v1/")));
+        fs::rename(post.join("v1"), post.join("v01")).unwrap();
+        assert!(store.file(id, "posts/Другой/v01/2026.jpg").is_ok());
+        let many =
+            Scene { slides: vec![Default::default(); 11], format: Format::Carousel, ..Scene::default() };
+        assert!(can_make(&many, "10.jpg") && !can_make(&many, "11.jpg"));
         let reel = Scene { clips: vec![Clip { to_ms: 3000, ..Clip::default() }], ..Scene::default() };
         assert!(can_make(&reel, "t012.jpg"));
         assert!(["t000.jpg", "t015.jpg", "t2026.jpg"].iter().all(|name| !can_make(&reel, name)));
