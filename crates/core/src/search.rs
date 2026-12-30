@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures::future::join_all;
 use regex::Regex;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::header::USER_AGENT;
+use reqwest::header::{LOCATION, USER_AGENT};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
@@ -301,6 +301,9 @@ async fn fetch(address: &str, max_bytes: usize) -> Result<(Url, String, Vec<u8>)
         .redirect(Policy::custom(|attempt| {
             if attempt.previous().len() > MAX_REDIRECTS || !is_allowed(attempt.url()) {
                 attempt.error("перенаправление не туда")
+            } else if is_instagram(attempt.url()) && !attempt.previous().last().is_some_and(is_instagram) {
+                // Переход несёт прежнее имя, а в Instagram надо прийти под своим: спросим заново.
+                attempt.stop()
             } else {
                 attempt.follow()
             }
@@ -309,10 +312,15 @@ async fn fetch(address: &str, max_bytes: usize) -> Result<(Url, String, Vec<u8>)
         .build()?;
     let failed = |_| anyhow!("страница не открылась");
     let mut response = http.get(url).send().await.map_err(failed)?;
-    // Перенаправление несёт прежнее имя: пришли в Instagram по короткой ссылке — спрашиваем заново.
-    if !was_instagram && is_instagram(response.url()) {
-        let again = http.get(response.url().clone()).header(USER_AGENT, OWN_NAME);
-        response = again.send().await.map_err(failed)?;
+    let next = response
+        .status()
+        .is_redirection()
+        .then(|| response.headers().get(LOCATION)?.to_str().ok())
+        .flatten()
+        .and_then(|to| response.url().join(to).ok())
+        .filter(|to| is_instagram(to) && is_allowed(to));
+    if let Some(next) = next {
+        response = http.get(next).header(USER_AGENT, OWN_NAME).send().await.map_err(failed)?;
     }
     if !response.status().is_success() {
         bail!("страница ответила ошибкой {}", response.status().as_u16());

@@ -504,6 +504,13 @@ fn tools_for(kind: ChatKind, silent: bool, publishes: bool) -> Vec<Value> {
     tools
 }
 
+/// Из прочитанного профиля знакомы только его адрес и картинки: на него ссылаются, с него берут аватар.
+fn profile_addresses(page: &str) -> String {
+    let own = page.lines().next().unwrap_or_default();
+    let pictures = page.split_once("\nКартинки:\n").and_then(|(_, rest)| rest.split_once("\nСсылки:"));
+    format!("{own}\n{}", pictures.map_or("", |(pictures, _)| pictures))
+}
+
 fn is_offered(tools: &[Value], name: &str) -> bool {
     tools.iter().any(|tool| tool["function"]["name"] == name)
 }
@@ -805,14 +812,17 @@ impl Work {
                     Err(Failed::Tool(error)) => format!("Не вышло: {error:#}"),
                     Err(Failed::Llm(error)) => return Err(error.into()),
                 };
-                // Страница могла повторить адрес, который модель сама вписала в ссылку.
-                if is_source
-                    && (call.name != "read_page" || self.is_given(&arguments::<ReadPage>(call)?.url)?)
-                {
+                if is_source && call.name == "read_page" {
+                    let url = arguments::<ReadPage>(call)?.url;
+                    // Профиль открыт и по имени от модели, поэтому ссылкам с него веры нет.
+                    if search::is_profile(&url) {
+                        self.learn(&profile_addresses(&content))?;
+                    } else if self.is_given(&url)? {
+                        // Страница могла повторить адрес, который модель сама вписала в ссылку.
+                        self.learn(&content)?;
+                    }
+                } else if is_source {
                     self.learn(&content)?;
-                } else if is_source && search::is_profile(&arguments::<ReadPage>(call)?.url) {
-                    // На открытый профиль можно сослаться в документе. Только на него, не на всё со страницы.
-                    self.learn(content.lines().next().unwrap_or_default())?;
                 }
                 messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": content }));
             }
