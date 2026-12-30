@@ -1,11 +1,12 @@
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, ImageSource, Subscription, Window, div, prelude::*, px, rems,
+    AnyElement, Context, Div, Entity, FontWeight, ImageSource, Subscription, Window, deferred, div,
+    prelude::*, px, rems,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use lasysmm_core::about;
 use lasysmm_core::model::Message;
 
-use crate::app::{Place, Workspace};
+use crate::app::{Menu, Place, Workspace};
 use crate::hub::hub;
 use crate::theme::colors;
 use crate::ui;
@@ -20,83 +21,151 @@ pub struct AboutEdit {
 
 impl Workspace {
     pub fn about_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let is_studied = self.about_chat().is_some();
         div()
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .flex_none()
-                    .pt(px(18.0))
-                    .px(px(24.0))
-                    .flex()
-                    .justify_end()
-                    .children(self.about_button(cx))
-                    .children(self.about_chat().map(|chat| {
-                        let id = chat.id;
-                        ui::quiet("about-chat", "Разговор", cx).on_click(
-                            cx.listener(move |view, _, window, cx| view.go(Place::Chat(id), window, cx)),
-                        )
-                    }))
-                    .children(self.client.as_ref().map(|client| {
-                        let (id, folder, file) =
-                            (client.id, client.folder.clone(), client.folder.join("about.md"));
-                        if !folder.is_dir() {
-                            return div().child(ui::quiet("folder", "Указать папку", cx).on_click(
-                                cx.listener(move |view, _, window, cx| view.ask_moved(id, window, cx)),
-                            ));
-                        }
-                        div()
-                            .flex()
-                            .child(
-                                ui::quiet("about-file", "Открыть файл", cx)
-                                    .on_click(move |_, _, cx| cx.open_with_system(&file)),
-                            )
-                            .child(
-                                ui::quiet("folder", "Открыть папку", cx)
-                                    .on_click(move |_, _, cx| cx.open_with_system(&folder)),
-                            )
-                            .child(
-                                ui::quiet("again", if is_studied { "Изучить заново" } else { "Изучить" }, cx)
-                                    .on_click(
-                                        cx.listener(|view, _, window, cx| view.study_again(window, cx)),
-                                    ),
-                            )
-                    })),
-            )
-            .child(self.about_doc(4.0, cx))
+            .child(self.about_doc(false, cx))
             .children(self.notice.clone().map(|notice| {
                 div().flex_none().px(px(24.0)).py(px(12.0)).text_color(colors(cx).bad).child(notice)
             }))
             .into_any_element()
     }
 
-    pub fn about_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.client.as_ref().filter(|client| client.folder.is_dir())?;
-        // Нажатие на «Готово» уже сохраняет документ уходом из поля, поэтому номера у кнопок разные.
-        Some(if self.about_edit.is_some() {
-            ui::quiet("about-done", "Готово", cx)
-                .on_click(cx.listener(|view, _, _, cx| view.save_about(cx)))
-                .into_any_element()
+    /// Справа от названия: «⋯», а видимой кнопкой только то, без чего дальше не пойти.
+    /// Второе значение — сколько места они занимают, чтобы не лечь на текст.
+    fn about_tools(&self, in_chat: bool, cx: &mut Context<Self>) -> (Div, f32) {
+        let row = div().flex().items_center().gap(px(8.0));
+        let Some(client) = &self.client else { return (row, 0.0) };
+        let (id, folder) = (client.id, client.folder.clone());
+        let about_chat = self.about_chat();
+        let talk = about_chat.filter(|_| !in_chat).map(|chat| chat.id);
+        let is_busy = about_chat.is_some_and(|chat| chat.busy);
+        let is_studied = about_chat.is_some();
+        let is_there = folder.is_dir();
+        let mut items: Vec<AnyElement> = Vec::new();
+        // Нажатие на «Готово» уже сохраняет документ уходом из поля.
+        if is_there && self.about_edit.is_some() {
+            let done = ui::quiet("about-done", "Готово", cx)
+                .on_click(cx.listener(|view, _, _, cx| view.save_about(cx)));
+            return (row.child(done), 80.0);
+        }
+        let (mut row, mut width) = (row, 0.0);
+        if !is_there {
+            row = row.child(
+                ui::quiet("about-moved", "Указать папку", cx)
+                    .on_click(cx.listener(move |view, _, window, cx| view.ask_moved(id, window, cx))),
+            );
         } else {
-            ui::quiet("about-edit", "Править", cx)
-                .on_click(cx.listener(|view, _, window, cx| view.edit_about(window, cx)))
-                .into_any_element()
-        })
+            if !is_studied {
+                row = row.child(
+                    ui::quiet("about-study", "Изучить", cx)
+                        .on_click(cx.listener(|view, _, window, cx| view.study_again(window, cx))),
+                );
+                width += 90.0;
+            }
+            items.push(
+                ui::menu_item("about-edit", "Править", cx)
+                    .child("Править")
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.menu = None;
+                        view.edit_about(window, cx);
+                    }))
+                    .into_any_element(),
+            );
+            if is_studied && !is_busy {
+                items.push(
+                    ui::menu_item("about-again", "Изучить заново", cx)
+                        .child("Изучить заново")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.menu = None;
+                            view.study_again(window, cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+        if let Some(chat) = talk {
+            items.push(
+                ui::menu_item("about-chat", "Разговор", cx)
+                    .child("Разговор")
+                    .on_click(cx.listener(move |view, _, window, cx| view.go(Place::Chat(chat), window, cx)))
+                    .into_any_element(),
+            );
+        }
+        if is_there {
+            items.push(div().h(px(1.0)).my(px(4.0)).bg(colors(cx).line).into_any_element());
+            items.push(
+                ui::menu_item("about-folder", "Открыть папку", cx)
+                    .child("Открыть папку")
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.menu = None;
+                        cx.open_with_system(&folder);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if items.is_empty() {
+            return (row, width);
+        }
+        let menu = (self.menu == Some(Menu::About)).then(|| {
+            let list = ui::menu(cx)
+                .id("about-menu")
+                .absolute()
+                .top(px(32.0))
+                .right_0()
+                .min_w(px(200.0))
+                .children(items)
+                .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                    // Нажатие, что закрыло список, до кнопки не доходит: иначе она открыла бы его снова.
+                    cx.stop_propagation();
+                    view.menu = None;
+                    cx.notify();
+                }));
+            deferred(list).with_priority(1)
+        });
+        let button =
+            ui::icon_button("about-more", "dots", "Действия", cx).on_click(cx.listener(|view, _, _, cx| {
+                view.menu = if view.menu == Some(Menu::About) { None } else { Some(Menu::About) };
+                cx.notify();
+            }));
+        (row.child(div().relative().child(button).children(menu)), width + 36.0)
     }
 
     /// Документ о клиенте. Уход из поля сохраняет правку.
-    pub fn about_doc(&self, top: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub fn about_doc(&self, in_chat: bool, cx: &mut Context<Self>) -> AnyElement {
         let Some(client) = &self.client else { return div().into_any_element() };
         let store = hub(cx).store.clone();
         let id = client.id;
-        let column = div().w_full().max_w(px(728.0)).px(px(24.0)).text_size(px(15.0)).line_height(px(25.0));
+        let (tools, room) = self.about_tools(in_chat, cx);
+        let column = div()
+            .w_full()
+            .max_w(px(728.0))
+            .pl(px(24.0))
+            .pr(px(24.0 + room))
+            .text_size(px(15.0))
+            .line_height(px(25.0));
+        // Кнопки не уезжают вместе с документом.
+        let framed =
+            |body: AnyElement| {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .child(body)
+                    .child(div().absolute().top(px(56.0)).left_0().right_0().flex().justify_center().child(
+                        div().w_full().max_w(px(728.0)).px(px(24.0)).flex().justify_end().child(tools),
+                    ))
+                    .into_any_element()
+            };
         if !client.folder.is_dir() {
             let place = client.folder.display();
-            return div()
+            let missing = div()
                 .flex_1()
                 .flex()
                 .flex_col()
@@ -105,6 +174,7 @@ impl Workspace {
                 .px(px(24.0))
                 .child(format!("Папки клиента нет на месте: {place}"))
                 .into_any_element();
+            return framed(missing);
         }
         let content = match &self.about_edit {
             Some(edit) => column.child(
@@ -124,7 +194,7 @@ impl Workspace {
                     .style(style()),
             ),
         };
-        div()
+        let page = div()
             .id("about")
             .flex_1()
             .min_h_0()
@@ -132,10 +202,11 @@ impl Workspace {
             .flex()
             .flex_col()
             .items_center()
-            .pt(px(top))
+            .pt(px(52.0))
             .pb(px(60.0))
             .child(content)
-            .into_any_element()
+            .into_any_element();
+        framed(page)
     }
 
     fn edit_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
