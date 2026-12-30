@@ -35,6 +35,7 @@ impl Workspace {
                     .px(px(24.0))
                     .flex()
                     .justify_end()
+                    .children(self.about_button(cx))
                     .children(self.about_chat().map(|chat| {
                         let id = chat.id;
                         ui::quiet("about-chat", "Разговор", cx).on_click(
@@ -74,7 +75,21 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Документ о клиенте. Клик открывает его как обычный текст, уход сохраняет.
+    pub fn about_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.client.as_ref().filter(|client| client.folder.is_dir())?;
+        // Нажатие на «Готово» уже сохраняет документ уходом из поля, поэтому номера у кнопок разные.
+        Some(if self.about_edit.is_some() {
+            ui::quiet("about-done", "Готово", cx)
+                .on_click(cx.listener(|view, _, _, cx| view.save_about(cx)))
+                .into_any_element()
+        } else {
+            ui::quiet("about-edit", "Править", cx)
+                .on_click(cx.listener(|view, _, window, cx| view.edit_about(window, cx)))
+                .into_any_element()
+        })
+    }
+
+    /// Документ о клиенте. Уход из поля сохраняет правку.
     pub fn about_doc(&self, top: f32, cx: &mut Context<Self>) -> AnyElement {
         let Some(client) = &self.client else { return div().into_any_element() };
         let store = hub(cx).store.clone();
@@ -102,18 +117,13 @@ impl Workspace {
                     .line_height(px(25.0)),
             ),
             None => column.child(
-                div()
-                    .id("about-text")
-                    .cursor_text()
-                    .on_click(cx.listener(|view, _, window, cx| view.edit_about(window, cx)))
-                    .child(
-                        TextView::markdown(("about", id as u64), store.about(id))
-                            .image_source(move |uri| match store.file(id, uri) {
-                                Ok(path) => ui::file(path),
-                                Err(_) => ImageSource::from(std::path::PathBuf::new()),
-                            })
-                            .style(style()),
-                    ),
+                TextView::markdown(("about", id as u64), store.about(id))
+                    .image_source(move |uri| match store.file(id, uri) {
+                        Ok(path) => ui::file(path),
+                        Err(_) => ImageSource::from(std::path::PathBuf::new()),
+                    })
+                    .style(style())
+                    .selectable(true),
             ),
         };
         div()

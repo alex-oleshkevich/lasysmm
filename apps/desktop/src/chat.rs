@@ -223,7 +223,7 @@ impl Workspace {
                     .when(!files.is_empty(), |side| side.child(self.thumbs(files, 64.0, cx)))
                     .into_any_element()
             }
-            Message::Agent { text } => self.words(i, text).into_any_element(),
+            Message::Agent { text } => self.words(i.to_string(), text).into_any_element(),
             Message::Steps { lines } => {
                 let is_open = self.open_steps.contains(&i);
                 div()
@@ -252,7 +252,11 @@ impl Workspace {
                                 cx.notify();
                             })),
                     )
-                    .when(is_open, |steps| steps.children(lines.iter().map(|line| div().child(line.clone()))))
+                    .when(is_open, |steps| {
+                        steps.children(
+                            lines.iter().enumerate().map(|(n, line)| self.words(format!("{i}-{n}"), line)),
+                        )
+                    })
                     .into_any_element()
             }
             Message::Ideas { ideas, chosen } => self.ideas(i, ideas, *chosen, is_wide, cx).into_any_element(),
@@ -355,7 +359,7 @@ impl Workspace {
             .child(answer)
     }
 
-    fn words(&self, i: usize, text: &str) -> TextView {
+    fn words(&self, i: String, text: &str) -> TextView {
         let id = match self.place {
             Place::Chat(id) => id,
             _ => 0,
@@ -469,21 +473,11 @@ impl Workspace {
             .flex_col()
             .gap(px(9.0))
             .children(live.lines.iter().enumerate().map(|(i, line)| {
-                let line = div().max_w(px(340.0)).text_color(c.dim).child(line.clone());
+                let line = div().text_color(c.dim).child(self.words(format!("live-{i}"), line));
                 self.fresh_line(("line", i), i >= self.seen.1, line.into_any_element())
             }))
             .child(
-                div()
-                    .h(px(30.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .child(ui::spinner(16.0, cx))
-                    .child(div().flex_1().child(now))
-                    .child(
-                        ui::quiet("stop", "Остановить", cx)
-                            .on_click(cx.listener(|view, _, _, cx| view.stop(cx))),
-                    ),
+                div().h(px(30.0)).flex().items_center().gap(px(9.0)).child(ui::spinner(16.0, cx)).child(now),
             )
             .into_any_element()
     }
@@ -531,12 +525,16 @@ impl Workspace {
             });
             div().flex().flex_wrap().gap(px(8.0)).px(px(12.0)).pt(px(12.0)).children(thumbs)
         });
+        let is_empty =
+            !has_marks && draft.files.is_empty() && self.composer.read(cx).value().trim().is_empty();
+        let send = cx.listener(|view, _, window, cx| view.send(window, cx));
         let button = if has_marks {
-            ui::primary("send-marks", "Исправить всё", cx)
+            ui::primary("send-marks", "Исправить всё", cx).on_click(send)
+        } else if is_empty && self.live(cx).is_some() {
+            ui::stop_button("stop", "Стоп", cx).on_click(cx.listener(|view, _, _, cx| view.stop(cx)))
         } else {
-            ui::round_button("send", "arrow-up", "Отправить", cx)
+            ui::round_button("send", "arrow-up", "Отправить", cx).on_click(send)
         };
-        let button = button.on_click(cx.listener(|view, _, window, cx| view.send(window, cx)));
 
         div()
             .flex()

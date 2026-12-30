@@ -127,6 +127,17 @@ pub fn round_button(
         .child(icon(name, 18.0, c.ink))
 }
 
+pub fn stop_button(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+    let c = colors(cx);
+    base(id, &label.into())
+        .size(px(32.0))
+        .rounded_full()
+        .bg(c.bad)
+        .hover(|style| style.opacity(0.88))
+        .focus_visible(|style| style.border_2().border_color(c.ink))
+        .child(icon("stop", 18.0, c.paper))
+}
+
 pub fn segments(cx: &App) -> Div {
     div().flex().p(px(2.0)).rounded(px(8.0)).bg(colors(cx).track)
 }

@@ -287,7 +287,7 @@ def recon(said, results):
 
     steps = [
         ("Открываю сайт, смотрю товары и цены.", [("read_page", {"url": SITE})]),
-        ("Вяжут шарфы и шапки из мериноса, сайт свежий.", [
+        ("Вяжут **шарфы** и шапки из мериноса, [сайт](https://petlya.example) свежий, цены видны сразу на первой странице.", [
             ("set_client", {"name": "Петля", "handle": "petlya.wool"}),
             ("save_picture", {"url": SITE + "/logo.jpg", "name": "логотип", "is_avatar": True}),
             ("save_picture", {"url": SITE + "/1.jpg", "name": "шапка со спины"}),
@@ -314,7 +314,7 @@ def recon(said, results):
 def plan(system, words, results):
     posts = re.findall(r"Пост (\d+): «([^»]+)», [^,]+, \S+ (\S+) (\d\d:\d\d), ждёт", system)
     if not posts:
-        return "В расписании пусто.", []
+        return "В расписании **пусто**.", []
     post, name, day, clock = posts[0]
     if results:
         return ("Убрал из расписания." if "убери" in words else f"«{name}» теперь на день позже."), []
@@ -323,7 +323,7 @@ def plan(system, words, results):
     if "перенеси" in words:
         later = datetime.strptime(day, "%Y-%m-%d") + timedelta(days=1)
         return "", [("move_post", {"post": int(post), "date": later.strftime("%Y-%m-%d"), "time": clock})]
-    return "Какой именно пост?", []
+    return "Какой **именно** пост?", []
 
 
 def film():

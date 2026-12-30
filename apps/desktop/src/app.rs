@@ -996,7 +996,16 @@ impl Workspace {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.about_doc(34.0, cx))
+                    .child(
+                        div()
+                            .flex_none()
+                            .pt(px(18.0))
+                            .px(px(24.0))
+                            .flex()
+                            .justify_end()
+                            .children(self.about_button(cx)),
+                    )
+                    .child(self.about_doc(4.0, cx))
                     .into_any_element()
             } else {
                 self.editor(window, cx)
