@@ -28,8 +28,7 @@ the hook. It gives the user proven openings instead of a blank frame.
    idea. See
    `references/hook-archetypes.md` for the menu.
 - For each, write
-   the verbal line, sketch the visual hook (what the first frame shows),
-   and the on-screen text (3 to 7 words). Label each by archetype.
+   the verbal line, sketch the visual hook (what the first frame shows). Label each by archetype.
 - **Run each through the checklist.** Specific noun, payoff visible or
    implied, no throat-clearing, hook resolves by second 3, visual works
    if the sound is off.
@@ -46,15 +45,14 @@ the hook. It gives the user proven openings instead of a blank frame.
 goal probably saves). For example:
 
 - *Contrarian:* "Your $300 coffee setup is why it tastes worse." Visual:
-  two cups side by side, one tagged with a price. Text: "$300 vs $39"
+  two cups side by side, one tagged with a price.
 - *Investigator:* "I tested every cold brew maker under $50. One actually
-  works." Visual: a row of six makers, one already poured. Text:
-  "6 tested. 1 keeper."
+  works." Visual: a row of six makers, one already poured.
 - *Authority + gap:* "I've worked in specialty coffee for 8 years. The
   real upgrade isn't the machine." Visual: barista apron, hands on the
-  cheap maker. Text: "8 years in. $39 truth."
+  cheap maker.
 - *Cost confession:* "I spent $400 on coffee gear so you can skip to the
-  $39 one." Visual: pile of receipts, then the maker. Text: "$400 to $39"
+  $39 one." Visual: pile of receipts, then the maker.
 
 Never lead with the brand name, never promise
 the video will go viral.
