@@ -33,6 +33,8 @@ pub async fn build(
     scene: Scene,
     dir: PathBuf,
     file: impl Fn(&str) -> Result<PathBuf> + Send + 'static,
+    // Руками кусок ставят ровно, и такт его не подвигает.
+    is_by_hand: bool,
 ) -> Result<Scene> {
     let part = Part(dir.with_extension("part"));
     let _ = fs::remove_dir_all(&part.0);
@@ -42,7 +44,7 @@ pub async fn build(
     let (scene, command) = spawn_blocking(move || {
         let sources = scene.clips.iter().map(|clip| open(&file(&clip.file)?)).collect::<Result<Vec<_>>>()?;
         let music = scene.music.as_ref().map(|music| file(&music.file)).transpose()?;
-        let scene = arrange(scene, &sources)?;
+        let scene = arrange(scene, &sources, is_by_hand)?;
         let command = prepare(&scene, &sources, music.as_deref(), &place)?;
         anyhow::Ok((scene, command))
     })
@@ -95,7 +97,7 @@ fn open(path: &Path) -> Result<Source> {
     Ok(Source { path: path.into(), info: Some(info) })
 }
 
-fn arrange(mut scene: Scene, sources: &[Source]) -> Result<Scene> {
+fn arrange(mut scene: Scene, sources: &[Source], is_by_hand: bool) -> Result<Scene> {
     for (clip, source) in scene.clips.iter_mut().zip(sources) {
         if let Some(info) = source.info {
             clip.to_ms = clip.to_ms.min(info.duration_ms);
@@ -111,7 +113,7 @@ fn arrange(mut scene: Scene, sources: &[Source]) -> Result<Scene> {
         }
     }
     let beat = scene.music.as_ref().and_then(|music| music.bpm).filter(|bpm| (40.0..=240.0).contains(bpm));
-    if let Some(bpm) = beat {
+    if let Some(bpm) = beat.filter(|_| !is_by_hand) {
         let limits: Vec<u64> =
             sources.iter().map(|s| s.info.map_or(u64::MAX, |info| info.duration_ms)).collect();
         to_beat(&mut scene, 60_000.0 / f64::from(bpm), &limits);

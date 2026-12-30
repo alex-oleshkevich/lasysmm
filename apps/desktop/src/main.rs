@@ -105,6 +105,7 @@ fn start(cx: &mut App) -> Result<()> {
         KeyBinding::new(chord!("z"), hand::Undo, on_frame),
         KeyBinding::new(chord!("shift-z"), hand::Redo, on_frame),
         KeyBinding::new("t", hand::NewText, on_frame),
+        KeyBinding::new("s", hand::Split, on_frame),
         KeyBinding::new("m", hand::MarkIt, on_frame),
         KeyBinding::new("enter", hand::Write, on_frame),
     ]);

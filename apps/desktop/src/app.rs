@@ -421,6 +421,7 @@ impl Workspace {
             Err(error) => self.notice = Some(format!("Ролик не открылся: {error}")),
         }
         self.track = Some(Track::open(dir, scene));
+        self.load_lengths(cx);
     }
 
     pub fn live(&self, cx: &Context<Self>) -> Option<lasysmm_core::agent::Live> {

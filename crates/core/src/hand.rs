@@ -2,17 +2,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
+pub use tokio::task::AbortHandle;
 use tokio::task::{JoinHandle, spawn_blocking};
 
 use crate::RUNTIME;
 use crate::model::{Mark, Message, Scene, Version};
 use crate::render::Ready;
 use crate::store::Store;
-use crate::{reel, render};
+use crate::{cut, reel, render};
 
 /// Собирает файлы поста в `dir`: одна дорога и для агента, и для правки руками.
 pub(crate) async fn build(store: Arc<Store>, client_id: i64, scene: Scene, dir: PathBuf) -> Result<Scene> {
-    build_over(store, client_id, scene, dir, Vec::new(), Vec::new()).await
+    build_over(store, client_id, scene, dir, Vec::new(), Vec::new(), false).await
 }
 
 async fn build_over(
@@ -22,13 +23,14 @@ async fn build_over(
     dir: PathBuf,
     order: Vec<Option<usize>>,
     ready: Vec<Ready>,
+    is_by_hand: bool,
 ) -> Result<Scene> {
     scene.part_ids();
     if let Some(problem) = scene.misfit() {
         bail!("{problem}");
     }
     if scene.is_video() {
-        return reel::build(scene, dir, move |name| store.file(client_id, name)).await;
+        return reel::build(scene, dir, move |name| store.file(client_id, name), is_by_hand).await;
     }
     spawn_blocking(move || {
         render::build_over(&scene, &dir, &|name| store.file(client_id, name), &order, &ready)?;
@@ -56,7 +58,7 @@ pub fn assemble(
         Ready { dir, scene: version.scene, layers }
     });
     let ready = ready.collect();
-    RUNTIME.spawn(build_over(store, client_id, scene, dir, order, ready))
+    RUNTIME.spawn(build_over(store, client_id, scene, dir, order, ready, true))
 }
 
 /// Кладёт собранную правку поверх версии `from`; отдаёт номер получившейся и метки убранных кадров.
@@ -98,12 +100,21 @@ pub fn commit(
             .scene
             .slides
             .iter()
-            .any(|old| old.image.is_some() && !after.slides.iter().any(|new| new.image == old.image));
+            .any(|old| old.image.is_some() && !after.slides.iter().any(|new| new.image == old.image))
+        // Версия, чей кусок ушёл вместе с файлом, тоже остаётся.
+        || before.scene.clips.iter().any(|old| !after.clips.iter().any(|new| new.file == old.file));
     // Сначала новая, потом прежняя: при обрыве останутся обе.
     let is_replaced = is_open && !is_loss && store.drop_version(chat_id, from)?;
     let mut gone = Vec::new();
     store.edit_chat(chat_id, |chat| {
         gone = shift.map_or_else(Vec::new, |shift| shift.apply(&mut chat.draft.marks));
+        // Метки на времени едут вместе с кусками.
+        if before.scene.clips != after.clips {
+            for mark in &mut chat.draft.marks {
+                let moved = |ms| cut::moment(&before.scene.clips, &after.clips, ms);
+                (mark.at_ms, mark.to_ms) = (mark.at_ms.map(moved), mark.to_ms.map(moved));
+            }
+        }
         if is_replaced {
             chat.messages.pop();
         }

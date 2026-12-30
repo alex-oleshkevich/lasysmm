@@ -4,12 +4,14 @@ use gpui::{
     AnyElement, Bounds, Context, Div, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Window,
     canvas, deferred, div, fill, point, prelude::*, px, size,
 };
+use lasysmm_core::cut;
 use lasysmm_core::model::{Clip, Mark, Scene};
 use lasysmm_core::reel::THUMBS_PER_SECOND;
 
 use crate::app::Workspace;
 use crate::chat::clock;
 use crate::editor::FIELD;
+use crate::hand::Part;
 use crate::theme::{self, colors};
 use crate::ui;
 
@@ -51,16 +53,30 @@ impl Track {
         self.dir.join(format!("t{n:03}.jpg"))
     }
 
-    fn cuts(&self) -> Vec<u64> {
-        self.scene
-            .clips
-            .iter()
-            .scan(0, |at, clip| {
-                *at += clip.length_ms();
-                Some(*at)
-            })
-            .collect()
+    /// Где это место файла стоит в собранном ролике и в каких пределах его куска.
+    fn built(&self, file: &str, source_ms: u64) -> Option<(u64, u64, u64)> {
+        let mut start = 0;
+        self.scene.clips.iter().find_map(|clip| {
+            let from = start;
+            start += clip.length_ms();
+            (clip.file == file && (clip.from_ms..=clip.to_ms).contains(&source_ms))
+                .then(|| (from + source_ms - clip.from_ms, from, start))
+        })
     }
+}
+
+fn cuts(scene: &Scene) -> Vec<u64> {
+    let ends = scene.clips.iter().scan(0, |at, clip| {
+        *at += clip.length_ms();
+        Some(*at)
+    });
+    ends.collect()
+}
+
+/// Ручки по краям выбранного куска или фразы.
+fn handles(color: Hsla) -> Div {
+    let side = || div().absolute().top_0().h_full().w(px(5.0)).bg(color);
+    div().absolute().inset_0().border_2().border_color(color).child(side().left_0()).child(side().right_0())
 }
 
 /// По кадру из середины каждого куска.
@@ -86,7 +102,9 @@ impl Workspace {
     pub fn timeline(&self, room_w: f32, cx: &mut Context<Self>) -> Option<Div> {
         let c = colors(cx);
         let track = self.track.as_ref()?;
-        let total = track.scene.duration_ms().max(1);
+        let scene = self.reel_scene().unwrap_or_else(|| track.scene.clone());
+        let total = self.reel_total().unwrap_or_else(|| scene.duration_ms()).max(1);
+        let picked = self.picked_part();
         let width = (room_w - LEFT - RIGHT).max(100.0);
         let x = move |ms: u64| ms as f32 / total as f32 * width;
         let at = self.player.as_ref().map_or(0, |player| player.read(cx).position_ms());
@@ -116,23 +134,31 @@ impl Workspace {
                 .overflow_hidden()
         };
         let mut start = 0;
-        let clips = track
-            .scene
+        let clips = scene
             .clips
             .iter()
-            .map(|clip: &Clip| {
+            .enumerate()
+            .map(|(n, clip): (usize, &Clip)| {
                 let from = start;
                 start += clip.length_ms();
                 let room = x(start) - x(from) - GAP;
                 let count = (room / THUMB).ceil().max(1.0) as u64;
                 let pictures = (0..count).map(|i| {
-                    let ms = from + ((i as f32 + 0.5) * THUMB / width * total as f32) as u64;
-                    ui::photo(track.thumb(ms, from, start)).flex_none().w(px(THUMB)).h_full()
+                    // Ленту берут из прежней сборки: кусок ищется в ней по месту в своём файле.
+                    let inside = ((i as f32 + 0.5) * THUMB / width * total as f32) as u64;
+                    let picture = track.built(&clip.file, clip.from_ms + inside.min(clip.length_ms()));
+                    let picture = picture.map(|(ms, from, to)| ui::photo(track.thumb(ms, from, to)));
+                    div().flex_none().w(px(THUMB)).h_full().children(picture.map(|p| p.size_full()))
                 });
-                row(0, x(from), room).flex().bg(c.track).children(pictures)
+                row(0, x(from), room)
+                    .flex()
+                    .bg(c.track)
+                    .cursor_pointer()
+                    .children(pictures)
+                    .when(picked == Some(Part::Clip(n)), |row| row.child(handles(c.ink)))
             })
             .collect::<Vec<_>>();
-        let subtitles = track.scene.subtitles.iter().map(|line| {
+        let subtitles = scene.subtitles.iter().enumerate().map(|(n, line)| {
             row(1, x(line.from_ms), x(line.to_ms) - x(line.from_ms) - GAP)
                 .border_1()
                 .border_color(c.border)
@@ -142,16 +168,18 @@ impl Workspace {
                 .items_center()
                 .text_size(px(12.0))
                 .child(div().min_w_0().truncate().child(line.text.replace('\n', " ")))
+                .cursor_pointer()
+                .when(picked == Some(Part::Line(n)), |row| row.child(handles(c.ink)))
         });
-        let has_music = track.scene.music.is_some();
+        let has_music = scene.music.is_some();
         let music = row(2, 0.0, width)
             .bg(c.track)
             .when(has_music, |row| row.child(wave(track.wave.clone(), c.dim)))
+            .when(picked == Some(Part::Music), |row| row.border_1().border_color(c.ink))
             .when(has_music, |row| {
-                let count = track.scene.clips.len().saturating_sub(1);
+                let count = scene.clips.len().saturating_sub(1);
                 row.children(
-                    track
-                        .cuts()
+                    cuts(&scene)
                         .into_iter()
                         .take(count)
                         .map(|ms| div().absolute().top_0().h_full().w(px(1.0)).left(px(x(ms))).bg(c.ink)),
@@ -175,6 +203,18 @@ impl Workspace {
             let top = row_of(&field.mark).2 - 52.0;
             let field = self.field_box(field, cx).absolute().top(px(top)).left(px(left));
             Some(div().child(range).child(deferred(field).with_priority(2)))
+        });
+        let hint = self.reel_hint().map(|text| {
+            div()
+                .absolute()
+                .top(px(2.0))
+                .left(px(width / 2.0 - 90.0))
+                .px(px(8.0))
+                .rounded(px(5.0))
+                .bg(c.ink)
+                .text_color(c.paper)
+                .text_size(px(12.0))
+                .child(text)
         });
         let pulled = self.pull.filter(|pull| pull.is_range()).and_then(|pull| {
             let i = ROWS.iter().position(|(id, ..)| Some(*id) == pull.row)?;
@@ -230,6 +270,7 @@ impl Workspace {
                         .children(ranges)
                         .children(pulled)
                         .children(open)
+                        .children(hint)
                         .child(
                             div()
                                 .absolute()
@@ -287,6 +328,15 @@ impl Workspace {
         let from = f32::from(event.position.x - bounds.origin.x);
         let y = f32::from(event.position.y - bounds.origin.y);
         let row = ROWS.iter().find(|(_, _, top, height)| y >= *top && y < top + height).map(|row| row.0);
+        // С Shift метка ставится и поверх кусков.
+        let width = f32::from(bounds.size.width).max(1.0);
+        if let Some(row) = row
+            && !event.modifiers.shift
+            && self.grab_part(row, from, width, cx)
+        {
+            return cx.notify();
+        }
+        self.drop_pick(window, cx);
         self.pull = Some(Pull { from, to: from, row });
         if row.is_none() {
             self.seek_to(from, window, cx);
@@ -296,6 +346,7 @@ impl Workspace {
 
     pub fn move_pull(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let bounds = self.track_bounds.get();
+        self.move_part(f32::from(event.position.x - bounds.origin.x), cx);
         let Some(pull) = &mut self.pull else { return };
         pull.to = f32::from(event.position.x - bounds.origin.x).clamp(0.0, f32::from(bounds.size.width));
         let (to, is_ruler) = (pull.to, pull.row.is_none());
@@ -306,6 +357,9 @@ impl Workspace {
     }
 
     pub fn end_pull(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(x) = self.drop_part(window, cx) {
+            self.seek_to(x, window, cx);
+        }
         let Some(pull) = self.pull.take() else { return };
         cx.notify();
         let Some(row) = pull.row else { return };
@@ -313,8 +367,13 @@ impl Workspace {
             self.seek_to(pull.from, window, cx);
             return;
         }
-        let from = self.snapped(pull.from.min(pull.to));
-        let to = self.snapped(pull.from.max(pull.to));
+        let mut from = self.snapped(pull.from.min(pull.to));
+        let mut to = self.snapped(pull.from.max(pull.to));
+        // Пока ролик собирается, дорожки уже новые, а метка ставится на прежний.
+        if let (Some(scene), Some(built)) = (self.reel_scene(), self.scene()) {
+            let back = |ms| cut::moment(&scene.clips, &built.clips, ms);
+            (from, to) = (back(from), back(to));
+        }
         if to <= from {
             return;
         }
@@ -344,8 +403,7 @@ impl Workspace {
         let near = self.ms_at(SNAP);
         let Some(track) = &self.track else { return ms };
         let edges = track.scene.subtitles.iter().flat_map(|line| [line.from_ms, line.to_ms]);
-        track
-            .cuts()
+        cuts(&track.scene)
             .into_iter()
             .chain(edges)
             .chain([0])
