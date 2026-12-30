@@ -443,6 +443,7 @@ impl Workspace {
 
     pub fn pick_client(&mut self, id: i64, cx: &mut Context<Self>) {
         self.client = self.clients.iter().find(|client| client.id == id).cloned();
+        let _ = hub(cx).store.relink(id);
         if hub(cx).settings.last_client != Some(id) {
             edit_settings(cx, |settings| settings.last_client = Some(id));
         }
