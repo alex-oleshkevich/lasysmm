@@ -121,6 +121,7 @@ impl Workspace {
                     .text_size(px(11.0))
                     .line_height(px(14.0))
                     .text_color(c.dim)
+                    .whitespace_nowrap()
                     .child(clock(ms))
             });
         let row = |i: usize, left: f32, width: f32| {

@@ -10,7 +10,7 @@ use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use image::{DynamicImage, Frame, RgbaImage};
 use lasysmm_core::hand::{self, AbortHandle, Shift};
-use lasysmm_core::library::{Kind, kind};
+use lasysmm_core::library::{Kind, kind, make_poster};
 use lasysmm_core::model::{Align, Format, Layer, Scene, Slide, Text};
 use lasysmm_core::render::{self, FONTS, MAX_SLIDES};
 
@@ -392,9 +392,30 @@ impl Workspace {
         if !is_ready {
             return;
         }
+        if matches!(pick, Pick::Clip) {
+            self.draw_posters(cx);
+        }
         self.hand.picker = Some(pick);
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    /// Кадры роликов для выбора: пока в «Библиотеку» не заходили, их может не быть.
+    fn draw_posters(&self, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat() else { return };
+        let (client, store) = (chat.client_id, hub(cx).store.clone());
+        let work = cx.background_spawn(async move {
+            for name in store.files(client).into_iter().filter(|name| kind(name) == Some(Kind::Video)) {
+                if let Err(error) = make_poster(&store, client, &name) {
+                    tracing::warn!(error = format!("{error:#}"), name, "миниатюра");
+                }
+            }
+        });
+        cx.spawn(async move |view, cx| {
+            work.await;
+            let _ = view.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     fn pick_photo(&mut self, name: String, cx: &mut Context<Self>) {
@@ -465,6 +486,11 @@ impl Workspace {
                             .take(ACROSS)
                             .filter_map(|(i, name)| {
                                 let tile = ui::tile(client, name, 96.0, &store, cx)?;
+                                // Кадр ролика не отличить от фото без значка.
+                                let tile = tile.relative().when(kind(name) == Some(Kind::Video), |tile| {
+                                    let play = ui::icon("play", 18.0, gpui::white());
+                                    tile.child(div().absolute().left(px(6.0)).bottom(px(6.0)).child(play))
+                                });
                                 let name = name.clone();
                                 Some(
                                     ui::menu_item(("photo", i), name.clone(), cx)
