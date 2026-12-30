@@ -150,7 +150,16 @@ impl Agents {
     /// То же, что `send`, но слова написало приложение: в память они не идут.
     pub fn send_auto(self: &Arc<Self>, chat_id: i64, message: Message, settings: &Settings) -> Result<()> {
         self.store.edit_chat(chat_id, |chat| chat.auto.push(message.clone()))?;
-        self.send(chat_id, message, None, settings)
+        self.put(chat_id, message, None, false, settings)
+    }
+
+    /// Прежний выпуск не записывал, кто снимает: тогда это была модель из настроек. Звать, пока их не поменяли.
+    pub fn pin_orders(&self, settings: &Settings) -> Result<()> {
+        for chat in self.store.chats()?.iter().filter(|chat| chat.video_by.is_none() && has_open_order(chat))
+        {
+            self.store.edit_chat(chat.id, |chat| chat.video_by = settings.video.clone())?;
+        }
+        Ok(())
     }
 
     fn running(&self) -> MutexGuard<'_, HashMap<i64, Running>> {
@@ -170,6 +179,17 @@ impl Agents {
         shown: Option<&Asked>,
         settings: &Settings,
     ) -> Result<()> {
+        self.put(chat_id, message, shown, true, settings)
+    }
+
+    fn put(
+        self: &Arc<Self>,
+        chat_id: i64,
+        message: Message,
+        shown: Option<&Asked>,
+        is_typed: bool,
+        settings: &Settings,
+    ) -> Result<()> {
         self.store.edit_chat(chat_id, |chat| {
             if chat.title.is_empty()
                 && let Message::User { text, .. } = &message
@@ -179,10 +199,7 @@ impl Agents {
                 chat.title = letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
             }
             chat.stamp();
-            if let Message::User { text, marks, files, .. } = &message
-                && (text, marks, files)
-                    == (&chat.draft.text.trim().to_owned(), &chat.draft.marks, &chat.draft.files)
-            {
+            if is_typed {
                 let Draft { parked, models, .. } = std::mem::take(&mut chat.draft);
                 chat.draft = Draft { parked, models, ..Draft::default() };
             }
@@ -212,10 +229,6 @@ impl Agents {
         let chosen = self.store.edit_chat(chat_id, |chat| {
             chat.busy = true;
             chat.drop_messages(|message| matches!(message, Message::Failure { .. }));
-            // Заказ сделан прежним выпуском: тогда видео снимала только модель из настроек.
-            if chat.video_by.is_none() && has_open_order(chat) {
-                chat.video_by = settings.video.clone();
-            }
             chat.draft.models.clone()
         })?;
         let work = Work {
@@ -2989,6 +3002,7 @@ mod tests {
                 }
             };
             agents.store.edit_chat(chat, choose).unwrap();
+            agents.pin_orders(&both).unwrap();
             is(ask(&agents, &both, None, &[film]).await, "Понял.", "v /videos/v1 /videos/v1");
             let left = agents.store.edit_chat(chat, |chat| std::mem::take(&mut chat.draft.models)).unwrap();
             assert_eq!(left.video, Some(dear.clone()));

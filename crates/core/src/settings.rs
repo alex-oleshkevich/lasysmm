@@ -143,7 +143,10 @@ impl Settings {
         settings.music = own(&chosen.music).or(settings.music);
         if let Some(images) = own(&chosen.images) {
             settings.is_images_blind = chosen.edit.is_none();
-            let edit = own(&chosen.edit).or_else(|| self.image_model(ImageKind::Edit, true).cloned());
+            // Та же модель могла стоять и в настройках: фото она не примет и оттуда.
+            let edit = own(&chosen.edit).or_else(|| {
+                self.image_model(ImageKind::Edit, true).filter(|model| **model != images).cloned()
+            });
             settings.images = Some(images);
             settings.images_by = edit.map(|model| (ImageKind::Edit, model)).into_iter().collect();
         }
@@ -233,6 +236,8 @@ mod tests {
         assert_eq!(mixed.image_model(ImageKind::Edit, true).unwrap().id, "editor");
         let bare = Settings { images: None, images_by: Default::default(), ..settings.clone() };
         assert_eq!(bare.with(&chosen).image_model(ImageKind::Photo, true), None);
+        let same = Settings { images: chosen.images.clone(), ..bare };
+        assert_eq!(same.with(&chosen).image_model(ImageKind::Edit, true), None);
         chosen.edit = chosen.images.clone();
         assert_eq!(settings.with(&chosen).image_model(ImageKind::Edit, true).unwrap().id, "new");
     }

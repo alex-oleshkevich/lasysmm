@@ -700,10 +700,10 @@ impl Workspace {
                 }
             };
             // Агент начинает сразу: выбор из нового чата должен лежать в нём раньше.
-            let version = hub.store.edit_chat(id, |chat| {
-                chat.draft.models = draft.models;
-                chat.version
-            })?;
+            if !matches!(self.place, Place::Chat(_)) {
+                hub.store.edit_chat(id, |chat| chat.draft.models = draft.models)?;
+            }
+            let version = hub.store.chat(id)?.version;
             let message = Message::User {
                 text: draft.text.trim().into(),
                 marks: draft.marks,

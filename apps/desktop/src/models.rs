@@ -43,13 +43,15 @@ pub struct Catalog {
     filter: Entity<InputState>,
     pub known: Vec<Known>,
     asking: Vec<String>,
+    /// Адрес сервиса и почему его список не обновился.
+    failed: Vec<(String, String)>,
 }
 
 impl Catalog {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Найти модель"));
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
-        Self { filter, known: Vec::new(), asking: Vec::new() }
+        Self { filter, known: Vec::new(), asking: Vec::new(), failed: Vec::new() }
     }
 }
 
@@ -72,6 +74,7 @@ impl Workspace {
             if self.catalog.asking.contains(&service.url) {
                 continue;
             }
+            self.catalog.failed.retain(|(url, _)| *url != service.url);
             self.catalog.asking.push(service.url.clone());
             let asked = RUNTIME.spawn(ask_models(service.url.clone()));
             cx.spawn(async move |view, cx| {
@@ -94,15 +97,13 @@ impl Workspace {
         if is_removed {
             return cx.notify();
         }
-        let is_known = catalog.known.iter().any(|known| known.service == service && known.models.is_ok());
-        if models.is_ok() || !is_known {
-            let place = catalog.known.iter().position(|known| known.service.url == service.url);
-            let known = Known { service, models };
+        match models {
+            Err(error) => catalog.failed.push((service.url, error)),
             // Строки не переезжают: под курсором оказалась бы другая платная модель.
-            match place {
-                Some(at) => catalog.known[at] = known,
-                None => catalog.known.push(known),
-            }
+            models => match catalog.known.iter_mut().find(|known| known.service.url == service.url) {
+                Some(known) => known.models = models,
+                None => catalog.known.push(Known { service, models }),
+            },
         }
         cx.notify();
     }
@@ -171,11 +172,7 @@ impl Workspace {
                     .child(Input::new(&self.catalog.filter).aria_label("Найти модель").appearance(false)),
             )
             .child(
-                div()
-                    .id("model-list")
-                    .max_h(px(208.0))
-                    .overflow_y_scroll()
-                    .children(self.model_rows(kind, cx)),
+                div().id("model-list").h(px(208.0)).overflow_y_scroll().children(self.model_rows(kind, cx)),
             )
             .on_mouse_down_out(cx.listener(|view, _, window, cx| {
                 // Нажатие, что закрыло список, до кнопки не доходит: иначе она открыла бы его снова.
@@ -206,7 +203,8 @@ impl Workspace {
         };
         let has_services = !settings.services.is_empty();
         let row = |id: SharedString, name: String, note: String, is_on: bool, cx: &Context<Self>| {
-            ui::menu_item(id, name.clone(), cx)
+            ui::menu_item(id, format!("{name}, {note}"), cx)
+                .aria_selected(is_on)
                 .child(div().flex_1().truncate().child(name))
                 .child(div().flex_none().text_size(px(13.0)).text_color(c.dim).child(note))
                 .child(
@@ -241,8 +239,10 @@ impl Workspace {
         }
         let say = |text: SharedString| div().flex_1().min_w_0().text_color(c.dim).child(text);
         let line = || div().p(px(10.0)).flex().items_center().gap(px(10.0));
+        let is_here = |url: &str| settings.services.iter().any(|service| service.url == url);
         let troubles: Vec<_> =
-            self.catalog.known.iter().filter_map(|known| known.models.as_ref().err()).cloned().collect();
+            self.catalog.failed.iter().filter(|(url, _)| is_here(url)).map(|(_, why)| why.as_str()).collect();
+        let is_unknown = |url: &String| !self.catalog.known.iter().any(|known| known.service.url == *url);
         if !has_services {
             let open = ui::quiet("open-settings", "Открыть настройки", cx).on_click(cx.listener(
                 |view, _, window, cx| {
@@ -251,7 +251,7 @@ impl Workspace {
                 },
             ));
             rows.push(line().child(say("Сначала подключите сервис".into())).child(open).into_any_element());
-        } else if !self.catalog.asking.is_empty() && rows.len() == before {
+        } else if self.catalog.asking.iter().any(is_unknown) {
             let text = say("Загружаю модели".into());
             rows.push(line().child(ui::spinner(16.0, cx)).child(text).into_any_element());
         } else if !troubles.is_empty() {
