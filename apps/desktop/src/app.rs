@@ -103,7 +103,7 @@ pub struct Workspace {
     /// Кадр поста на экране и прежняя версия под ним, из которой он проявляется.
     pub shown: Option<PathBuf>,
     pub under: Option<PathBuf>,
-    /// Сколько сообщений и строк работы было, когда чат открыли: появляются только следующие.
+    /// Сколько сообщений и строк работы было, когда открыли страницу или чат: появляются только следующие.
     pub seen: (usize, usize),
     pub page: Page,
     turns: usize,
@@ -271,8 +271,7 @@ impl Workspace {
         };
         self.refresh_stage(window, cx);
         self.refresh_release(window, cx);
-        let messages = self.chat().map_or(0, |chat| chat.messages.len());
-        let lines = self.live(cx).map_or(0, |live| live.lines.len());
+        let (messages, lines) = self.lines(cx);
         if self.said == usize::MAX {
             self.seen = (messages, lines);
         }
@@ -932,12 +931,18 @@ impl Workspace {
         }
     }
 
+    fn lines(&self, cx: &Context<Self>) -> (usize, usize) {
+        let messages = self.chat().map_or(0, |chat| chat.messages.len());
+        (messages, self.live(cx).map_or(0, |live| live.lines.len()))
+    }
+
     /// Следующая страница проявится, приходя со сдвига `shift`.
-    pub fn turn(&mut self, shift: f32) {
+    pub fn turn(&mut self, shift: f32, cx: &Context<Self>) {
         self.page = self.page();
         self.turns += 1;
         self.shift = shift;
         self.under = None;
+        self.seen = self.lines(cx);
         self.schedule.moved.clear();
     }
 
@@ -967,11 +972,12 @@ impl Workspace {
         }
         let page = self.page();
         if page != self.page {
-            self.turn(match (self.page, page) {
+            let shift = match (self.page, page) {
                 (_, Page::Split) => 24.0,
                 (Page::Split, _) => -24.0,
                 _ => 0.0,
-            });
+            };
+            self.turn(shift, cx);
         }
         if page == Page::Schedule {
             return self.schedule_page(cx);
