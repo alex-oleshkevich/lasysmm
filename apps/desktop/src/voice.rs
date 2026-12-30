@@ -186,6 +186,11 @@ impl Workspace {
     /// Платный запрос на фразу: уходит один раз, повтор только по кнопке.
     fn ask_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(voice) = self.voice.as_mut() else { return };
+        // Нового клиента уже бросили: остальные фразы не платим.
+        if voice.at.fresh == 0 && voice.at.attempt != self.attempt {
+            self.voice = None;
+            return cx.notify();
+        }
         if voice.is_asking {
             return;
         }
@@ -231,10 +236,6 @@ impl Workspace {
                 self.put_said(&said, at, window, cx);
                 self.ask_next(window, cx);
             }
-            // Щелчок или кашель между фразами: речи там нет, диктовка идёт дальше.
-            Some(Err(LlmError::Unheard)) if !voice.queue.is_empty() || voice.recorder.is_some() => {
-                self.ask_next(window, cx);
-            }
             Some(Err(error)) => {
                 let needs_settings = error.needs_settings();
                 self.stop_at(phrase, error.to_string(), needs_settings, cx);
@@ -272,6 +273,11 @@ impl Workspace {
             let before = before.trim_end();
             if before.is_empty() { said.to_owned() } else { format!("{before} {said}") }
         };
+        // Прежнее ещё не записалось: новое встаёт за ним, а не раньше.
+        if let Some((_, waiting)) = self.unsaved.get_mut(&at.key) {
+            *waiting = format!("{waiting} {said}");
+            return;
+        }
         // Сначала в черновик, потом в поле: не записанный текст не пропадёт вместе с полем.
         let is_here = at.key == self.draft_key();
         let typed = is_here.then(|| self.composer.read(cx).value().to_string());

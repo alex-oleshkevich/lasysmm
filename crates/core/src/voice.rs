@@ -17,6 +17,8 @@ struct Heard {
     samples: Vec<f32>,
     /// Сколько уже ушло фразами: предел записи общий.
     taken: usize,
+    /// Шум комнаты по паузе последней фразы: в остатке без пауз его не измерить.
+    noise: Option<f32>,
 }
 
 /// Пишет с микрофона, пока жив.
@@ -63,6 +65,7 @@ impl Recorder {
         let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
         let end = phrase_end(&heard.samples, self.rate)?;
         let phrase: Vec<f32> = heard.samples.drain(..end).collect();
+        heard.noise = Some(noise(&levels(&phrase, self.rate)));
         heard.taken += phrase.len();
         drop(heard);
         Some(wav(&phrase, self.rate))
@@ -78,7 +81,9 @@ impl Recorder {
         }
         let heard = std::mem::take(&mut *self.heard.lock().unwrap_or_else(PoisonError::into_inner));
         if heard.taken > 0 {
-            let is_said = loud(&heard.samples, self.rate).iter().filter(|loud| **loud).count() >= 4;
+            // Даже короткое «да» должно уйти: два громких кадра уже речь.
+            let is_said =
+                loud(&heard.samples, self.rate, heard.noise).iter().filter(|loud| **loud).count() >= 2;
             return Ok(is_said.then(|| wav(&heard.samples, self.rate)));
         }
         let is_short = heard.samples.len() < self.rate as usize / 3;
@@ -93,28 +98,44 @@ fn frame(rate: u32) -> usize {
     (rate as usize * 30 / 1000).max(1)
 }
 
-/// Где в кадрах по 30 мс говорят. Порог поднимается над шумом комнаты.
-fn loud(samples: &[f32], rate: u32) -> Vec<bool> {
-    let levels: Vec<f32> = samples
+/// Громкость по кадрам 30 мс.
+fn levels(samples: &[f32], rate: u32) -> Vec<f32> {
+    samples
         .chunks(frame(rate))
         .map(|part| (part.iter().map(|sample| sample * sample).sum::<f32>() / part.len() as f32).sqrt())
-        .collect();
-    let mut sorted = levels.clone();
+        .collect()
+}
+
+/// Уровень самых тихих 2% кадров: пауза в полсекунды видна и в полуминутной фразе.
+fn noise(levels: &[f32]) -> f32 {
+    let mut sorted = levels.to_vec();
     sorted.sort_by(f32::total_cmp);
-    let noise = sorted.get(sorted.len() / 10).copied().unwrap_or_default();
-    let threshold = (noise * 3.0).clamp(0.01, 0.05);
+    sorted.get(sorted.len() / 50).copied().unwrap_or_default()
+}
+
+/// Где в кадрах говорят. Порог поднимается над шумом комнаты.
+fn loud(samples: &[f32], rate: u32, known_noise: Option<f32>) -> Vec<bool> {
+    let levels = levels(samples, rate);
+    let threshold = (known_noise.unwrap_or_else(|| noise(&levels)) * 3.0).clamp(0.01, 0.05);
     levels.iter().map(|level| *level > threshold).collect()
 }
 
-/// Где отрезать фразу: после речи уже стоит пауза.
+/// Где отрезать фразу: на первой паузе после речи, даже если говорят уже следующую.
 fn phrase_end(samples: &[f32], rate: u32) -> Option<usize> {
-    let loud = loud(samples, rate);
-    let speech = loud.iter().rposition(|loud| *loud)? + 1;
-    let said = loud.iter().filter(|loud| **loud).count();
-    if loud.len() - speech < PAUSE_FRAMES || said < SPEECH_FRAMES {
-        return None;
+    let (mut said, mut quiet) = (0, 0);
+    for (i, is_loud) in loud(samples, rate, None).into_iter().enumerate() {
+        if is_loud {
+            said += 1;
+            quiet = 0;
+        } else {
+            quiet += 1;
+            if quiet == PAUSE_FRAMES && said >= SPEECH_FRAMES {
+                let speech = i + 1 - PAUSE_FRAMES;
+                return Some(((speech + PAUSE_FRAMES / 2) * frame(rate)).min(samples.len()));
+            }
+        }
     }
-    Some(((speech + PAUSE_FRAMES / 2) * frame(rate)).min(samples.len()))
+    None
 }
 
 /// Несколько записей одного микрофона в одну: для «Повторить».
@@ -202,11 +223,13 @@ mod tests {
         let silence = vec![0.0; RATE as usize];
         assert_eq!(phrase_end(&silence, RATE), None);
         assert_eq!(phrase_end(&speech, RATE), None);
-        let said: Vec<f32> = [speech, silence].concat();
+        let said: Vec<f32> = [speech.clone(), silence.clone()].concat();
         let end = phrase_end(&said, RATE).unwrap();
         // Речь уходит целиком, а в остатке только тишина.
         assert!(end >= RATE as usize && end < said.len());
         assert_eq!(phrase_end(&said[end..], RATE), None);
+        // Пауза найдена и тогда, когда уже говорят дальше.
+        assert_eq!(phrase_end(&[said.clone(), speech].concat(), RATE), Some(end));
         let whole = wav(&said, RATE);
         assert_eq!(join([wav(&said[..end], RATE), wav(&said[end..], RATE)]), whole);
     }
