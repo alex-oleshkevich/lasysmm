@@ -173,6 +173,7 @@ impl Agents {
             read: AtomicUsize::default(),
             seen: AtomicUsize::default(),
             has_video: AtomicBool::default(),
+            looked: Mutex::default(),
         };
         let task = RUNTIME.spawn(async move {
             let outcome = work.run().await;
@@ -477,6 +478,8 @@ struct Work {
     /// Сколько она видела, когда просила нынешние инструменты.
     seen: AtomicUsize,
     has_video: AtomicBool,
+    /// Файлы, которые модель правда видела: только им она может дать описание.
+    looked: Mutex<HashSet<PathBuf>>,
 }
 
 enum Outcome {
@@ -623,7 +626,10 @@ impl Work {
 
         for _ in 0..MAX_STEPS {
             let reply = self.ask(&llm, &messages, &tools).await?;
-            let text = reply.text.trim().to_owned();
+            let (text, notes) = library::split_notes(&reply.text);
+            for (file, about) in notes {
+                self.describe_seen(file, about)?;
+            }
             let before = self.read.load(Ordering::Relaxed);
             self.seen.store(before, Ordering::Relaxed);
             let (news, is_asked) = self.news().await?;
@@ -924,10 +930,19 @@ impl Work {
             .take(SEEN)
             .filter_map(|name| Some((name.clone(), self.store.file(client_id, name).ok()?)))
             .collect();
-        Ok(spawn_blocking(move || {
-            paths.iter().flat_map(|(name, path)| file_parts(name, path)).collect::<Vec<_>>()
+        let shown = spawn_blocking(move || {
+            let parts = paths.into_iter().map(|(name, path)| (file_parts(&name, &path), path));
+            parts.filter(|(parts, _)| !parts.is_empty()).collect::<Vec<_>>()
         })
-        .await?)
+        .await?;
+        let mut looked = self.looked.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(shown
+            .into_iter()
+            .flat_map(|(parts, path)| {
+                looked.insert(path);
+                parts
+            })
+            .collect())
     }
 
     fn lines(&self, client_id: i64) -> Vec<String> {
@@ -949,9 +964,18 @@ impl Work {
         }
         let noted: Noted = arguments(call).unwrap_or_default();
         for note in noted.seen.into_iter().take(SEEN * 2) {
-            if let Err(error) = self.store.describe(self.client_id()?, &note.file, &note.about) {
-                tracing::debug!(error = format!("{error:#}"), "описание файла");
-            }
+            self.describe_seen(&note.file, &note.about)?;
+        }
+        Ok(())
+    }
+
+    fn describe_seen(&self, name: &str, about: &str) -> Result<()> {
+        let path = self.store.file(self.client_id()?, name);
+        let looked = self.looked.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let is_seen = path.is_ok_and(|path| looked.contains(&path));
+        drop(looked);
+        if is_seen {
+            self.describe(name, about);
         }
         Ok(())
     }
@@ -1407,7 +1431,9 @@ impl Work {
     /// Сколько снимков и видео есть для поста: приложенные к чату, а без них все у клиента.
     fn material(&self) -> Result<usize> {
         let chat = self.store.chat(self.chat_id)?;
-        let is_media = |name: &&String| is_picture(name) || has_ext(name, &["mp4", "mov", "m4v", "webm"]);
+        let is_media = |name: &&String| {
+            matches!(library::kind(name), Some(library::Kind::Picture | library::Kind::Video))
+        };
         let files = chat.messages.iter().filter_map(|message| match message {
             Message::User { files, .. } => Some(files),
             _ => None,

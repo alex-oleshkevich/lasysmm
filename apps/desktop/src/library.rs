@@ -1,6 +1,9 @@
+use std::collections::HashMap;
+use std::time::SystemTime;
+
 use gpui::{
-    AnyElement, Context, Div, Entity, Pixels, SharedString, Stateful, Subscription, Task, Window, div,
-    prelude::*, px, uniform_list,
+    AnyElement, Context, Div, Entity, ImageSource, Pixels, SharedString, Stateful, Subscription, Task,
+    Window, div, prelude::*, px, uniform_list,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use lasysmm_core::library::{Asset, Kind, assets, is_match, make_poster};
@@ -21,6 +24,12 @@ pub struct Library {
     picked: Vec<String>,
     /// Что сейчас на экране: миниатюры этих файлов готовятся первыми.
     seen: Vec<String>,
+    /// Готовые миниатюры и время файла, с которого они сняты.
+    ready: HashMap<String, SystemTime>,
+    client: i64,
+    is_read: bool,
+    is_stale: bool,
+    scan: Option<Task<()>>,
     _posters: Task<()>,
     _listen: Subscription,
 }
@@ -39,6 +48,11 @@ impl Library {
             assets: Vec::new(),
             picked: Vec::new(),
             seen: Vec::new(),
+            ready: HashMap::new(),
+            client: 0,
+            is_read: false,
+            is_stale: false,
+            scan: None,
             _posters: Task::ready(()),
             _listen: listen,
         }
@@ -55,34 +69,90 @@ impl Workspace {
 
     pub fn refresh_library(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.client.as_ref().map(|client| client.id) else { return };
+        let library = &mut self.library;
+        if library.client != id {
+            library.client = id;
+            library.is_read = false;
+            library.is_stale = false;
+            library.scan = None;
+            library.assets.clear();
+            library.picked.clear();
+            library.ready.clear();
+            library._posters = Task::ready(());
+        }
+        if library.scan.is_some() {
+            library.is_stale = true;
+            return;
+        }
         let store = hub(cx).store.clone();
-        let found = assets(&store, id);
+        library.scan = Some(cx.spawn(async move |view, cx| {
+            loop {
+                let from = store.clone();
+                let found = cx.background_spawn(async move { assets(&from, id) }).await;
+                let again = view.update(cx, |view, cx| {
+                    view.show_assets(id, found, cx);
+                    let again = std::mem::take(&mut view.library.is_stale);
+                    if !again {
+                        view.library.scan = None;
+                    }
+                    again
+                });
+                if !matches!(again, Ok(true)) {
+                    return;
+                }
+            }
+        }));
+    }
+
+    fn show_assets(&mut self, id: i64, found: Vec<Asset>, cx: &mut Context<Self>) {
+        self.library.is_read = true;
+        cx.notify();
         if found == self.library.assets {
             return;
         }
         self.library.picked.retain(|name| found.iter().any(|asset| asset.name == *name));
-        let mut names: Vec<String> =
-            found.iter().filter(|asset| asset.kind != Kind::Sound).map(|asset| asset.name.clone()).collect();
+        let ready = &self.library.ready;
+        let mut waiting: Vec<(String, SystemTime)> = found
+            .iter()
+            .filter(|asset| asset.kind != Kind::Sound && ready.get(&asset.name) != Some(&asset.modified))
+            .map(|asset| (asset.name.clone(), asset.modified))
+            .collect();
         self.library.assets = found;
+        let store = hub(cx).store.clone();
         self.library._posters = cx.spawn(async move |view, cx| {
-            while !names.is_empty() {
+            while !waiting.is_empty() {
                 let sorted = view.update(cx, |view, _| {
-                    names.sort_by_key(|name| !view.library.seen.contains(name));
+                    waiting.sort_by_key(|(name, _)| !view.library.seen.contains(name));
                 });
                 if sorted.is_err() {
                     return;
                 }
-                let part: Vec<String> = names.drain(..names.len().min(8)).collect();
-                let store = store.clone();
-                cx.background_spawn(async move {
-                    for name in part {
-                        if let Err(error) = make_poster(&store, id, &name) {
-                            tracing::warn!(error = format!("{error:#}"), name, "миниатюра");
+                let part: Vec<_> = waiting.drain(..waiting.len().min(8)).collect();
+                let from = store.clone();
+                let made = cx.background_spawn(async move {
+                    let mut made = Vec::new();
+                    for (name, modified) in part {
+                        match make_poster(&from, id, &name) {
+                            Ok(is_new) => made.push((name, modified, is_new)),
+                            Err(error) => {
+                                tracing::warn!(error = format!("{error:#}"), name, "миниатюра");
+                            }
                         }
                     }
-                })
-                .await;
-                if view.update(cx, |_, cx| cx.notify()).is_err() {
+                    made
+                });
+                let made = made.await;
+                let shown = view.update(cx, |view, cx| {
+                    for (name, modified, is_new) in made {
+                        // Картинка запомнена по пути, а путь у новой миниатюры прежний.
+                        if is_new {
+                            ImageSource::from(store.poster(id, &name)).remove_asset(cx);
+                        }
+                        view.library.ready.insert(name, modified);
+                    }
+                    cx.notify();
+                });
+                if shown.is_err() {
                     return;
                 }
             }
@@ -90,14 +160,15 @@ impl Workspace {
     }
 
     fn make_post(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = std::mem::take(&mut self.library.picked);
+        let picked = self.library.picked.clone();
         self.go(Place::New, window, cx);
+        if self.place != Place::New {
+            return;
+        }
+        self.library.picked.clear();
         self.edit_draft(cx, |draft| {
-            for name in picked {
-                if !draft.files.contains(&name) {
-                    draft.files.push(name);
-                }
-            }
+            draft.files.retain(|name| !picked.contains(name));
+            draft.files.extend(picked);
         });
         self.composer.update(cx, |input, cx| input.focus(window, cx));
     }
@@ -115,6 +186,9 @@ impl Workspace {
                 .gap(px(10.0))
                 .child(div().max_w(px(420.0)).text_center().text_color(c.dim).child(text))
         };
+        if !self.library.is_read {
+            return page.into_any_element();
+        }
         if self.library.assets.is_empty() {
             return page
                 .child(note("Здесь появится всё, что сделает агент, и файлы, которые вы приложите в чат"))
@@ -221,7 +295,9 @@ impl Workspace {
         let is_picked = place.is_some();
         let picture = div().size_full().rounded(px(7.0)).bg(c.track).map(|frame| match asset.kind {
             Kind::Sound => frame.flex().items_center().justify_center().child(ui::icon("music", 44.0, c.ink)),
-            _ if poster.is_file() => frame.child(ui::photo(poster).size_full().rounded(px(7.0))),
+            _ if self.library.ready.contains_key(&asset.name) => {
+                frame.child(ui::photo(poster).size_full().rounded(px(7.0)))
+            }
             _ => frame,
         });
         let play = (asset.kind == Kind::Video).then(|| {

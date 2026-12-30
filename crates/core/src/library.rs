@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
+use std::time::SystemTime;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::store::{Store, write_whole};
 use crate::{media, render};
@@ -20,6 +22,7 @@ pub struct Asset {
     pub name: String,
     pub kind: Kind,
     pub about: String,
+    pub modified: SystemTime,
 }
 
 pub fn kind(name: &str) -> Option<Kind> {
@@ -35,17 +38,20 @@ pub fn kind(name: &str) -> Option<Kind> {
 /// Сделанное агентом и приложенное в чат, новые сверху.
 pub fn assets(store: &Store, client_id: i64) -> Vec<Asset> {
     let notes = store.notes(client_id);
-    let files = store.files(client_id).into_iter().filter(|name| name.starts_with("files/"));
+    let files = store.materials(client_id).into_iter();
     files
-        .filter_map(|name| {
+        .filter_map(|(modified, name)| {
             let about = notes.get(&name).cloned().unwrap_or_default();
-            Some(Asset { kind: kind(&name)?, name, about })
+            Some(Asset { kind: kind(&name)?, name, about, modified })
         })
         .collect()
 }
 
 /// Каждое слово запроса есть в пути или в описании. Окончания не мешают: «синего шарфа» найдёт «синий шарф».
 pub fn is_match(query: &str, name: &str, about: &str) -> bool {
+    if query.trim().is_empty() {
+        return true;
+    }
     let plain = |text: &str| text.to_lowercase().replace('ё', "е");
     let text = plain(&format!("{name} {about}"));
     let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).collect();
@@ -66,25 +72,58 @@ pub fn line(name: &str, notes: &BTreeMap<String, String>) -> String {
     }
 }
 
-/// Миниатюра снимка или ролика. Сетка из полных снимков не поместилась бы в память.
-pub fn make_poster(store: &Store, client_id: i64, name: &str) -> Result<()> {
+/// Описания, которые модель дописала к обычному ответу строками `[[путь: что на файле]]`. Человек их не видит.
+pub fn split_notes(text: &str) -> (String, Vec<(&str, &str)>) {
+    fn note(line: &str) -> Option<(&str, &str)> {
+        line.trim().strip_prefix("[[")?.strip_suffix("]]")?.split_once(": ")
+    }
+    let mut notes = Vec::new();
+    let mut said = Vec::new();
+    for line in text.lines() {
+        match note(line) {
+            Some(found) => notes.push(found),
+            None => said.push(line),
+        }
+    }
+    (said.join("\n").trim().to_owned(), notes)
+}
+
+/// Миниатюра снимка или ролика. Сетка из полных снимков не поместилась бы в память. `true` — сделана заново.
+pub fn make_poster(store: &Store, client_id: i64, name: &str) -> Result<bool> {
     let (file, poster) = (store.file(client_id, name)?, store.poster(client_id, name));
-    let changed = |path: &Path| path.metadata().and_then(|info| info.modified()).ok();
-    if changed(&poster).is_some_and(|made| changed(&file).is_some_and(|file| file <= made)) {
-        return Ok(());
+    let modified = file.metadata()?.modified()?;
+    // Папку могли прислать: под именем миниатюры бывает картинка на гигабайты.
+    let is_small = |path: &Path| {
+        image::image_dimensions(path).is_ok_and(|(width, height)| width <= POSTER * 2 && height <= POSTER * 2)
+    };
+    if poster.metadata().and_then(|info| info.modified()).is_ok_and(|made| made == modified)
+        && is_small(&poster)
+    {
+        return Ok(false);
     }
     let picture = match kind(name) {
         Some(Kind::Picture) => render::open(&file)?,
         Some(Kind::Video) => media::still(&file, media::probe(&file)?.duration_ms / 5, 640)?,
-        _ => return Ok(()),
+        _ => bail!("у звука нет кадра"),
     };
     let small = picture.thumbnail(POSTER * 2, POSTER).into_rgb8();
-    write_whole(&poster, &render::jpeg(&small, 85)?)
+    write_whole(&poster, &render::jpeg(&small, 85)?)?;
+    // Замена бывает и старше прежнего снимка, поэтому время сверяется точно.
+    fs::File::options().write(true).open(&poster)?.set_modified(modified)?;
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_match;
+    use super::{is_match, split_notes};
+
+    #[test]
+    fn notes_at_the_end_of_an_answer_are_not_shown() {
+        let (said, notes) =
+            split_notes("На фото шарф.\n\n[[files/1.jpg: синий шарф: крупно]]\n[[не заметка]]");
+        assert_eq!(said, "На фото шарф.\n\n[[не заметка]]");
+        assert_eq!(notes, [("files/1.jpg", "синий шарф: крупно")]);
+    }
 
     #[test]
     fn words_are_found_in_any_form_but_all_of_them() {

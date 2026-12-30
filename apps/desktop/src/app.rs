@@ -513,6 +513,10 @@ impl Workspace {
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Поля сообщения здесь не видно: сочетание клавиш отправило бы забытый черновик.
+        if self.place == Place::Library {
+            return;
+        }
         self.notice = None;
         self.save_field(cx);
         self.close_caption(cx);
@@ -533,7 +537,7 @@ impl Workspace {
         let sent = (|| -> anyhow::Result<i64> {
             let id = match (self.place, &self.client) {
                 (Place::Chat(id), _) => id,
-                (Place::New | Place::About | Place::Library, Some(client)) => {
+                (Place::New | Place::About, Some(client)) => {
                     hub.store.add_chat(client.id, ChatKind::Post, "")?
                 }
                 _ => {

@@ -1,17 +1,18 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
@@ -25,6 +26,7 @@ const NEW: &str = "new-";
 const OWN: &str = ".lasysmm";
 const NOTES: &str = "library.json";
 const MAX_NOTE: usize = 160;
+const MAX_NOTES_BYTES: u64 = 8 << 20;
 const FILES: &str = "files";
 const POSTS: &str = "posts";
 const CHAT: &str = "chat.json";
@@ -774,34 +776,77 @@ impl Store {
         self.client_dir(client_id).join(OWN).join("posters").join(format!("{name}.jpg"))
     }
 
-    /// Описания файлов по их путям. Папку могли прислать: длинное описание — не описание.
+    /// Описания файлов по их путям. Файл заменили — прежнее описание уже не о нём.
     pub fn notes(&self, client_id: i64) -> BTreeMap<String, String> {
-        let saved = self
-            .check_client_dir(client_id)
-            .and_then(|dir| read_json::<BTreeMap<String, String>>(&dir.join(OWN).join(NOTES)));
-        let mut notes = saved.ok().flatten().unwrap_or_default();
-        notes.values_mut().for_each(|about| *about = one_line(about));
-        notes
+        let Ok(dir) = self.check_client_dir(client_id) else { return BTreeMap::new() };
+        let is_same = |(name, note): &(String, Note)| {
+            let path = Path::new(name);
+            is_open(path) && dir.join(path).metadata().is_ok_and(|info| info.len() == note.size)
+        };
+        let saved = saved_notes(&dir).unwrap_or_default().into_iter().filter(is_same);
+        saved.map(|(name, note)| (name, one_line(&note.about))).collect()
     }
 
     pub fn describe(&self, client_id: i64, name: &str, about: &str) -> Result<()> {
         let about = one_line(about);
+        if about.is_empty() {
+            return Ok(());
+        }
         let dir = self.check_client_dir(client_id)?;
         let path = self.file(client_id, name)?;
+        let note = Note { about, size: path.metadata()?.len() };
         let name = path.strip_prefix(&dir)?.to_string_lossy().into_owned();
         let _one = self.claiming.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut notes = self.notes(client_id);
-        if !about.is_empty() && notes.insert(name, about.clone()).as_ref() != Some(&about) {
-            write_json(&dir.join(OWN).join(NOTES), &notes)?;
+        // Не прочиталось — не пишем: одно новое описание стёрло бы все прежние.
+        let mut notes = saved_notes(&dir)?;
+        if notes.insert(name, note.clone()).as_ref() == Some(&note) {
+            return Ok(());
         }
-        Ok(())
+        if notes.len() > MAX_FILES {
+            notes.retain(|name, _| dir.join(name).is_file());
+        }
+        if notes.len() > MAX_FILES {
+            bail!("описаний уже слишком много");
+        }
+        write_json(&dir.join(OWN).join(NOTES), &notes)
+    }
+
+    /// Сделанное агентом и приложенное в чат, новые сверху. Приложенное из папки клиента остаётся на своём месте.
+    pub fn materials(&self, client_id: i64) -> Vec<(SystemTime, String)> {
+        let Ok(dir) = self.check_client_dir(client_id) else { return Vec::new() };
+        let mut found = self.walk(client_id, dir.join(FILES));
+        let chats = self.chats().unwrap_or_default().into_iter().filter(|chat| chat.client_id == client_id);
+        let attached: BTreeSet<String> = chats
+            .flat_map(|chat| chat.messages)
+            .filter_map(|message| match message {
+                Message::User { files, .. } => Some(files),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for name in attached {
+            let Ok(path) = self.file(client_id, &name) else { continue };
+            let Some(name) = path.strip_prefix(&dir).ok().and_then(Path::to_str) else { continue };
+            if !Path::new(name).starts_with(FILES)
+                && let Ok(modified) = path.metadata().and_then(|info| info.modified())
+            {
+                found.push((modified, name.to_owned()));
+            }
+        }
+        found.sort_by(|a, b| b.cmp(a));
+        found
     }
 
     /// Пути от папки клиента вместе с подпапками, новые сверху.
     pub fn files(&self, client_id: i64) -> Vec<String> {
+        let files = self.walk(client_id, self.client_dir(client_id));
+        files.into_iter().map(|(_, name)| name).collect()
+    }
+
+    fn walk(&self, client_id: i64, from: PathBuf) -> Vec<(SystemTime, String)> {
         let root = self.client_dir(client_id);
         let mut files = Vec::new();
-        let mut dirs = std::collections::VecDeque::from([root.clone()]);
+        let mut dirs = std::collections::VecDeque::from([from]);
         while let Some(dir) = dirs.pop_front() {
             if is_post(&dir) || is_build(&dir) {
                 continue;
@@ -825,7 +870,7 @@ impl Store {
             }
         }
         files.sort_by(|a, b| b.cmp(a));
-        files.into_iter().map(|(_, name)| name).collect()
+        files
     }
 
     /// Раньше чаты лежали отдельно от клиентов.
@@ -1191,6 +1236,24 @@ fn clear_own(dir: &Path) {
     }
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Note {
+    about: String,
+    size: u64,
+}
+
+fn saved_notes(dir: &Path) -> Result<BTreeMap<String, Note>> {
+    let path = dir.join(OWN).join(NOTES);
+    if path.metadata().is_ok_and(|info| info.len() > MAX_NOTES_BYTES) {
+        bail!("{}: это не файл приложения", path.display());
+    }
+    let notes: BTreeMap<_, _> = read_json(&path)?.unwrap_or_default();
+    if notes.len() > MAX_FILES {
+        bail!("{}: описаний слишком много", path.display());
+    }
+    Ok(notes)
+}
+
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_NOTE).collect()
 }
@@ -1334,6 +1397,24 @@ mod tests {
         fs::rename(&folder, inside.join("унесли")).unwrap();
         assert_eq!(store.free_folder(inside, "Петля"), inside.join("Петля-2"));
         fs::remove_dir_all(inside).unwrap();
+    }
+
+    #[test]
+    fn a_note_stays_with_its_file_and_a_broken_list_is_not_overwritten() {
+        let (root, folder) = scratch("notes");
+        let store = Store::open(root).unwrap();
+        let id = store.open_folder(&folder).unwrap();
+        for name in ["съёмка/1.jpg", "съёмка/2.jpg"] {
+            fs::write(folder.join(name), "x").unwrap();
+            store.describe(id, name, "синий шарф").unwrap();
+        }
+        fs::write(folder.join("съёмка/1.jpg"), "другой снимок").unwrap();
+        assert_eq!(store.notes(id).into_keys().collect::<Vec<_>>(), ["съёмка/2.jpg"]);
+        let list = folder.join(OWN).join(NOTES);
+        fs::write(&list, "{ оборвано").unwrap();
+        assert!(store.describe(id, "съёмка/1.jpg", "горы").is_err());
+        assert_eq!(fs::read_to_string(list).unwrap(), "{ оборвано");
+        fs::remove_dir_all(folder.parent().unwrap()).unwrap();
     }
 
     #[test]
