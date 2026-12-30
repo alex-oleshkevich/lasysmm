@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -61,6 +60,8 @@ pub fn commit(store: &Store, chat_id: i64, from: u32, scene: Scene, dir: &Path) 
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::model::{ChatKind, Kit, Slide};
 
