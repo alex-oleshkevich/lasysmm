@@ -130,6 +130,11 @@ impl Meter {
         self.entry.client = self.store.client(client_id).map(|client| client.name).unwrap_or_default();
     }
 
+    /// Пусто у расходов не из чата.
+    pub(crate) fn tag(&self) -> &str {
+        &self.entry.tag
+    }
+
     pub(crate) fn charge(&self, kind: Kind, model: &str, service: &str) -> Charge {
         let reference = new_id(0);
         let entry = self.entry(kind, model, service);
@@ -256,7 +261,8 @@ pub fn report(
     let mut lines: BTreeMap<(Kind, &str, &str), Sum> = BTreeMap::new();
     // Внутри клиента расходы складываются по метке: у двух чатов бывает одно название.
     type Chats = BTreeMap<String, (String, Sum)>;
-    let mut owners: BTreeMap<(Option<i64>, &str), (Sum, Chats)> = BTreeMap::new();
+    // Номера клиентов не переиспользуются, а имя меняется и повторяется.
+    let mut owners: BTreeMap<Option<i64>, (&str, Sum, Chats)> = BTreeMap::new();
     for entry in entries {
         let Some(date) = day(entry.at) else { continue };
         if date == today {
@@ -269,16 +275,14 @@ pub fn report(
         lines.entry((entry.kind, &entry.model, &entry.service)).or_default().add(entry.usd);
         let chat = chats.iter().find(|chat| !entry.tag.is_empty() && chat.tag == entry.tag);
         let id = chat.map(|chat| chat.client_id).or(entry.client_id);
-        // Убранные клиенты различаются по имени: номера у них уже ничего не значат.
-        let is_here = id.is_some_and(|id| clients.iter().any(|client| client.id == id));
-        let key = if is_here { (id, "") } else { (None, entry.client.as_str()) };
         let (tag, title) = match chat {
             Some(chat) if !chat.title.is_empty() => (chat.tag.as_str(), chat.title.as_str()),
             Some(chat) => (chat.tag.as_str(), "Без названия"),
             None if entry.tag.is_empty() => ("", "Не из чата"),
             None => ("-", "Удалённые чаты"),
         };
-        let (sum, own) = owners.entry(key).or_default();
+        let (name, sum, own) = owners.entry(id).or_default();
+        *name = &entry.client;
         sum.add(entry.usd);
         own.entry(tag.into()).or_insert_with(|| (title.into(), Sum::default())).1.add(entry.usd);
     }
@@ -292,7 +296,7 @@ pub fn report(
     report.lines.sort_by(|a, b| order(&a.sum, &b.sum));
     report.owners = owners
         .into_iter()
-        .map(|((id, gone), (sum, chats))| {
+        .map(|(id, (gone, sum, chats))| {
             let client = clients.iter().find(|client| Some(client.id) == id).cloned();
             let name = match &client {
                 Some(client) => client.name.clone(),

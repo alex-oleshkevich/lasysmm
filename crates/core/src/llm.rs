@@ -296,7 +296,9 @@ impl Llm {
     }
 
     fn video_reference(&self, id: &str) -> String {
-        format!("video:{}:{id}", self.base)
+        // Метка чата: одинаковые номера в двух чатах не должны делить запись.
+        let tag = self.meter.as_ref().map_or("", Meter::tag);
+        format!("video:{tag}:{}:{id}", self.base)
     }
 
     fn price_video(&self, id: &str, usd: Option<f64>) {
