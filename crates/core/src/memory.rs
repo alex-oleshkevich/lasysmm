@@ -149,7 +149,8 @@ fn is_due(chat: &Chat, now: i64, typed_at: i64) -> bool {
     if chat.busy || chat.said_at == 0 || !chat.messages.iter().skip(from(chat)).any(is_person) {
         return false;
     }
-    if chat.is_released {
+    // После ошибки сервиса выпуск паузу не обходит, когда бы его ни подтвердили.
+    if chat.is_released && chat.failed_notes == 0 {
         return true;
     }
     let quiet = seconds("LASYSMM_QUIET_SECONDS", 120);
@@ -355,8 +356,6 @@ fn take_up(chat: &mut Chat, now: i64) -> (Vec<String>, u32) {
 /// Сообщения ждут следующего разбора. Ошибку сервера могли посчитать, поэтому такие повторы редеют.
 fn put_back(chat: &mut Chat, error: &LlmError, failed_notes: u32) {
     chat.noted = chat.noting.min(chat.noted);
-    // Выпуск, подтверждённый во время запроса, паузу не обходит.
-    chat.is_released = false;
     if matches!(error, LlmError::Server(_)) {
         chat.failed_notes = failed_notes + 1;
     }
@@ -719,8 +718,8 @@ mod tests {
                 assert_eq!(said, ["Фон всегда белый"]);
                 assert!(!is_due(&chat, now + 3 * 900, 0));
                 assert!(can_repeat(&LlmError::Server(503)));
-                chat.is_released = true;
                 put_back(&mut chat, &LlmError::Server(503), failed_notes);
+                chat.is_released = true;
                 asked.push(now);
             }
         }
