@@ -13,7 +13,7 @@ use gpui_component::input::{InputEvent, TextareaState};
 use lasysmm_core::agent::{add_client, answer_proposal, choose_idea, open_folder};
 use lasysmm_core::model::{Chat, ChatKind, Client, Draft, Mark, Message, Version};
 use lasysmm_core::store::{Store, write_whole};
-use lasysmm_core::{media, render};
+use lasysmm_core::{media, render, search};
 
 use crate::about::AboutEdit;
 use crate::editor::Field;
@@ -492,12 +492,18 @@ impl Workspace {
         let hub = hub(cx).clone();
         let taken = hub.store.edit_chat(id, |chat| match chat.messages.get_mut(message) {
             Some(Message::References { items, chosen }) => {
-                *chosen = Some(index);
-                items.get(index).map(|item| item.trick.clone())
+                let trick = items.get(index)?.trick.clone();
+                if !search::names_any_site(&trick) {
+                    *chosen = Some(index);
+                }
+                Some(trick)
             }
             _ => None,
         });
         if let Ok(Some(trick)) = taken {
+            if self.hides_site(&trick) {
+                return cx.notify();
+            }
             let text = format!("Берём приём «{trick}»");
             let said = Message::User { text, marks: Vec::new(), version: None, files: Vec::new() };
             if let Err(error) = hub.agents.send(id, said, &hub.settings) {
@@ -515,7 +521,20 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Карточку написала модель или чужая папка, а нажатая она станет словами человека, и сайту из неё агент поверит.
+    fn hides_site(&mut self, card: &str) -> bool {
+        let hides = search::names_any_site(card);
+        if hides {
+            self.notice =
+                Some("В этой карточке есть адрес сайта. Если он нужен, напишите его в чат сами".into());
+        }
+        hides
+    }
+
     pub fn take_topic(&mut self, title: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hides_site(&title) {
+            return cx.notify();
+        }
         self.drop_topic(&title, false, cx);
         self.composer.update(cx, |input, cx| input.set_value(title, window, cx));
         self.send(window, cx);
