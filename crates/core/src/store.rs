@@ -40,6 +40,7 @@ pub struct Store {
     _lock: fs::File,
     root: PathBuf,
     db: Mutex<Connection>,
+    about: Mutex<()>,
     changed: watch::Sender<u64>,
     /// Название папки поста занимают по одному.
     claiming: Mutex<()>,
@@ -74,6 +75,7 @@ impl Store {
             _lock: lock,
             root,
             db: Mutex::new(db),
+            about: Mutex::default(),
             changed: watch::Sender::new(0),
             claiming: Mutex::default(),
         };
@@ -646,9 +648,26 @@ impl Store {
     }
 
     pub fn save_about(&self, client_id: i64, text: &str) -> Result<()> {
-        write_whole(&self.check_client_dir(client_id)?.join(ABOUT), text.as_bytes())?;
+        self.edit_about(client_id, |_| Ok(text.to_owned())).map(|_| ())
+    }
+
+    /// Пока правка идёт, другой записи в документ нет. Возвращает, изменился ли он.
+    pub fn edit_about(&self, client_id: i64, edit: impl FnOnce(&str) -> Result<String>) -> Result<bool> {
+        let _alone = self.about.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let path = self.check_client_dir(client_id)?.join(ABOUT);
+        let old = match fs::read_to_string(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error).context("about.md не прочитать");
+            }
+            old => old.unwrap_or_default(),
+        };
+        let new = edit(&old)?;
+        if new == old {
+            return Ok(false);
+        }
+        write_whole(&path, new.as_bytes())?;
         self.touch();
-        Ok(())
+        Ok(true)
     }
 
     pub fn shared(&self) -> String {
@@ -936,6 +955,9 @@ fn has_links(dir: &Path) -> Result<bool> {
 /// Папку могли прислать: чужая переписка не даёт агенту прав и не трогает посты других клиентов.
 fn distrust(chat: &mut Chat, known: &[String]) -> Result<()> {
     chat.foreign = chat.messages.len();
+    // Работу могли прервать: «не запоминай» из неё действует и после «Повторить».
+    let users = chat.messages.iter().filter(|message| matches!(message, Message::User { .. })).count();
+    chat.answered = chat.answered.min(users);
     chat.made.clear();
     chat.seen.clear();
     let is_whole = chat.messages.iter().all(|message| match message {
@@ -1344,7 +1366,8 @@ mod tests {
             status: Status::Scheduled,
             post_id: "1-a".into(),
             kit: Some(kit),
-            messages: vec![said],
+            messages: vec![said.clone(), said],
+            answered: 1,
             made: vec!["заказ видео «../чужой»".into()],
             ..Chat::default()
         });
@@ -1353,7 +1376,8 @@ mod tests {
         fs::remove_file(folder.join(".lasysmm/chats/1/v1")).unwrap();
         store.open_folder(&folder).unwrap();
         let chat = store.chats().unwrap().remove(0);
-        assert_eq!((chat.status, chat.kit, chat.foreign, chat.made.len()), (Status::Draft, None, 1, 0));
+        assert_eq!((chat.status, chat.kit, chat.foreign, chat.made.len()), (Status::Draft, None, 2, 0));
+        assert_eq!(chat.answered, 1);
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 

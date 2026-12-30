@@ -153,6 +153,8 @@ pub struct Chat {
     pub messages: Vec<Message>,
     /// Столько первых сообщений пришло вместе с папкой: просьбами человека они не считаются.
     pub foreign: usize,
+    /// На столько первых сообщений человека агент уже ответил.
+    pub answered: usize,
     pub caption: String,
     pub comment: String,
     pub version: Option<u32>,
@@ -186,6 +188,12 @@ pub struct Draft {
 }
 
 impl Chat {
+    /// Граница чужой переписки сдвигается вместе с сообщениями, иначе за неё попадут слова человека.
+    pub fn drop_messages(&mut self, is_gone: impl Fn(&Message) -> bool) {
+        self.foreign = self.messages.iter().take(self.foreign).filter(|message| !is_gone(message)).count();
+        self.messages.retain(|message| !is_gone(message));
+    }
+
     pub fn park_marks(&mut self) {
         let marks = std::mem::take(&mut self.draft.marks);
         if let Some(n) = self.version.filter(|_| !marks.is_empty()) {
@@ -260,7 +268,16 @@ pub enum Message {
         n: u32,
         note: String,
     },
-    /// Агент хочет поменять то, что уже написано в документе о клиенте.
+    /// Агент переписал заполненный раздел. `other` — второй текст: прежний или, после возврата, новый.
+    Rewritten {
+        section: String,
+        other: String,
+        is_returned: bool,
+        /// Текст из документа, пока обмен не закончен.
+        #[serde(default)]
+        kept: Option<String>,
+    },
+    /// Встречается только в старых чатах: раньше агент спрашивал, прежде чем менять документ.
     Proposal {
         section: String,
         text: String,

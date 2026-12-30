@@ -8,6 +8,7 @@ use gpui::{
     Pixels, RenderImage, SharedString, Stateful, Svg, TimedTransformation, Transformation, Window, div,
     ease_out_quint, img, prelude::*, px, svg,
 };
+use gpui_component::text::TextView;
 use lasysmm_core::model::Client;
 use lasysmm_core::store::Store;
 
@@ -15,6 +16,16 @@ use crate::theme::{self, colors};
 
 pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
     svg().path(SharedString::from(format!("icons/{name}.svg"))).size(px(size)).flex_none().text_color(color)
+}
+
+/// Текст пишет и модель: из его ссылок системе уходят только сайты, а не файлы и чужие программы.
+pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> TextView {
+    TextView::markdown(id, text).on_link_click(|url, event, _, cx| {
+        let is_site = ["http://", "https://"].iter().any(|start| url.to_lowercase().starts_with(start));
+        if is_site && !event.is_right_click() {
+            cx.open_url(url);
+        }
+    })
 }
 
 pub fn spinner(size: f32, cx: &App) -> Svg {
