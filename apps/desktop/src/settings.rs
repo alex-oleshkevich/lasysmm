@@ -6,7 +6,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{Root, TitleBar};
 use lasysmm_core::llm::{self, ModelInfo};
-use lasysmm_core::memory::Field;
+use lasysmm_core::memory::{Field, Hold};
 use lasysmm_core::release::{Server, key_name, waits_on_server};
 use lasysmm_core::settings::{ImageKind, Model, Search, Service, Settings, Theme, openrouter, service_url};
 use lasysmm_core::{RUNTIME, keys};
@@ -153,6 +153,8 @@ pub struct SettingsView {
     server_key: Entity<InputState>,
     server_state: Option<Result<(), String>>,
     memory: Entity<TextareaState>,
+    /// Пока курсор в поле общей памяти.
+    memory_hold: Option<Hold>,
     error: Option<String>,
     focus: FocusHandle,
     _listen: Vec<Subscription>,
@@ -199,8 +201,8 @@ impl SettingsView {
             cx.subscribe(&memory, |view, memory, event, cx| {
                 // Пока курсор в поле, память из разговоров ждёт: запись из поля затёрла бы её.
                 match event {
-                    InputEvent::Focus => hub(cx).agents.watch().hold(Field::Shared, true),
-                    InputEvent::Blur => hub(cx).agents.watch().hold(Field::Shared, false),
+                    InputEvent::Focus => view.memory_hold = Some(hub(cx).agents.hold(Field::Shared)),
+                    InputEvent::Blur => view.memory_hold = None,
                     InputEvent::Change => hub(cx).agents.watch().typed(),
                     _ => {}
                 }
@@ -254,6 +256,7 @@ impl SettingsView {
             server_key,
             server_state: None,
             memory,
+            memory_hold: None,
             error: None,
             focus: cx.focus_handle(),
             _listen: listen,
@@ -261,7 +264,6 @@ impl SettingsView {
         view.search_saved = settings.search.key_name().is_some_and(has_key);
         view.refresh_search_hint(window, cx);
         view.save_server(window, cx);
-        cx.on_release(|_, cx| hub(cx).agents.watch().hold(Field::Shared, false)).detach();
         if settings.services.is_empty() {
             view.start_adding(window, cx);
         }
@@ -795,6 +797,7 @@ impl SettingsView {
             ui::segment(label, label, forgets == value, cx).h(px(30.0)).on_click(cx.listener(
                 move |_, _, _, cx| {
                     edit_settings(cx, |settings| settings.forgets = value);
+                    hub(cx).agents.watch().turn(value);
                     cx.notify();
                 },
             ))
@@ -1018,7 +1021,7 @@ impl Render for SettingsView {
             ui::segment(label, label, self.is_memory == is_memory, cx).on_click(cx.listener(
                 move |view, _, _, cx| {
                     view.is_memory = is_memory;
-                    hub(cx).agents.watch().hold(Field::Shared, false);
+                    view.memory_hold = None;
                     cx.notify();
                 },
             ))

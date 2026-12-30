@@ -4,7 +4,7 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use lasysmm_core::about;
-use lasysmm_core::memory::Field;
+use lasysmm_core::memory::{Field, Hold};
 use lasysmm_core::model::Message;
 
 use crate::app::{Menu, Place, Workspace};
@@ -18,6 +18,7 @@ pub struct AboutEdit {
     base: String,
     pub input: Entity<TextareaState>,
     _listen: Subscription,
+    _hold: Hold,
 }
 
 impl Workspace {
@@ -221,14 +222,13 @@ impl Workspace {
             InputEvent::Change => hub(cx).agents.watch().typed(),
             _ => {}
         });
-        hub(cx).agents.watch().hold(Field::About, true);
-        self.about_edit = Some(AboutEdit { client_id, base, input, _listen: listen });
+        let hold = hub(cx).agents.hold(Field::About);
+        self.about_edit = Some(AboutEdit { client_id, base, input, _listen: listen, _hold: hold });
         cx.notify();
     }
 
     pub fn save_about(&mut self, cx: &mut Context<Self>) {
         let Some(edit) = self.about_edit.take() else { return };
-        hub(cx).agents.watch().hold(Field::About, false);
         cx.notify();
         let text = edit.input.read(cx).value().to_string();
         if text == edit.base {
@@ -253,7 +253,6 @@ impl Workspace {
         }
         if let Err(error) = saved {
             self.notice = Some(format!("Документ не сохранился: {error}"));
-            hub(cx).agents.watch().hold(Field::About, true);
             self.about_edit = Some(edit);
         }
     }

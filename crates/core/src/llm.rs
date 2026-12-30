@@ -78,6 +78,17 @@ pub struct Reply {
     pub calls: Vec<Call>,
 }
 
+impl Reply {
+    pub(crate) async fn read(response: Response, mut on_text: impl FnMut(&str)) -> Result<Self, LlmError> {
+        let mut streamed = Streamed::default();
+        read_stream(response, MAX_TEXT_BYTES, |delta| {
+            streamed.take(delta, &mut on_text);
+        })
+        .await?;
+        Ok(streamed.reply())
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Call {
     pub id: String,
@@ -147,19 +158,18 @@ impl Llm {
         &self,
         messages: &[Value],
         tools: &[Value],
-        mut on_text: impl FnMut(&str),
+        on_text: impl FnMut(&str),
     ) -> Result<Reply, LlmError> {
+        Reply::read(self.start(messages, tools).await?, on_text).await
+    }
+
+    /// Ошибка отсюда пришла до ответа; из `Reply::read` — уже посреди него.
+    pub(crate) async fn start(&self, messages: &[Value], tools: &[Value]) -> Result<Response, LlmError> {
         let mut body = json!({ "model": self.model, "messages": messages, "stream": true });
         if !tools.is_empty() {
             body["tools"] = json!(tools);
         }
-        let response = self.post("chat/completions", &body).await?;
-        let mut streamed = Streamed::default();
-        read_stream(response, MAX_TEXT_BYTES, |delta| {
-            streamed.take(delta, &mut on_text);
-        })
-        .await?;
-        Ok(streamed.reply())
+        self.post("chat/completions", &body).await
     }
 
     /// Ищет сам OpenRouter, отдельный ключ не нужен. Отдаёт пересказ модели и отдельно ссылки на страницы.

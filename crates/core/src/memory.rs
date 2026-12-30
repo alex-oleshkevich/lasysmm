@@ -13,7 +13,7 @@ use tokio::time::sleep;
 
 use crate::RUNTIME;
 use crate::agent::{Agents, is_told_to_forget, plain};
-use crate::llm::{Llm, LlmError};
+use crate::llm::{Llm, LlmError, Reply};
 use crate::model::{Chat, Learned, Message};
 use crate::settings::{Settings, address};
 use crate::store::Store;
@@ -28,7 +28,10 @@ const WEEK: i64 = 7 * 24 * 3600;
 const MAX_LINE: usize = 200;
 const MAX_FACTS: usize = 8;
 const MAX_INPUT: usize = 12_000;
-const MAX_WRITTEN: usize = 400;
+/// Отпечатки убранного лежат долго: убранное не должно вернуться.
+const MAX_GONE: usize = 5000;
+/// Больше убранных слов в правке наблюдателю не показывается: это мог быть чужой текст.
+const MAX_REMOVED: usize = 12;
 /// Столько чатов, не разобранных до закрытия, добирается при запуске.
 const CATCH_UP: usize = 3;
 
@@ -36,8 +39,10 @@ const CATCH_UP: usize = 3;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
-    /// Всё, что он когда-либо записал: то же снова не пишется, даже если человек это стёр.
+    /// Его записи, которые ещё стоят в памяти.
     pub written: Vec<String>,
+    /// Стёртое человеком и заменённое сжатием: снова это не пишется.
+    pub gone: Vec<String>,
     /// После прошлого сжатия появились новые записи.
     pub is_fresh: bool,
     pub compressed_at: i64,
@@ -46,45 +51,84 @@ pub struct State {
 }
 
 impl State {
-    fn remember(&mut self, line: &str) {
-        self.written.push(line.to_owned());
-        let extra = self.written.len().saturating_sub(MAX_WRITTEN);
-        self.written.drain(..extra);
+    fn bury(&mut self, line: &str) {
+        let line = bare(line);
+        if !self.gone.contains(&line) {
+            self.gone.push(line);
+            let extra = self.gone.len().saturating_sub(MAX_GONE);
+            self.gone.drain(..extra);
+        }
+    }
+
+    /// Записи, которых в тексте больше нет, человек стёр или переписал.
+    fn sweep(&mut self, text: &str) {
+        let there: HashSet<String> = text.lines().map(bare).collect();
+        let (written, erased): (Vec<String>, Vec<String>) =
+            std::mem::take(&mut self.written).into_iter().partition(|line| there.contains(&bare(line)));
+        self.written = written;
+        erased.iter().for_each(|line| self.bury(line));
     }
 }
 
 /// Где идёт набор: пока он там, фоновая запись ждёт.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Field {
     About,
     Shared,
 }
 
+/// Поле занято, пока это живо: закрытое любым путём окно или редактор отпускают его сами.
+pub struct Hold {
+    agents: Arc<Agents>,
+    field: Field,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut held = self.agents.watch().held();
+        if let Some(at) = held.iter().position(|field| *field == self.field) {
+            held.swap_remove(at);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Watch {
     is_busy: AtomicBool,
+    is_off: AtomicBool,
     typed_at: AtomicI64,
     /// Когда приложение впервые заглянуло в чаты.
     since: AtomicI64,
     caught: AtomicUsize,
-    held: Mutex<HashSet<Field>>,
+    held: Mutex<Vec<Field>>,
+    /// Чаты, чьи выписки не записались: до перезапуска они не мешают остальным.
+    stuck: Mutex<HashSet<i64>>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Watch {
-    fn held(&self) -> MutexGuard<'_, HashSet<Field>> {
-        self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn held(&self) -> MutexGuard<'_, Vec<Field>> {
+        locked(&self.held)
+    }
+
+    fn is_held(&self) -> bool {
+        !self.held().is_empty()
+    }
+
+    fn is_off(&self) -> bool {
+        self.is_off.load(Ordering::SeqCst)
+    }
+
+    /// Выключатель действует и на уже начатый разбор.
+    pub fn turn(&self, is_off: bool) {
+        self.is_off.store(is_off, Ordering::SeqCst);
     }
 
     pub fn typed(&self) {
         self.typed_at.store(now(), Ordering::Relaxed);
-    }
-
-    pub fn hold(&self, field: Field, is_held: bool) {
-        if is_held {
-            self.held().insert(field);
-        } else {
-            self.held().remove(&field);
-        }
     }
 }
 
@@ -118,38 +162,92 @@ fn is_due(chat: &Chat, now: i64, typed_at: i64) -> bool {
     now - chat.said_at.max(typed_at) >= quiet && now - chat.noted_at >= pause && now - chat.said_at < WEEK
 }
 
-/// Только то, что сказал и поправил сам человек: ответы агента могли пересказать чужую страницу или файл.
-fn heard(chat: &Chat) -> Vec<String> {
-    let mut said: Vec<String> = Vec::new();
-    for message in chat.messages.iter().skip(from(chat)) {
+/// Только то, что поменял человек: остальной текст поста мог быть чужим.
+fn changes(was: &str, now: &str) -> Vec<String> {
+    let was: Vec<&str> = was.split_whitespace().take(1000).collect();
+    let now: Vec<&str> = now.split_whitespace().take(1000).collect();
+    // Длина общей части хвостов: по ней видно, какие слова остались на месте.
+    let mut same = vec![vec![0_u16; now.len() + 1]; was.len() + 1];
+    for i in (0..was.len()).rev() {
+        for j in (0..now.len()).rev() {
+            same[i][j] =
+                if was[i] == now[j] { same[i + 1][j + 1] + 1 } else { same[i + 1][j].max(same[i][j + 1]) };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let (mut removed, mut added) = (Vec::new(), Vec::new());
+    let mut out = Vec::new();
+    loop {
+        let is_same = i < was.len() && j < now.len() && was[i] == now[j];
+        let is_end = i == was.len() && j == now.len();
+        if (is_same || is_end) && !(removed.is_empty() && added.is_empty()) {
+            let cut = if removed.len() > MAX_REMOVED { "…" } else { "" };
+            removed.truncate(MAX_REMOVED);
+            out.push(format!("«{}{cut}» → «{}»", removed.join(" "), added.join(" ")));
+            removed.clear();
+            added.clear();
+        }
+        if is_end {
+            return out;
+        }
+        if is_same {
+            (i, j) = (i + 1, j + 1);
+        } else if j == now.len() || i < was.len() && same[i + 1][j] >= same[i][j + 1] {
+            removed.push(was[i]);
+            i += 1;
+        } else {
+            added.push(now[j]);
+            j += 1;
+        }
+    }
+}
+
+fn is_forget(said: &str) -> bool {
+    is_told_to_forget(&plain(&said.to_lowercase()))
+}
+
+/// Очередная порция слов самого человека и граница разобранного после неё.
+/// Ответы агента не берутся: они могли пересказать чужую страницу или файл.
+fn heard(chat: &Chat) -> (Vec<String>, usize) {
+    let mut said: Vec<(usize, String)> = Vec::new();
+    for (at, message) in chat.messages.iter().enumerate().skip(from(chat)) {
         match message {
             Message::User { text, marks, .. } if !chat.auto.contains(text) => {
-                if is_told_to_forget(&plain(&text.to_lowercase())) {
+                if is_forget(text) || marks.iter().any(|mark| is_forget(&mark.text)) {
                     // «Это не запоминай» бывает и следующим сообщением.
                     said.pop();
                     continue;
                 }
                 let marks = marks.iter().map(|mark| format!("Метка на посте: {}", mark.text));
                 let words = Some(text.trim().to_owned()).filter(|text| is_telling(text));
-                said.extend(words.into_iter().chain(marks));
+                let all = words.into_iter().chain(marks).collect::<Vec<_>>().join("\n");
+                if !all.is_empty() {
+                    said.push((at, all));
+                }
             }
             Message::Edited { was, now, .. } => {
-                said.push(format!("Человек поправил текст поста.\nБыло: {was}\nСтало: {now}"));
+                let changes = changes(was, now);
+                if !changes.is_empty() {
+                    said.push((at, format!("Человек поправил текст поста:\n{}", changes.join("\n"))));
+                }
             }
             _ => {}
         }
     }
+    let mut upto = chat.messages.len();
     let mut size = 0;
-    let mut heard: Vec<String> = said
-        .into_iter()
-        .rev()
-        .take_while(|line| {
-            size += line.len();
-            size <= MAX_INPUT
-        })
-        .collect();
-    heard.reverse();
-    heard
+    let mut portion = Vec::new();
+    for (at, mut line) in said {
+        // Одно слишком длинное сообщение берётся началом, иначе разбор на нём встанет.
+        line.truncate(line.floor_char_boundary(MAX_INPUT));
+        size += line.len();
+        if size > MAX_INPUT {
+            upto = at;
+            break;
+        }
+        portion.push(line);
+    }
+    (portion, upto)
 }
 
 /// «Да», «ок, давай» ничего не говорят.
@@ -188,10 +286,11 @@ fn bare(line: &str) -> String {
     plain(&line.trim().trim_start_matches("- ").to_lowercase())
 }
 
-/// Новые факты: без уже записанных, стёртых человеком и повторов.
+/// Новые факты: без уже записанных, убранных и повторов.
 fn news(facts: &[String], text: &str, state: &State) -> Vec<String> {
     let mut known: HashSet<String> =
         text.lines().chain(state.written.iter().map(String::as_str)).map(bare).collect();
+    known.extend(state.gone.iter().cloned());
     facts
         .iter()
         .take(MAX_FACTS)
@@ -200,10 +299,10 @@ fn news(facts: &[String], text: &str, state: &State) -> Vec<String> {
         .collect()
 }
 
-/// Свои записи, которые человек не трогал: только их сжимает рефлектор.
+/// Свои записи, которые человек не трогал ни на знак: только их сжимает рефлектор.
 fn own<'a>(text: &'a str, state: &State) -> Vec<&'a str> {
-    let written: HashSet<String> = state.written.iter().map(|line| bare(line)).collect();
-    text.lines().filter(|line| written.contains(&bare(line))).collect()
+    let written: HashSet<&str> = state.written.iter().map(String::as_str).collect();
+    text.lines().filter(|line| line.strip_prefix("- ").is_some_and(|line| written.contains(line))).collect()
 }
 
 fn size(lines: &[&str]) -> usize {
@@ -215,7 +314,7 @@ fn needs_compression(text: &str, state: &State, now: i64) -> bool {
     state.is_fresh && (size > BUDGET || size > BUDGET / 2 && now - state.compressed_at > MONTH)
 }
 
-/// Свои старые строки заменяются сжатыми на месте первой. `None` — человек успел их поправить.
+/// Свои старые строки заменяются сжатыми на месте первой. `None` — каких-то уже нет.
 fn compressed(text: &str, old: &[String], new: &[String]) -> Option<String> {
     let mut left: Vec<&str> = old.iter().map(String::as_str).collect();
     let mut out: Vec<String> = Vec::new();
@@ -234,9 +333,17 @@ fn compressed(text: &str, old: &[String], new: &[String]) -> Option<String> {
     left.is_empty().then(|| format!("{}\n", out.join("\n").trim_end()))
 }
 
-/// Ошибка, после которой запрос точно не оплачен: те же сообщения можно разобрать позже.
+/// Отказ до начала ответа, за который точно не берут денег: те же сообщения можно разобрать позже.
 fn is_unpaid(error: &LlmError) -> bool {
-    !matches!(error, LlmError::Network | LlmError::Timeout | LlmError::Unreadable)
+    matches!(
+        error,
+        LlmError::NoModel
+            | LlmError::Key
+            | LlmError::Money
+            | LlmError::Rate
+            | LlmError::Offline
+            | LlmError::Keychain(_)
+    )
 }
 
 fn tool(name: &str, lists: &[&str]) -> Value {
@@ -249,16 +356,19 @@ fn tool(name: &str, lists: &[&str]) -> Value {
     }})
 }
 
-async fn ask(
-    settings: &Settings,
-    system: &str,
-    said: String,
-    tool: Value,
-) -> Result<Option<Value>, LlmError> {
-    let llm = Llm::of(settings.agent.as_ref())?;
+struct Failed {
+    error: LlmError,
+    is_free: bool,
+}
+
+async fn ask(settings: &Settings, system: &str, said: String, tool: Value) -> Result<Option<Value>, Failed> {
+    let refused = |error| Failed { is_free: is_unpaid(&error), error };
+    let llm = Llm::of(settings.agent.as_ref()).map_err(refused)?;
     let messages =
         [json!({ "role": "system", "content": system }), json!({ "role": "user", "content": said })];
-    let reply = llm.chat(&messages, &[tool], |_| {}).await?;
+    let response = llm.start(&messages, &[tool]).await.map_err(refused)?;
+    // Ответ уже пошёл: дальше любая ошибка может быть оплачена.
+    let reply = Reply::read(response, |_| {}).await.map_err(|error| Failed { error, is_free: false })?;
     Ok(reply.calls.first().and_then(|call| serde_json::from_str(&call.arguments).ok()))
 }
 
@@ -330,6 +440,7 @@ fn add(store: &Store, scope: Scope, facts: &[String]) -> Result<()> {
     let mut state = store.memory(&scope.key());
     let mut added = Vec::new();
     scope.edit(store, |text| {
+        state.sweep(text);
         added = news(facts, text, &state);
         if added.is_empty() {
             return None;
@@ -337,18 +448,17 @@ fn add(store: &Store, scope: Scope, facts: &[String]) -> Result<()> {
         let lines: Vec<String> = added.iter().map(|fact| format!("- {fact}")).collect();
         Some(format!("{}\n{}\n", text.trim_end(), lines.join("\n")).trim_start().to_owned())
     })?;
-    if added.is_empty() {
-        return Ok(());
-    }
-    added.iter().for_each(|line| state.remember(line));
-    state.is_fresh = true;
-    if state.compressed_at == 0 {
-        state.compressed_at = now();
+    if !added.is_empty() {
+        state.written.append(&mut added);
+        state.is_fresh = true;
+        if state.compressed_at == 0 {
+            state.compressed_at = now();
+        }
     }
     store.save_memory(&scope.key(), &state)
 }
 
-/// Выписанное, но ещё не записанное: ждёт, пока человек не выйдет из поля.
+/// Выписанное, но ещё не записанное.
 fn apply(store: &Store, chat: &Chat) -> Result<()> {
     let Some(learned) = &chat.learned else { return Ok(()) };
     add(store, Scope::Client(chat.client_id), &learned.client)?;
@@ -357,9 +467,15 @@ fn apply(store: &Store, chat: &Chat) -> Result<()> {
 }
 
 impl Agents {
+    pub fn hold(self: &Arc<Self>, field: Field) -> Hold {
+        self.watch().held().push(field);
+        Hold { agents: self.clone(), field }
+    }
+
     /// Окно зовёт это раз в несколько секунд. Одновременно идёт не больше одного запроса.
     pub fn notice(self: &Arc<Self>, settings: &Settings) {
         let watch = self.watch();
+        watch.turn(settings.forgets);
         if settings.forgets || watch.is_busy.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -379,25 +495,29 @@ impl Agents {
         let since = watch.since.load(Ordering::SeqCst);
         let chats = store.chats()?;
         // Клиент без папки остальных не задерживает: его выписки подождут её.
-        let is_waiting =
-            |chat: &&Chat| chat.learned.is_some() && store.check_client_dir(chat.client_id).is_ok();
+        let is_waiting = |chat: &&Chat| {
+            chat.learned.is_some()
+                && !locked(&watch.stuck).contains(&chat.id)
+                && store.check_client_dir(chat.client_id).is_ok()
+        };
         if let Some(chat) = chats.iter().find(is_waiting) {
-            if watch.held().is_empty() {
-                apply(store, chat)?;
-            }
-            return Ok(());
+            return self.record(settings, chat.id).await;
         }
         let typed_at = watch.typed_at.load(Ordering::Relaxed);
         let is_left = |chat: &Chat| chat.said_at < since;
         let Some(chat) = chats.iter().find(|chat| {
-            is_due(chat, now, typed_at) && !(is_left(chat) && watch.caught.load(Ordering::SeqCst) >= CATCH_UP)
+            chat.learned.is_none()
+                && is_due(chat, now, typed_at)
+                && !(is_left(chat) && watch.caught.load(Ordering::SeqCst) >= CATCH_UP)
         }) else {
             return Ok(());
         };
-        let (id, upto, was) = (chat.id, chat.messages.len(), chat.noted);
-        let said = heard(chat);
+        let id = chat.id;
+        let was = chat.noted;
+        let (said, upto) = heard(chat);
         // Отметка стоит до запроса: закрытое на полпути приложение не заплатит второй раз.
         store.edit_chat(id, |chat| {
+            chat.noting = was;
             chat.noted = upto;
             chat.is_released = false;
             if !said.is_empty() {
@@ -413,12 +533,13 @@ impl Agents {
         let client = store.client(chat.client_id)?;
         let memory = Scope::Client(client.id).read(store);
         let shared = store.shared();
-        let removed: Vec<String> = [Scope::Client(client.id), Scope::Everyone]
+        let removed: Vec<String> = [(Scope::Client(client.id), &memory), (Scope::Everyone, &shared)]
             .into_iter()
-            .flat_map(|scope| {
-                let text = scope.read(store);
-                let kept: HashSet<String> = text.lines().map(bare).collect();
-                store.memory(&scope.key()).written.into_iter().filter(move |line| !kept.contains(&bare(line)))
+            .flat_map(|(scope, text)| {
+                let mut state = store.memory(&scope.key());
+                state.sweep(text);
+                // В запрос идёт только недавнее: остальное отсеет запись.
+                state.gone.into_iter().rev().take(50)
             })
             .collect();
         let input = format!(
@@ -429,9 +550,9 @@ impl Agents {
         );
         let noted: Noted = match ask(settings, OBSERVE, input, tool("noted", &["client", "everyone"])).await {
             Ok(reply) => reply.and_then(|reply| serde_json::from_value(reply).ok()).unwrap_or_default(),
-            Err(error) => {
-                if is_unpaid(&error) {
-                    store.edit_chat(id, |chat| chat.noted = was.min(chat.noted))?;
+            Err(Failed { error, is_free }) => {
+                if is_free {
+                    store.edit_chat(id, |chat| chat.noted = chat.noting.min(chat.noted))?;
                 }
                 // Без связи и денег остальные чаты добирать незачем.
                 if matches!(error, LlmError::Offline | LlmError::Money | LlmError::Key) {
@@ -446,56 +567,79 @@ impl Agents {
         store.edit_chat(id, |chat| {
             chat.learned = Some(Learned { client: noted.client, everyone: noted.everyone });
         })?;
-        while !watch.held().is_empty() {
-            sleep(Duration::from_secs(2)).await;
+        self.record(settings, id).await
+    }
+
+    /// Пока человек в поле или память выключена, выписки ждут в чате.
+    async fn record(&self, settings: &Settings, id: i64) -> Result<()> {
+        let (store, watch) = (self.store(), self.watch());
+        if watch.is_held() || watch.is_off() {
+            return Ok(());
         }
-        apply(store, &store.chat(id)?)?;
-        for scope in [Scope::Client(client.id), Scope::Everyone] {
+        let chat = store.chat(id)?;
+        if let Err(error) = apply(store, &chat) {
+            locked(&watch.stuck).insert(id);
+            return Err(error);
+        }
+        for scope in [Scope::Client(chat.client_id), Scope::Everyone] {
             self.compress(settings, scope).await?;
         }
         Ok(())
     }
 
     async fn compress(&self, settings: &Settings, scope: Scope) -> Result<()> {
-        let store = self.store();
+        let (store, watch) = (self.store(), self.watch());
         let text = scope.read(store);
         let mut state = store.memory(&scope.key());
-        if !needs_compression(&text, &state, now()) {
+        if watch.is_off() || !needs_compression(&text, &state, now()) {
             return Ok(());
         }
+        state.sweep(&text);
         let old: Vec<String> = own(&text, &state).into_iter().map(str::to_owned).collect();
         let before = old.iter().map(|line| line.chars().count()).sum::<usize>();
         // До новых записей сжатие не повторяется, чем бы этот запрос ни кончился.
         (state.is_fresh, state.compressed_at) = (false, now());
         store.save_memory(&scope.key(), &state)?;
         let input = old.join("\n");
-        let Some(reply) = ask(settings, COMPRESS, input, tool("shortened", &["lines"])).await? else {
-            return Ok(());
-        };
+        let reply = ask(settings, COMPRESS, input, tool("shortened", &["lines"])).await;
+        let Some(reply) = reply.map_err(|failed| failed.error)? else { return Ok(()) };
         let Ok(reply) = serde_json::from_value::<Shortened>(reply) else { return Ok(()) };
         let mut seen = HashSet::new();
         let new: Vec<String> = reply
             .lines
             .iter()
             .filter_map(|line| clean(line))
-            .filter(|line| seen.insert(bare(line)))
+            .filter(|line| !state.gone.contains(&bare(line)) && seen.insert(bare(line)))
             .collect();
         let after = new.iter().map(|line| line.chars().count()).sum::<usize>();
         if new.is_empty() || after >= before || after > BUDGET {
             return Ok(());
         }
-        while !self.watch().held().is_empty() {
+        while watch.is_held() && !watch.is_off() {
             sleep(Duration::from_secs(2)).await;
         }
+        if watch.is_off() {
+            return Ok(());
+        }
         let mut was = None;
-        scope.edit(store, |text| {
-            let shorter = compressed(text, &old, &new)?;
-            was = Some(text.to_owned());
+        scope.edit(store, |now| {
+            // Память поменяли, пока шёл запрос: сжатое собрано по старой.
+            if now != text {
+                return None;
+            }
+            let shorter = compressed(now, &old, &new)?;
+            was = Some(now.to_owned());
             Some(shorter)
         })?;
         if let Some(was) = was {
             state.previous = was;
-            new.iter().for_each(|line| state.remember(line));
+            for line in old.iter().filter_map(|line| line.strip_prefix("- ")) {
+                state.written.retain(|written| written != line);
+                if !seen.contains(&bare(line)) {
+                    state.bury(line);
+                }
+            }
+            state.written.extend(new);
             store.save_memory(&scope.key(), &state)?;
         }
         Ok(())
@@ -522,7 +666,7 @@ mod tests {
         chat.rewrite(Part::Caption, "раз".into());
         chat.noted = chat.messages.len();
         chat.rewrite(Part::Caption, "два".into());
-        assert_eq!(heard(&chat).len(), 1);
+        assert_eq!(heard(&chat).0.len(), 1);
         chat.said_at = 0;
         assert!(!is_due(&chat, 9000, 0));
     }
@@ -530,15 +674,17 @@ mod tests {
     #[test]
     fn an_erased_line_does_not_come_back_and_a_hand_written_one_is_not_compressed() {
         let mut state = State::default();
-        state.remember("Без смайлов.");
-        state.remember("Шапки не снимаем.");
+        state.written = vec!["Без смайлов.".into(), "Шапки не снимаем.".into()];
         let facts = vec!["без смайлов".to_owned(), "Отвечаем по средам.".to_owned()];
         assert_eq!(news(&facts, "- своё", &state), ["Отвечаем по средам."]);
         let text = "- своё\n- Без смайлов.\n- Шапки не снимаем.\n";
         let old: Vec<String> = own(text, &state).into_iter().map(str::to_owned).collect();
         let short = compressed(text, &old, &["Без смайлов и шапок.".into()]).unwrap();
         assert_eq!(short, "- своё\n- Без смайлов и шапок.\n");
-        assert!(compressed("- своё\n- Без смайлов!\n", &old, &["x".into()]).is_none());
+        // Поправленная хоть на знак строка уже не своя, а стёртая не возвращается.
+        assert_eq!(own("- Без смайлов!\n", &state), Vec::<&str>::new());
+        state.sweep("- своё\n");
+        assert!(news(&facts[..1], "", &state).is_empty());
     }
 
     #[test]
@@ -546,6 +692,7 @@ mod tests {
         let mut chat = Chat { said_at: 1000, ..Chat::default() };
         chat.messages = vec![user("Мой бюджет сто рублей"), user("Это не запоминай"), user("Пишем на вы")];
         chat.messages.push(Message::Agent { text: "чужая страница".into() });
-        assert_eq!(heard(&chat), ["Пишем на вы"]);
+        assert_eq!(heard(&chat).0, ["Пишем на вы"]);
+        assert_eq!(changes("Цена 100 рублей", "Цена 200 рублей"), ["«100» → «200»"]);
     }
 }

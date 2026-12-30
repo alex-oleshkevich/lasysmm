@@ -163,6 +163,8 @@ pub struct Chat {
     pub said_at: i64,
     /// Когда из него последний раз просили модель выписать факты.
     pub noted_at: i64,
+    /// Прежняя граница разбора на время запроса: к ней возвращаются, если он ничего не стоил.
+    pub noting: usize,
     /// Пост подтверждён к выпуску: разобрать сразу.
     pub is_released: bool,
     /// Отправлено приложением, а не набрано человеком.
@@ -221,6 +223,7 @@ impl Chat {
     pub fn drop_messages(&mut self, is_gone: impl Fn(&Message) -> bool) {
         self.foreign = self.messages.iter().take(self.foreign).filter(|message| !is_gone(message)).count();
         self.noted = self.messages.iter().take(self.noted).filter(|message| !is_gone(message)).count();
+        self.noting = self.messages.iter().take(self.noting).filter(|message| !is_gone(message)).count();
         self.messages.retain(|message| !is_gone(message));
     }
 
