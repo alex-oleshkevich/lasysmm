@@ -227,11 +227,14 @@ impl Chat {
             |message: &Message| matches!(message, Message::Edited { part: other, .. } if *other == part);
         let is_edit = |message: &&Message| matches!(message, Message::Edited { .. });
         let fresh = self.messages.iter().rev().take_while(is_edit).position(is_same);
-        let Some(back) = fresh.filter(|_| !self.busy) else {
+        let fresh = fresh.filter(|_| !self.busy).map(|back| self.messages.len() - 1 - back);
+        // У другой версии свой текст: правки двух версий в одну запись не складываются.
+        let continues =
+            |at: &usize| matches!(&self.messages[*at], Message::Edited { now, .. } if *now == was);
+        let Some(at) = fresh.filter(continues) else {
             self.messages.push(Message::Edited { part, was, now });
             return;
         };
-        let at = self.messages.len() - 1 - back;
         if let Message::Edited { was, .. } = self.messages.remove(at)
             && was != now
         {
@@ -590,9 +593,15 @@ mod tests {
         assert_eq!(chat.messages, [edited(Part::Caption, "а", "в"), edited(Part::Comment, "", "к")]);
         chat.rewrite(Part::Caption, "а".into());
         assert_eq!(chat.messages, [edited(Part::Comment, "", "к")]);
+        chat.comment = "другая версия".into();
+        chat.rewrite(Part::Comment, "к".into());
+        assert_eq!(
+            chat.messages,
+            [edited(Part::Comment, "", "к"), edited(Part::Comment, "другая версия", "к")]
+        );
         chat.busy = true;
         chat.rewrite(Part::Comment, "".into());
-        assert_eq!(chat.messages.len(), 2);
+        assert_eq!(chat.messages.len(), 3);
         assert_eq!((chat.caption.as_str(), chat.comment.as_str()), ("а", ""));
     }
 }

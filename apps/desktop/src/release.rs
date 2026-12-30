@@ -131,15 +131,14 @@ impl Workspace {
         if let Some(form) = self.release.as_mut().filter(|form| form.chat_id == chat.id) {
             let fields = [(&form.caption, chat.caption), (&form.comment, chat.comment)];
             for ((input, text), seen) in fields.into_iter().zip(&mut form.seen) {
-                let is_focused = input.read(cx).focus_handle(cx).is_focused(window);
                 let value = input.read(cx).value();
                 if value != text {
-                    if is_focused && value != *seen {
+                    if value != *seen {
                         continue;
                     }
-                    input.update(cx, |input, cx| input.set_value(text.clone(), window, cx));
+                    input.update(cx, |input, cx| input.set_value(text, window, cx));
                 }
-                *seen = text;
+                *seen = input.read(cx).value().to_string();
             }
             return;
         }
@@ -158,30 +157,40 @@ impl Workspace {
                 })
             })
             .into();
+        let seen = [&caption, &comment].map(|input| input.read(cx).value().to_string());
         self.release = Some(ReleaseForm {
             chat_id: chat.id,
             caption,
             comment,
             wants_comment: !chat.comment.is_empty(),
-            seen: [chat.caption, chat.comment],
+            seen,
             _listen: listen,
         });
     }
 
-    pub fn keep_release(&mut self, cx: &mut Context<Self>) {
-        let Some(form) = &mut self.release else { return };
+    /// `false` — текст не записался и остаётся в поле. Уходить от него и выпускать пост нельзя.
+    pub fn keep_release(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(form) = &mut self.release else { return true };
         let now = [&form.caption, &form.comment].map(|input| input.read(cx).value().to_string());
         if now == form.seen {
-            return;
+            return true;
         }
-        let old = std::mem::replace(&mut form.seen, now.clone());
-        let _ = hub(cx).store.edit_chat(form.chat_id, |chat| {
-            for ((part, now), old) in [Part::Caption, Part::Comment].into_iter().zip(now).zip(old) {
+        let kept = hub(cx).store.edit_chat(form.chat_id, |chat| {
+            for ((part, now), old) in [Part::Caption, Part::Comment].into_iter().zip(&now).zip(&form.seen) {
                 if now != old {
-                    chat.rewrite(part, now);
+                    chat.rewrite(part, now.clone());
                 }
             }
         });
+        match kept {
+            Ok(()) => form.seen = now,
+            Err(error) => {
+                self.notice = Some(format!("Текст поста не сохранился: {error}"));
+                cx.notify();
+                return false;
+            }
+        }
+        true
     }
 
     pub fn open_caption(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -194,9 +203,9 @@ impl Workspace {
     }
 
     pub fn close_caption(&mut self, cx: &mut Context<Self>) -> bool {
-        let was_open = std::mem::take(&mut self.is_caption_open);
+        let was_open = self.is_caption_open;
         if was_open {
-            self.keep_release(cx);
+            self.is_caption_open = !self.keep_release(cx);
             cx.notify();
         }
         was_open
@@ -235,12 +244,12 @@ impl Workspace {
                     .child(text_field("Подпись", &form.caption, false, cx).flex_none())
                     .child(text_field("Первый комментарий", &form.comment, false, cx).flex_none()),
             )
-            .child(
-                div().flex_none().flex().justify_end().child(
-                    ui::outlined("caption-done", "Готово", cx)
-                        .on_click(cx.listener(|view, _, _, cx| _ = view.close_caption(cx))),
-                ),
-            )
+            .child(div().flex_none().flex().justify_end().child(
+                ui::outlined("caption-done", "Готово", cx).on_click(cx.listener(|view, _, _, cx| {
+                    view.notice = None;
+                    view.close_caption(cx);
+                })),
+            ))
             .on_mouse_down_out(cx.listener(|view, _, _, cx| _ = view.close_caption(cx)));
         // Клик мимо только закрывает правку: без заслона он ещё и поставил бы метку на кадре.
         Some(div().absolute().inset_0().occlude().child(form))
@@ -261,7 +270,10 @@ impl Workspace {
     }
 
     pub fn approve(&mut self, cx: &mut Context<Self>) {
-        self.keep_release(cx);
+        self.notice = None;
+        if !self.keep_release(cx) {
+            return;
+        }
         if let Place::Chat(id) = self.place {
             hub(cx).releases.approve(server(cx), hub(cx).settings.publishes, id);
         }

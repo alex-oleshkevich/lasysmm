@@ -141,7 +141,7 @@ pub struct Workspace {
     welcome: Option<Entity<SettingsView>>,
     said: usize,
     hint: &'static str,
-    _keep_widths: Task<()>,
+    keep_widths: Option<Task<()>>,
     _watch: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -268,7 +268,7 @@ impl Workspace {
             welcome: None,
             said: 0,
             hint: "",
-            _keep_widths: Task::ready(()),
+            keep_widths: None,
             _watch: watch,
             _subscriptions: subscriptions,
         };
@@ -421,26 +421,31 @@ impl Workspace {
         }
     }
 
-    /// Всё недописанное: метка, сообщение, документ, карточка выпуска.
-    fn keep_all(&mut self, cx: &mut Context<Self>) {
+    /// Всё недописанное: метка, сообщение, документ, ширина колонок, карточка выпуска.
+    fn keep_all(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.keep_widths.take().is_some() {
+            edit_settings(cx, |_| {});
+        }
         self.save_field(cx);
         self.keep_text(cx);
         self.save_about(cx);
-        self.keep_release(cx);
+        self.keep_release(cx)
     }
 
     pub fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         self.notice = None;
-        self.keep_all(cx);
-        self.arrive(place, window, cx);
+        if self.keep_all(cx) {
+            self.arrive(place, window, cx);
+        }
     }
 
     /// Чужой чат закрывается вместе со сменой клиента.
     pub fn open_client(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.notice = None;
-        self.keep_all(cx);
-        self.pick_client(id, cx);
-        self.arrive(Place::New, window, cx);
+        if self.keep_all(cx) {
+            self.pick_client(id, cx);
+            self.arrive(Place::New, window, cx);
+        }
     }
 
     fn arrive(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
@@ -548,7 +553,7 @@ impl Workspace {
 
     pub fn new_folder(&self, cx: &App) -> PathBuf {
         let words = self.composer.read(cx).value();
-        self.folder.clone().unwrap_or_else(|| folder_for(&words))
+        self.folder.clone().unwrap_or_else(|| folder_for(&hub(cx).store, &words))
     }
 
     /// Новый клиент получает свою папку, а с ним в неё ложатся уже приложенные файлы.
@@ -840,7 +845,9 @@ impl Workspace {
 
     pub fn set_version(&mut self, n: u32, cx: &mut Context<Self>) {
         self.save_field(cx);
-        self.keep_release(cx);
+        if !self.keep_release(cx) {
+            return;
+        }
         if let Place::Chat(id) = self.place {
             let _ = hub(cx).store.open_version(id, n);
         }
@@ -1075,10 +1082,10 @@ impl Workspace {
                 cx.global_mut::<Hub>().settings.chat_width = Some(width);
             }
         }
-        self._keep_widths = cx.spawn(async move |_, cx| {
+        self.keep_widths = Some(cx.spawn(async move |_, cx| {
             cx.background_executor().timer(Duration::from_millis(500)).await;
             cx.update(|cx| edit_settings(cx, |_| {}));
-        });
+        }));
         cx.notify();
     }
 

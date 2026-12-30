@@ -139,6 +139,21 @@ impl Store {
         Ok(client)
     }
 
+    /// Папка с таким именем, которой ещё нет. Место унесённой папки клиента занято: иначе новый получил бы его чаты.
+    pub fn free_folder(&self, inside: &Path, title: &str) -> PathBuf {
+        let name = dir_name(title);
+        let name = if name.is_empty() { "Новый клиент" } else { &name };
+        let gone: Vec<_> =
+            self.clients().unwrap_or_default().into_iter().map(|client| client.folder).collect();
+        let is_gone = |name: &str| {
+            gone.iter().any(|folder| folder.file_name().is_some_and(|own| own == name) && !folder.exists())
+        };
+        let free = |name: &String| inside.join(name).symlink_metadata().is_err() && !is_gone(name);
+        let more = (2..).map(|i| format!("{name}-{i}"));
+        let name = std::iter::once(name.to_owned()).chain(more).find(free).unwrap_or_default();
+        inside.join(name)
+    }
+
     /// Папка человека становится клиентом. Если с ней уже работали, чаты и версии возвращаются.
     pub fn open_folder(&self, folder: &Path) -> Result<i64> {
         let folder = folder.canonicalize().with_context(|| format!("папка {}", folder.display()))?;
@@ -1155,15 +1170,6 @@ fn dir_name(title: &str) -> String {
     name.trim().trim_end_matches('.').trim_end().to_owned()
 }
 
-/// Папка с таким именем, которой ещё нет.
-pub fn free_folder(inside: &Path, title: &str) -> PathBuf {
-    let name = dir_name(title);
-    let name = if name.is_empty() { "Новый клиент" } else { &name };
-    let free = |path: &PathBuf| path.symlink_metadata().is_err();
-    let more = (2..).map(|i| inside.join(format!("{name}-{i}")));
-    std::iter::once(inside.join(name)).chain(more).find(free).unwrap_or_default()
-}
-
 fn clean_name(name: &str) -> String {
     let clean: String =
         name.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':') { '-' } else { c }).collect();
@@ -1287,6 +1293,17 @@ mod tests {
         fs::create_dir_all(base.join("Петля/съёмка")).unwrap();
         let base = base.canonicalize().unwrap();
         (base.join("data"), base.join("Петля"))
+    }
+
+    #[test]
+    fn a_new_client_does_not_take_the_place_of_one_whose_folder_was_moved_away() {
+        let (root, folder) = scratch("gone");
+        let store = Store::open(root).unwrap();
+        store.open_folder(&folder).unwrap();
+        let inside = folder.parent().unwrap();
+        fs::rename(&folder, inside.join("унесли")).unwrap();
+        assert_eq!(store.free_folder(inside, "Петля"), inside.join("Петля-2"));
+        fs::remove_dir_all(inside).unwrap();
     }
 
     #[test]

@@ -20,7 +20,7 @@ use crate::model::{
 };
 use crate::release::Server;
 use crate::settings::{ImageKind, Settings};
-use crate::store::{Store, free_folder, write_whole};
+use crate::store::{Store, write_whole};
 use crate::{about, dates, media, prompt, reel, render, search, skills, texts};
 
 const MAX_STEPS: usize = 40;
@@ -48,10 +48,10 @@ fn called(words: &str) -> (String, String) {
 }
 
 /// Новый клиент ложится на видное место: `Документы/lasysmm/<имя>`.
-pub fn folder_for(words: &str) -> PathBuf {
+pub fn folder_for(store: &Store, words: &str) -> PathBuf {
     let documents =
         dirs::document_dir().unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join("Documents"));
-    free_folder(&documents.join("lasysmm"), &called(words).0)
+    store.free_folder(&documents.join("lasysmm"), &called(words).0)
 }
 
 pub fn add_client(store: &Store, words: &str, folder: &Path) -> Result<i64> {
@@ -312,12 +312,12 @@ pub fn answer_proposal(store: &Store, chat_id: i64, message: usize, is_accepted:
 }
 
 /// Те же куски в другом порядке — это один заход, а не два. Отрывки одной съёмки считаются разными кусками.
-fn check_pieces<'a>(scenes: impl Iterator<Item = &'a Scene>) -> Result<()> {
+fn check_pieces<'a>(scenes: impl Iterator<Item = &'a Scene>, material: usize) -> Result<()> {
     let sets: Vec<BTreeSet<_>> = scenes
         .filter(|scene| scene.is_video())
         .map(|scene| scene.clips.iter().map(|clip| (&clip.file, clip.from_ms / 1000)).collect())
         .collect();
-    let has_choice = sets.iter().flatten().collect::<BTreeSet<_>>().len() > 1;
+    let has_choice = material > 1 || sets.iter().flatten().collect::<BTreeSet<_>>().len() > 1;
     if has_choice && (1..sets.len()).any(|i| sets[..i].contains(&sets[i])) {
         bail!(
             "в двух заходах одни и те же куски, порядок не в счёт. Возьми разные, а если материала мало, пусть заход будет из одного снимка"
@@ -609,9 +609,11 @@ impl Work {
             let text = reply.text.trim().to_owned();
             let before = self.read.load(Ordering::Relaxed);
             self.seen.store(before, Ordering::Relaxed);
-            let news = self.news().await?;
+            let (news, is_asked) = self.news().await?;
             if reply.calls.is_empty() {
-                if news.is_empty() {
+                if !is_asked {
+                    // Правка текста подождёт следующего сообщения: ради неё одной модель не зовём.
+                    self.read.store(before, Ordering::Relaxed);
                     return Ok(text);
                 }
                 messages.push(json!({ "role": "assistant", "content": text }));
@@ -739,21 +741,22 @@ impl Work {
         }
     }
 
-    /// Что человек дописал, пока агент работал.
-    async fn news(&self) -> Result<Vec<Value>> {
+    /// Что человек дописал, пока агент работал, и ждёт ли он ответа.
+    async fn news(&self) -> Result<(Vec<Value>, bool)> {
         let chat = self.store.chat(self.chat_id)?;
-        let mut news = Vec::new();
+        let (mut news, mut is_asked) = (Vec::new(), false);
         let read = self.read.swap(from_person(&chat).count(), Ordering::Relaxed);
         for message in from_person(&chat).skip(read) {
             match message {
                 Message::User { text, marks, version, files } => {
+                    is_asked = true;
                     news.push(self.user(&chat, text, marks, *version, files, true).await?);
                 }
                 Message::Edited { part, was, now } => news.push(edited(*part, was, now)),
                 _ => {}
             }
         }
-        Ok(news)
+        Ok((news, is_asked))
     }
 
     async fn history(&self, chat: &Chat) -> Result<Vec<Value>> {
@@ -1347,6 +1350,25 @@ impl Work {
         ))
     }
 
+    /// Сколько снимков и видео есть для поста: приложенные к чату, а без них все у клиента.
+    fn material(&self) -> Result<usize> {
+        let chat = self.store.chat(self.chat_id)?;
+        let is_media = |name: &&String| {
+            let ext = Path::new(name).extension().unwrap_or_default().to_string_lossy().to_lowercase();
+            ["jpg", "jpeg", "png", "webp", "mp4", "mov", "m4v", "webm"].contains(&ext.as_str())
+        };
+        let files = chat.messages.iter().filter_map(|message| match message {
+            Message::User { files, .. } => Some(files),
+            _ => None,
+        });
+        let attached = files.flatten().filter(is_media).collect::<BTreeSet<_>>().len();
+        Ok(if attached > 0 {
+            attached
+        } else {
+            self.store.files(chat.client_id).iter().filter(is_media).count()
+        })
+    }
+
     async fn ideas(&self, asked: AskedIdeas) -> Result<Done, Failed> {
         for idea in &asked.ideas {
             self.check_text(&idea.caption, &idea.comment)?;
@@ -1354,7 +1376,7 @@ impl Work {
         if asked.ideas.len() < 3 {
             return Err(anyhow!("нужно три разных захода").into());
         }
-        check_pieces(asked.ideas.iter().map(|idea| &idea.scene))?;
+        check_pieces(asked.ideas.iter().map(|idea| &idea.scene), self.material()?)?;
         let set = Local::now().timestamp_micros();
         let mut ideas = Vec::new();
         for (i, idea) in asked.ideas.into_iter().take(3).enumerate() {
@@ -1894,10 +1916,11 @@ mod tests {
             let clip = |file: &&str| Clip { file: (*file).into(), to_ms: 3000, ..Clip::default() };
             Scene { clips: files.iter().map(clip).collect(), ..Scene::default() }
         };
-        let check = |ideas: [&[&str]; 3]| check_pieces(ideas.map(reel).iter());
+        let check = |ideas: [&[&str]; 3]| check_pieces(ideas.map(reel).iter(), 1);
         assert!(check([&["а", "б", "в"], &["в", "а", "б"], &["б"]]).is_err());
         assert!(check([&["а"], &["б"], &["а", "б"]]).is_ok());
         assert!(check([&["а"], &["а"], &["а"]]).is_ok());
+        assert!(check_pieces([reel(&["а"]), reel(&["а"])].iter(), 2).is_err());
     }
 
     #[test]

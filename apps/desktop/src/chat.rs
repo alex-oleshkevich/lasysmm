@@ -142,7 +142,12 @@ impl Workspace {
     fn messages(&self, is_wide: bool, cx: &mut Context<Self>) -> AnyElement {
         let chat = self.chat();
         let mut items: Vec<AnyElement> = Vec::new();
-        for (i, message) in chat.into_iter().flat_map(|chat| &chat.messages).enumerate() {
+        let all = chat.map(|chat| chat.messages.as_slice()).unwrap_or_default();
+        for (i, message) in all.iter().enumerate() {
+            // Подпись и комментарий правят за один раз: в чате это одна строка.
+            if let [Message::Edited { .. }, Message::Edited { .. }, ..] = &all[i..] {
+                continue;
+            }
             let item = self.message(i, message, is_wide, cx);
             items.extend(item.map(|item| self.fresh_line(("message", i), i >= self.seen.0, item)));
         }
@@ -173,6 +178,17 @@ impl Workspace {
                     .children(items),
             )
             .into_any_element()
+    }
+
+    fn is_both_edited(&self, last: usize) -> bool {
+        let messages = self.chat().map(|chat| &chat.messages[..=last]).unwrap_or_default();
+        let parts = messages.iter().rev().map_while(|message| match message {
+            Message::Edited { part, .. } => Some(*part),
+            _ => None,
+        });
+        let mut parts = parts.peekable();
+        let own = parts.peek().copied();
+        parts.any(|part| Some(part) != own)
     }
 
     fn fresh_line(&self, id: (&'static str, usize), is_new: bool, line: AnyElement) -> AnyElement {
@@ -228,6 +244,7 @@ impl Workspace {
                 .justify_end()
                 .text_color(c.dim)
                 .child(match part {
+                    _ if self.is_both_edited(i) => "Подпись и первый комментарий поправлены",
                     Part::Caption => "Подпись поправлена",
                     Part::Comment => "Первый комментарий поправлен",
                 })

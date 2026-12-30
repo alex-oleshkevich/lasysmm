@@ -943,7 +943,11 @@ pub fn fill_models(cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         if let Ok(Some(models)) = asked.await {
-            cx.update(|cx| edit_settings(cx, |settings| suggest(settings, &service, &models)));
+            cx.update(|cx| {
+                if hub(cx).settings.services.contains(&service) {
+                    edit_settings(cx, |settings| suggest(settings, &service, &models));
+                }
+            });
         }
     })
     .detach();

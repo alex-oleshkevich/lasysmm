@@ -371,7 +371,10 @@ pub async fn models(base: &str, key: &str) -> Result<Vec<ModelInfo>, LlmError> {
                 price: if has("video") && !makes.is_empty() {
                     videos.get(&item.id).cloned()
                 } else {
-                    price(&item.pricing)
+                    let is_guess =
+                        has("audio") && !makes.is_empty() && number(&item.pricing["request"]).is_none();
+                    // Музыка продаётся за запрос: ноль за слова ещё не значит «бесплатно».
+                    price(&item.pricing).filter(|price| !is_guess || price != FREE)
                 },
                 name: item.name.unwrap_or_else(|| item.id.clone()),
                 id: item.id,
@@ -409,6 +412,8 @@ fn second_price(skus: &Value) -> Option<String> {
     })
 }
 
+const FREE: &str = "бесплатно";
+
 fn price(pricing: &Value) -> Option<String> {
     let of = |name: &str| number(&pricing[name]);
     let paid = |name: &str| of(name).filter(|price| *price > 0.0);
@@ -424,7 +429,7 @@ fn price(pricing: &Value) -> Option<String> {
         return None;
     }
     if asked == 0.0 && answered == 0.0 {
-        return Some("бесплатно".into());
+        return Some(FREE.into());
     }
     Some(format!("${} / ${} за млн", dollars(asked * 1e6), dollars(answered * 1e6)))
 }
