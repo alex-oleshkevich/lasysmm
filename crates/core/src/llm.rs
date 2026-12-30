@@ -11,6 +11,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::keys;
 use crate::settings::Model;
+use crate::spend::{Charge, Kind, Meter, cost};
 
 const MAX_ATTEMPTS: u32 = 4;
 const IDLE_LIMIT: Duration = Duration::from_secs(180);
@@ -75,12 +76,30 @@ pub struct Llm {
     base: String,
     key: String,
     model: String,
+    /// Название модели и счётчик расходов; без счётчика только тесты.
+    name: String,
+    meter: Option<Meter>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Reply {
     pub text: String,
     pub calls: Vec<Call>,
+}
+
+impl Reply {
+    pub(crate) async fn read(
+        response: Response,
+        mut charge: Charge,
+        mut on_text: impl FnMut(&str),
+    ) -> Result<Self, LlmError> {
+        let mut streamed = Streamed::default();
+        read_stream(response, MAX_TEXT_BYTES, &mut charge, |delta| {
+            streamed.take(delta, &mut on_text);
+        })
+        .await?;
+        Ok(streamed.reply())
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -113,12 +132,23 @@ pub(crate) fn http() -> Client {
 }
 
 impl Llm {
-    pub fn of(model: Option<&Model>) -> Result<Self, LlmError> {
+    pub fn of(model: Option<&Model>, meter: &Meter) -> Result<Self, LlmError> {
         let model = model.ok_or(LlmError::NoModel)?;
         let key = keys::read(&model.service)
             .map_err(|error| LlmError::Keychain(error.to_string()))?
             .ok_or(LlmError::Key)?;
-        Ok(Self { http: http(), base: model.service.clone(), key, model: model.id.clone() })
+        Ok(Self {
+            http: http(),
+            base: model.service.clone(),
+            key,
+            model: model.id.clone(),
+            name: model.name.clone(),
+            meter: Some(meter.clone()),
+        })
+    }
+
+    fn charge(&self, kind: Kind) -> Charge {
+        self.meter.as_ref().map_or_else(Charge::none, |meter| meter.charge(kind, &self.name, &self.base))
     }
 
     pub fn name(&self) -> String {
@@ -126,25 +156,43 @@ impl Llm {
     }
 
     /// Платный запрос повторяется сам, только если отказ точно ничего не стоил.
-    async fn post(&self, path: &str, body: &Value) -> Result<Response, LlmError> {
+    async fn post(&self, kind: Kind, path: &str, body: &Value) -> Result<(Response, Charge), LlmError> {
+        self.post_up_to(kind, path, body, MAX_ATTEMPTS).await
+    }
+
+    async fn post_up_to(
+        &self,
+        kind: Kind,
+        path: &str,
+        body: &Value,
+        attempts: u32,
+    ) -> Result<(Response, Charge), LlmError> {
         let mut attempt = 1;
         loop {
+            // До отправки: остановленный на полпути запрос сервис мог уже выполнить.
+            let charge = self.charge(kind);
             let sent =
                 self.http.post(format!("{}/{path}", self.base)).bearer_auth(&self.key).json(body).send();
             let (error, wait) = match timeout(MEDIA_LIMIT, sent).await {
                 Err(_) => return Err(LlmError::Timeout),
-                Ok(Ok(response)) if response.status().is_success() => return Ok(response),
+                Ok(Ok(response)) if response.status().is_success() => return Ok((response, charge)),
                 Ok(Ok(response)) => {
                     let wait = retry_after(&response);
+                    if was_free(response.status()) {
+                        charge.free();
+                    }
                     match refusal(response).await {
                         LlmError::Rate => (LlmError::Rate, wait),
                         error => return Err(error),
                     }
                 }
-                Ok(Err(error)) if error.is_connect() => (LlmError::Offline, 2),
+                Ok(Err(error)) if error.is_connect() => {
+                    charge.free();
+                    (LlmError::Offline, 2)
+                }
                 Ok(Err(error)) => return Err(error.into()),
             };
-            if attempt == MAX_ATTEMPTS {
+            if attempt >= attempts {
                 return Err(error);
             }
             sleep(Duration::from_secs(wait)).await;
@@ -156,19 +204,24 @@ impl Llm {
         &self,
         messages: &[Value],
         tools: &[Value],
-        mut on_text: impl FnMut(&str),
+        on_text: impl FnMut(&str),
     ) -> Result<Reply, LlmError> {
+        let (response, charge) = self.start(messages, tools, MAX_ATTEMPTS).await?;
+        Reply::read(response, charge, on_text).await
+    }
+
+    /// Ошибка отсюда пришла до ответа; из `Reply::read` — уже посреди него.
+    pub(crate) async fn start(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        attempts: u32,
+    ) -> Result<(Response, Charge), LlmError> {
         let mut body = json!({ "model": self.model, "messages": messages, "stream": true });
         if !tools.is_empty() {
             body["tools"] = json!(tools);
         }
-        let response = self.post("chat/completions", &body).await?;
-        let mut streamed = Streamed::default();
-        read_stream(response, MAX_TEXT_BYTES, |delta| {
-            streamed.take(delta, &mut on_text);
-        })
-        .await?;
-        Ok(streamed.reply())
+        self.post_up_to(Kind::Agent, "chat/completions", &body, attempts).await
     }
 
     /// Ищет сам OpenRouter, отдельный ключ не нужен. Отдаёт пересказ модели и отдельно ссылки на страницы.
@@ -183,7 +236,9 @@ impl Llm {
             "messages": [{ "role": "user", "content": ask }],
             "tools": [{ "type": "openrouter:web_search", "parameters": { "max_results": 8 } }],
         });
-        let answer: Value = read_json(self.post("chat/completions", &body).await?, MAX_TEXT_BYTES).await?;
+        let (response, mut charge) = self.post(Kind::Search, "chat/completions", &body).await?;
+        let answer: Value = read_json(response, MAX_TEXT_BYTES).await?;
+        charge.price(cost(&answer["usage"]["cost"]));
         // Без этой отметки поиска не было, и ответ модель сочинила.
         let used = &answer["usage"]["server_tool_use_details"];
         let is_found = ["web_search_requests", "tool_calls_executed"]
@@ -201,16 +256,24 @@ impl Llm {
         let file = Part::bytes(wav.to_vec()).file_name("voice.wav").mime_str("audio/wav")?;
         let form = Form::new().text("model", self.model.clone()).part("file", file);
         let url = format!("{}/audio/transcriptions", self.base);
+        let mut charge = self.charge(Kind::Speech);
         let sent = self.http.post(url).bearer_auth(&self.key).multipart(form).send();
         let response = match timeout(IDLE_LIMIT, sent).await {
             Err(_) => return Err(LlmError::Timeout),
-            Ok(Err(error)) if error.is_connect() => return Err(LlmError::Offline),
+            Ok(Err(error)) if error.is_connect() => {
+                charge.free();
+                return Err(LlmError::Offline);
+            }
             Ok(sent) => sent?,
         };
         if !response.status().is_success() {
+            if was_free(response.status()) {
+                charge.free();
+            }
             return Err(refusal(response).await);
         }
         let answer: Value = read_json(response, MAX_TEXT_BYTES).await?;
+        charge.price(cost(&answer["usage"]["cost"]));
         let said = answer["text"].as_str().ok_or(LlmError::Unreadable)?;
         let said: String =
             said.trim().chars().filter(|c| !c.is_control() || *c == '\n').take(20_000).collect();
@@ -228,8 +291,9 @@ impl Llm {
         if !references.is_empty() {
             body["input_references"] = references.iter().map(|jpeg| image_part(jpeg)).collect::<Value>();
         }
-        let response = self.post("images", &body).await?;
+        let (response, mut charge) = self.post(Kind::Images, "images", &body).await?;
         let answer: Value = read_json(response, MAX_MEDIA_BYTES).await?;
+        charge.price(cost(&answer["usage"]["cost"]));
         answer["data"][0]["b64_json"]
             .as_str()
             .and_then(|text| BASE64_STANDARD.decode(text).ok())
@@ -261,8 +325,25 @@ impl Llm {
             frame["frame_type"] = json!("first_frame");
             body["frame_images"] = json!([frame]);
         }
-        let job: Value = read_json(self.post("videos", &body).await?, MAX_TEXT_BYTES).await?;
-        job["id"].as_str().filter(|id| is_order(id)).map(str::to_owned).ok_or(LlmError::Unreadable)
+        let (response, mut charge) = self.post(Kind::Video, "videos", &body).await?;
+        let job: Value = read_json(response, MAX_TEXT_BYTES).await?;
+        let id = job["id"].as_str().filter(|id| is_order(id)).ok_or(LlmError::Unreadable)?;
+        // Цена приходит сразу или с готовым заказом под тем же номером.
+        charge.name(self.video_reference(id));
+        charge.price(cost(&job["usage"]["cost"]));
+        Ok(id.to_owned())
+    }
+
+    fn video_reference(&self, id: &str) -> String {
+        // Метка чата: одинаковые номера в двух чатах не должны делить запись.
+        let tag = self.meter.as_ref().map_or("", Meter::tag);
+        format!("video:{tag}:{}:{id}", self.base)
+    }
+
+    fn price_video(&self, id: &str, usd: Option<f64>) {
+        if let Some(meter) = &self.meter {
+            meter.settle(&self.video_reference(id), Kind::Video, &self.name, &self.base, usd);
+        }
     }
 
     /// Заказ уже оплачен, поэтому обрыв связи ожидание не прерывает.
@@ -280,12 +361,17 @@ impl Llm {
                 Err(error) if error.is_passing() => continue,
                 Err(error) => return Err(error),
             };
+            if job["status"] == "completed" {
+                self.price_video(id, cost(&job["usage"]["cost"]));
+            }
             match job["status"].as_str() {
                 Some("completed") => match self.get(&format!("{path}/content"), MAX_MEDIA_BYTES).await {
                     Err(error) if error.is_passing() => {}
                     done => return done,
                 },
                 Some("failed" | "cancelled" | "expired") => {
+                    // Неудачное видео тоже могли посчитать: без цены в ответе она неизвестна.
+                    self.price_video(id, cost(&job["usage"]["cost"]));
                     let error = &job["error"];
                     let reason =
                         error.as_str().or(error["message"].as_str()).unwrap_or("видео не получилось");
@@ -304,10 +390,10 @@ impl Llm {
             "modalities": ["text", "audio"],
             "stream": true,
         });
-        let response = self.post("chat/completions", &body).await?;
+        let (response, mut charge) = self.post(Kind::Music, "chat/completions", &body).await?;
         let mut sound = Vec::new();
         let mut is_broken = false;
-        read_stream(response, MAX_MEDIA_BYTES, |delta| {
+        read_stream(response, MAX_MEDIA_BYTES, &mut charge, |delta| {
             // Каждый кусок закодирован отдельно, склеивать base64 нельзя.
             if let Some(data) = delta["audio"]["data"].as_str() {
                 match BASE64_STANDARD.decode(data) {
@@ -529,9 +615,15 @@ impl Streamed {
     }
 }
 
+/// После ошибки сервера запрос всё ещё могли выполнить и посчитать.
+pub(crate) fn was_free(status: StatusCode) -> bool {
+    status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT
+}
+
 async fn read_stream(
     mut response: Response,
     max_bytes: usize,
+    charge: &mut Charge,
     mut on_delta: impl FnMut(&Value),
 ) -> Result<(), LlmError> {
     let mut waiting = Vec::new();
@@ -553,6 +645,8 @@ async fn read_stream(
                 return Ok(());
             }
             let chunk: Value = serde_json::from_slice(data).map_err(|_| LlmError::Unreadable)?;
+            // Цену присылают последним куском, бывает и вместе с ошибкой.
+            charge.price(cost(&chunk["usage"]["cost"]));
             if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
                 return Err(body_error(error["code"].as_u64().unwrap_or(502) as u16, error));
             }
@@ -625,7 +719,14 @@ mod tests {
     async fn video(answers: &[(u16, &str)]) -> (Result<Vec<u8>, LlmError>, Vec<String>) {
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", server.local_addr().unwrap());
-        let llm = Llm { http: http(), base, key: "key".into(), model: "model".into() };
+        let llm = Llm {
+            http: http(),
+            base,
+            key: "key".into(),
+            model: "model".into(),
+            name: "model".into(),
+            meter: None,
+        };
         let serve = async {
             let mut asked = Vec::new();
             for (status, body) in answers {

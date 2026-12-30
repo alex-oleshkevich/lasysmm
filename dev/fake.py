@@ -151,6 +151,13 @@ def answer(messages):
 
     if "записи" in words and "речь" in words:
         return "300-1900 вяжем сами\n2100-3900 меринос не колется", []
+    # Наблюдатель: в память идут фразы со словом «всегда», с «везде» — в общую.
+    if "Ты ведёшь память" in text_of(messages[0]):
+        lines = [line for line in said.split("# Слова человека\n")[-1].splitlines() if "всегда" in line.lower()]
+        return "", [("noted", {"client": [line for line in lines if "везде" not in line.lower()],
+                               "everyone": [line for line in lines if "везде" in line.lower()]})]
+    if "Сожми записи памяти" in text_of(messages[0]):
+        return "", [("shortened", {"lines": ["Коротко и без смайлов."]})]
     if system_has(messages, "Подбери темы."):
         return "", [("topics", {"topics": [
             {"title": "Последние заказы к Новому году", "reason": "успеть до 31 декабря"},
@@ -530,7 +537,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(404, {"error": {"code": 404, "message": "Job not found"}})
                 return
             time.sleep(DELAY)
-            self.send_json(200, {"id": "job", "status": "completed"})
+            self.send_json(200, {"id": "job", "status": "completed", "usage": {"cost": 0.4}})
         elif path == "/v1/videos/job/content" and self.allowed():
             self.send_file(film(), "video/mp4")
         elif self.path.startswith("/v1/models") and self.allowed():
@@ -547,7 +554,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.allowed():
                 time.sleep(DELAY)
                 ORDERS.append(("transcriptions", len(raw)))
-                self.send_json(200, {"text": "сделай подпись короче and add a call to action"})
+                self.send_json(200, {"text": "сделай подпись короче and add a call to action", "usage": {"cost": 0.003}})
             return
         body = json.loads(raw)
         if self.path.startswith("/v27.0/"):
@@ -578,7 +585,7 @@ class Handler(BaseHTTPRequestHandler):
                 picture = recolor(base64.b64decode(references[0]["image_url"]["url"].split(",", 1)[1]))
             else:
                 picture = open(os.path.join(PHOTOS, photos()[0]), "rb").read()
-            self.send_json(200, {"data": [{"b64_json": base64.b64encode(picture).decode()}]})
+            self.send_json(200, {"data": [{"b64_json": base64.b64encode(picture).decode()}], "usage": {"cost": 0.07}})
             return
         if self.path == "/v1/videos":
             ORDERS.append(("videos", body["model"]))
@@ -595,7 +602,7 @@ class Handler(BaseHTTPRequestHandler):
                 {"type": "url_citation", "url_citation": {"url": url, "title": "Петля", "start_index": 0, "end_index": 1}}
                 for url in (SITE + "/reviews", SITE)]
             self.send_json(200, {"choices": [{"message": {"role": "assistant", "content": found, "annotations": links}}],
-                                 "usage": {"server_tool_use_details": {"web_search_requests": 1}}})
+                                 "usage": {"server_tool_use_details": {"web_search_requests": 1}, "cost": 0.02}})
             return
         if LOG:
             with open(LOG, "a") as log:
@@ -631,6 +638,7 @@ class Handler(BaseHTTPRequestHandler):
             deltas.append({"tool_calls": [{"index": i, "function": {"arguments": raw[30:]}}]})
         chunks = [{"choices": [{"delta": delta}]} for delta in deltas]
         chunks.append({"choices": [{"delta": {}, "finish_reason": "tool_calls" if calls else "stop"}]})
+        chunks.append({"choices": [], "usage": {"cost": 0.1 if is_music else 0.011}})
         for chunk in chunks:
             self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
         self.wfile.write(b"data: [DONE]\n\n")

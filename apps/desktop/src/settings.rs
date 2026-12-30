@@ -6,6 +6,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{Root, TitleBar};
 use lasysmm_core::llm::{self, ModelInfo};
+use lasysmm_core::memory::{Field, Hold};
 use lasysmm_core::release::{Server, key_name, waits_on_server};
 use lasysmm_core::settings::{ImageKind, Model, Search, Service, Settings, Theme, openrouter, service_url};
 use lasysmm_core::{RUNTIME, keys};
@@ -15,11 +16,19 @@ use crate::hub::{edit_settings, hub};
 use crate::theme::{self, colors};
 use crate::ui;
 
+mod spend;
 mod welcome;
 
 pub use welcome::Welcomed;
 
 struct Opened(WindowHandle<Root>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Form,
+    Memory,
+    Spend,
+}
 
 impl gpui::Global for Opened {}
 
@@ -171,7 +180,8 @@ pub struct SettingsView {
     has_models_step: bool,
     has_key_form: bool,
     signing: Option<welcome::Signing>,
-    is_memory: bool,
+    page: Page,
+    spend: spend::View,
     adding: Option<Adding>,
     known: Vec<Known>,
     /// Сервис, про который спросили «Убрать?»: вместе с ним стирается ключ.
@@ -183,6 +193,8 @@ pub struct SettingsView {
     server_key: Entity<InputState>,
     server_state: Option<Result<(), String>>,
     memory: Entity<TextareaState>,
+    /// Пока курсор в поле общей памяти.
+    memory_hold: Option<Hold>,
     error: Option<String>,
     focus: FocusHandle,
     _listen: Vec<Subscription>,
@@ -227,6 +239,13 @@ impl SettingsView {
                 }
             }),
             cx.subscribe(&memory, |view, memory, event, cx| {
+                // Пока курсор в поле, память из разговоров ждёт: запись из поля затёрла бы её.
+                match event {
+                    InputEvent::Focus => view.memory_hold = Some(hub(cx).agents.hold(Field::Shared)),
+                    InputEvent::Blur => view.memory_hold = None,
+                    InputEvent::Change => hub(cx).agents.watch().typed(),
+                    _ => {}
+                }
                 if matches!(event, InputEvent::Change) {
                     let text = memory.read(cx).value().to_string();
                     if let Err(error) = hub(cx).store.save_shared(&text) {
@@ -237,6 +256,10 @@ impl SettingsView {
             cx.observe_window_activation(window, |view, window, cx| {
                 if window.is_window_active() {
                     view.reread_memory(window, cx);
+                    // Окно могли оставить на ночь: «Сегодня» уже другое.
+                    if view.page == Page::Spend {
+                        view.refresh_spend(cx);
+                    }
                 }
             }),
             cx.observe_window_appearance(window, |_, window, cx| {
@@ -253,7 +276,12 @@ impl SettingsView {
         let mut changes = hub(cx).store.watch();
         cx.spawn_in(window, async move |view, cx| {
             while changes.changed().await.is_ok() {
-                let synced = view.update_in(cx, |view: &mut Self, window, cx| view.reread_memory(window, cx));
+                let synced = view.update_in(cx, |view: &mut Self, window, cx| {
+                    view.reread_memory(window, cx);
+                    if view.page == Page::Spend {
+                        view.refresh_spend(cx);
+                    }
+                });
                 if synced.is_err() {
                     return;
                 }
@@ -266,7 +294,8 @@ impl SettingsView {
             has_models_step: false,
             has_key_form: false,
             signing: None,
-            is_memory: false,
+            page: Page::Form,
+            spend: spend::View::now(),
             adding: None,
             known: Vec::new(),
             removing: None,
@@ -277,6 +306,7 @@ impl SettingsView {
             server_key,
             server_state: None,
             memory,
+            memory_hold: None,
             error: None,
             focus: cx.focus_handle(),
             _listen: listen,
@@ -782,6 +812,44 @@ impl SettingsView {
         div().text_size(px(13.0)).text_color(colors(cx).dim).child(note)
     }
 
+    fn memory_switch(&self, cx: &mut Context<Self>) -> Div {
+        let forgets = hub(cx).settings.forgets;
+        let choice = |value: bool, label: &'static str, cx: &mut Context<Self>| {
+            ui::segment(label, label, forgets == value, cx).h(px(30.0)).on_click(cx.listener(
+                move |_, _, _, cx| {
+                    // Не отметилось — память остаётся выключенной: иначе разберётся сказанное без неё.
+                    if forgets
+                        && !value
+                        && let Err(error) = hub(cx).agents.skip_said()
+                    {
+                        tracing::warn!(error = format!("{error:#}"), "чаты не отметились");
+                        return;
+                    }
+                    edit_settings(cx, |settings| settings.forgets = value);
+                    hub(cx).agents.watch().turn(value);
+                    cx.notify();
+                },
+            ))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().child("Запоминать из разговоров"))
+                    .child(ui::segments(cx).child(choice(false, "Да", cx)).child(choice(true, "Нет", cx))),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(colors(cx).dim)
+                    .child("Делает платные запросы к модели агента."),
+            )
+    }
+
     fn publishing(&self, cx: &mut Context<Self>) -> Div {
         let c = colors(cx);
         let publishes = hub(cx).settings.publishes;
@@ -889,6 +957,8 @@ impl SettingsView {
             )
             .child(part("Публикация"))
             .child(self.publishing(cx))
+            .child(part("Память"))
+            .child(self.memory_switch(cx))
             .child(part("Тема"))
             .child(
                 ui::segments(cx)
@@ -976,19 +1046,31 @@ impl Render for SettingsView {
             return self.welcome_page(step, cx);
         }
         let c = colors(cx);
-        let tab = |is_memory: bool, label: &'static str, cx: &mut Context<Self>| {
-            ui::segment(label, label, self.is_memory == is_memory, cx).on_click(cx.listener(
-                move |view, _, _, cx| {
-                    view.is_memory = is_memory;
-                    cx.notify();
-                },
-            ))
+        let tab = |page: Page, label: &'static str, cx: &mut Context<Self>| {
+            ui::segment(label, label, self.page == page, cx).on_click(cx.listener(move |view, _, _, cx| {
+                view.page = page;
+                view.memory_hold = None;
+                if page == Page::Spend {
+                    view.refresh_spend(cx);
+                }
+                cx.notify();
+            }))
         };
         let tabs = ui::segments(cx)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(tab(false, "Настройки", cx))
-            .child(tab(true, "Общая память", cx));
-        let body: AnyElement = if self.is_memory {
+            .child(tab(Page::Form, "Настройки", cx))
+            .child(tab(Page::Memory, "Общая память", cx))
+            .child(tab(Page::Spend, "Расходы", cx));
+        let body: AnyElement = if self.page == Page::Spend {
+            div()
+                .id("spend")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(28.0))
+                .child(self.spend_page(cx))
+                .into_any_element()
+        } else if self.page == Page::Memory {
             div()
                 .flex_1()
                 .min_h_0()

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     AnimationExt, AnyElement, App, Axis, Bounds, Context, Div, DragMoveEvent, Entity, ExternalPaths,
     FocusHandle, FontWeight, Hsla, MouseButton, Pixels, ScrollHandle, SpringAnimation, SpringConfig,
-    Subscription, Task, TitlebarOptions, Window, actions, div, point, prelude::*, px,
+    Subscription, Task, TitlebarOptions, Window, actions, deferred, div, point, prelude::*, px,
 };
 use gpui_component::input::{InputEvent, RopeExt, TextareaState};
 use gpui_component::resizable::{HandleEdge, resize_handle};
@@ -17,6 +17,7 @@ use lasysmm_core::agent::{
 };
 use lasysmm_core::library::{kind, make_poster};
 use lasysmm_core::model::{Asked, Chat, ChatKind, Client, Draft, Mark, Message, Version};
+use lasysmm_core::spend::{self, Entry, Kind};
 use lasysmm_core::store::Store;
 use lasysmm_core::{media, render, search};
 
@@ -89,6 +90,8 @@ pub enum Menu {
     Time,
     /// Модели чата, открытая вкладка.
     Models(Use),
+    /// Разбор расходов чата.
+    Price,
 }
 
 /// Край панели, который тянут мышью.
@@ -124,6 +127,8 @@ pub struct Workspace {
     pub chats: Vec<Chat>,
     pub client: Option<Client>,
     pub versions: Vec<Version>,
+    /// Платные запросы открытого чата.
+    spent: Vec<Entry>,
     /// Сообщение, с которого начнётся новый клиент.
     fresh: Draft,
     pub composer: Entity<TextareaState>,
@@ -133,7 +138,7 @@ pub struct Workspace {
     pub open_groups: HashSet<String>,
     pub scroll: ScrollHandle,
     /// Чат, вопрос о заказе на экране и с какого времени он виден: в базе уже может стоять новый.
-    pub painted: RefCell<Option<(i64, Asked, Option<Instant>)>>,
+    pub painted: Rc<RefCell<Option<(i64, Asked, Option<Instant>)>>>,
     pub picture: Rc<Cell<Bounds<Pixels>>>,
     pub player: Option<Entity<PlayerView>>,
     pub track: Option<Track>,
@@ -206,6 +211,7 @@ impl Workspace {
             cx.subscribe_in(&composer, window, |view, _, event, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => view.send(window, cx),
                 InputEvent::Blur => view.keep_text(cx),
+                InputEvent::Change => hub(cx).agents.watch().typed(),
                 _ => {}
             }),
             cx.observe_window_appearance(window, |_, window, cx| {
@@ -223,6 +229,10 @@ impl Workspace {
                     crate::release::sync(cx);
                 } else {
                     view.keep_text(cx);
+                    // Другое окно могло закрыть чат: вопрос увидят, когда вернутся.
+                    if let Some((_, _, since)) = &mut *view.painted.borrow_mut() {
+                        *since = None;
+                    }
                 }
             }),
             cx.on_app_quit(|view, cx| {
@@ -287,6 +297,7 @@ impl Workspace {
             chats: Vec::new(),
             client: None,
             versions: Vec::new(),
+            spent: Vec::new(),
             fresh: Draft::default(),
             composer,
             menu: None,
@@ -294,7 +305,7 @@ impl Workspace {
             open_steps: HashSet::new(),
             open_groups: HashSet::new(),
             scroll: ScrollHandle::new(),
-            painted: RefCell::default(),
+            painted: Rc::default(),
             picture: Rc::default(),
             player: None,
             track: None,
@@ -374,6 +385,8 @@ impl Workspace {
             Place::Chat(id) => hub.store.versions(id).unwrap_or_default(),
             _ => Vec::new(),
         };
+        let tag = self.chat().map(|chat| chat.tag.as_str()).filter(|tag| !tag.is_empty());
+        self.spent = tag.and_then(|tag| hub.store.spent_on(tag).ok()).unwrap_or_default();
         if self.place == Place::Library {
             self.refresh_library(cx);
         }
@@ -631,11 +644,6 @@ impl Workspace {
         }
     }
 
-    /// Последняя строка чата видна целиком: под ней 20 точек отступа.
-    fn sees_end(&self) -> bool {
-        self.scroll.max_offset().y + self.scroll.offset().y < px(20.0)
-    }
-
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Поля сообщения здесь не видно: сочетание клавиш отправило бы забытый черновик.
         if matches!(self.place, Place::Library | Place::ClientSettings) {
@@ -646,9 +654,11 @@ impl Workspace {
         }
         // «Да», набранное до вопроса, могло уйти, едва он появился: так быстро его не прочитать.
         let is_long = |since: Instant| since.elapsed() > Duration::from_millis(500);
-        let painted = self.painted.borrow().clone().filter(|(id, _, since)| {
-            self.place == Place::Chat(*id) && self.sees_end() && since.is_some_and(is_long)
-        });
+        let painted = self
+            .painted
+            .borrow()
+            .clone()
+            .filter(|(id, _, since)| self.place == Place::Chat(*id) && since.is_some_and(is_long));
         self.notice = None;
         // Агент взял бы кадр без последней правки.
         if !self.settle_hand(cx) {
@@ -810,7 +820,7 @@ impl Workspace {
             }
             let text = format!("Берём приём «{trick}»");
             let said = Message::User { text, marks: Vec::new(), version: None, files: Vec::new() };
-            if let Err(error) = hub.agents.send(id, said, None, &hub.settings) {
+            if let Err(error) = hub.agents.send_auto(id, said, &hub.settings) {
                 self.notice = Some(error.to_string());
             }
         }
@@ -860,7 +870,17 @@ impl Workspace {
         let text = if is_empty { title } else { format!("{typed} {title}") };
         self.composer.update(cx, |input, cx| input.set_value(text, window, cx));
         if is_empty {
+            let title = self.composer.read(cx).value().trim().to_string();
             self.send(window, cx);
+            // Тему придумала модель: это не слова человека.
+            if let Place::Chat(id) = self.place {
+                let _ = hub(cx).store.edit_chat(id, |chat| {
+                    let is_topic =
+                        |message: &&Message| matches!(message, Message::User { text, .. } if *text == title);
+                    let sent = chat.messages.iter().rev().find(is_topic).cloned();
+                    chat.auto.extend(sent);
+                });
+            }
         } else {
             self.keep_text(cx);
         }
@@ -1222,13 +1242,17 @@ impl Workspace {
                 .child(
                     div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(client.name.clone()),
                 )
-                .child(div().flex_1().min_w_0().truncate().text_color(c.dim).child(title))
+                .child(div().min_w_0().truncate().text_color(c.dim).child(title))
+                .children(self.price(false, cx))
         });
         let is_adding = self.tab == Tab::Work && self.place == Place::NewClient && !self.clients.is_empty();
         let leave = is_adding.then(|| {
             div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(back(cx))
         });
-        let settings = (!is_split && self.welcome.is_none()).then(|| {
+        // У чата без поста шапки слева нет: цена встаёт справа, у настроек.
+        let is_bare = self.tab == Tab::Work && !is_split;
+        let price = is_bare.then(|| self.price(true, cx)).flatten();
+        let settings = self.welcome.is_none().then(|| {
             div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
                 ui::icon_button("settings", "settings", "Настройки", cx)
                     .on_click(|_, _, cx| crate::settings::open(cx)),
@@ -1251,7 +1275,20 @@ impl Workspace {
                             window.remove_window();
                         }
                     }))
-                    .child(div().min_w_0().flex().children(head).children(leave).children(settings)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .pr(px(12.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children(head)
+                            .children(leave)
+                            .child(div().flex_1())
+                            .children(price)
+                            .children(settings),
+                    ),
             )
             .child(
                 div()
@@ -1265,6 +1302,77 @@ impl Workspace {
                     .justify_center()
                     .children(self.welcome.is_none().then_some(tabs)),
             )
+    }
+
+    /// Сколько стоил открытый чат; по нажатию — из чего сложилось.
+    fn price(&self, is_right: bool, cx: &mut Context<Self>) -> Option<Div> {
+        let (total, kinds) = spend::by_kind(&self.spent);
+        if total.count == 0 || self.chat().is_none() {
+            return None;
+        }
+        let c = colors(cx);
+        let is_open = self.menu == Some(Menu::Price);
+        let chip = ui::quiet("price", total.money(), cx)
+            .h(px(26.0))
+            .px(px(8.0))
+            .font_weight(FontWeight::NORMAL)
+            .text_color(c.dim)
+            .when(is_open, |chip| chip.bg(c.hover))
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.menu = (view.menu != Some(Menu::Price)).then_some(Menu::Price);
+                cx.notify();
+            }));
+        let row = |name: &'static str, note: String, money: String| {
+            div()
+                .px(px(10.0))
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(name)
+                .child(div().flex_1().text_color(c.dim).child(note))
+                .child(money)
+        };
+        let list = is_open.then(|| {
+            let rows = kinds.into_iter().map(|(kind, sum)| {
+                // Штуки важны там, где платят за каждую.
+                let is_counted = matches!(kind, Kind::Images | Kind::Video | Kind::Music);
+                let note = if is_counted { spend::requests(sum.count) } else { String::new() };
+                row(kind.title(), note, sum.money())
+            });
+            let menu = ui::menu(cx)
+                .absolute()
+                .top(px(34.0))
+                .w(px(280.0))
+                .when(is_right, |menu| menu.right_0())
+                .when(!is_right, |menu| menu.left_0())
+                .text_size(px(13.0))
+                .font_weight(FontWeight::NORMAL)
+                .children(rows)
+                .child(
+                    row("Весь чат", String::new(), total.money())
+                        .border_t_1()
+                        .border_color(c.line)
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .when(total.unknown > 0, |menu| {
+                    let left = format!("Без цены: {}", spend::requests(total.unknown));
+                    menu.child(div().px(px(10.0)).py(px(4.0)).text_color(c.dim).child(left))
+                })
+                .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                    view.menu = None;
+                    cx.notify();
+                }));
+            deferred(menu).with_priority(1)
+        });
+        Some(
+            div()
+                .relative()
+                .flex_none()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(chip)
+                .children(list),
+        )
     }
 
     pub fn is_split(&self) -> bool {
@@ -1432,12 +1540,10 @@ impl Render for Workspace {
         self.composer_shown.set(false);
         let before = self.painted.take();
         let body = self.body(window, cx);
-        let sees_end = self.sees_end();
-        if let Some((id, asked, since)) = self.painted.get_mut()
-            && sees_end
+        if let (Some((id, asked, since)), Some(before)) = (&mut *self.painted.borrow_mut(), before)
+            && (*id, &*asked) == (before.0, &before.1)
         {
-            let same = before.filter(|before| (before.0, &before.1) == (*id, &*asked));
-            *since = same.and_then(|before| before.2).or_else(|| Some(Instant::now()));
+            *since = before.2;
         }
         self.watch_voice(window, cx);
         div()

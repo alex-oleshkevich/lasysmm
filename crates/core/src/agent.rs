@@ -18,12 +18,14 @@ use tokio::time::sleep;
 
 use crate::RUNTIME;
 use crate::llm::{Call, Llm, LlmError, Reply, audio_part, image_part};
+use crate::memory::{SECTION, Watch};
 use crate::model::{
     Asked, Chat, ChatKind, Client, Clip, Draft, Fix, Format, Idea, Line, Mark, Message, Part, Reference,
     Scene, Status, Topic, Version,
 };
 use crate::release::Server;
 use crate::settings::{ImageKind, Settings};
+use crate::spend::Meter;
 use crate::store::{Store, write_whole};
 use crate::{about, dates, hand, library, media, prompt, render, search, skills, texts};
 
@@ -119,6 +121,7 @@ pub struct Agents {
     preparing: Mutex<HashSet<i64>>,
     /// Настройки последнего запуска: пока агент работал, их могли поменять.
     settings: Mutex<Settings>,
+    watch: Watch,
     /// Имя клиента и что поменялось в документе о нём.
     on_update: fn(&str, &str),
 }
@@ -131,8 +134,23 @@ impl Agents {
             runs: Mutex::default(),
             preparing: Mutex::default(),
             settings: Mutex::default(),
+            watch: Watch::default(),
             on_update,
         })
+    }
+
+    pub fn watch(&self) -> &Watch {
+        &self.watch
+    }
+
+    pub(crate) fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    /// То же, что `send`, но слова написало приложение: в память они не идут.
+    pub fn send_auto(self: &Arc<Self>, chat_id: i64, message: Message, settings: &Settings) -> Result<()> {
+        self.store.edit_chat(chat_id, |chat| chat.auto.push(message.clone()))?;
+        self.send(chat_id, message, None, settings)
     }
 
     fn running(&self) -> MutexGuard<'_, HashMap<i64, Running>> {
@@ -160,6 +178,7 @@ impl Agents {
                 let mut letters = title.chars();
                 chat.title = letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
             }
+            chat.stamp();
             if let Message::User { text, marks, files, .. } = &message
                 && (text, marks, files)
                     == (&chat.draft.text.trim().to_owned(), &chat.draft.marks, &chat.draft.files)
@@ -288,7 +307,7 @@ impl Agents {
     }
 }
 
-async fn topics(store: &Store, settings: &Settings, client: Client) -> Result<Vec<Topic>> {
+async fn topics(store: &Arc<Store>, settings: &Settings, client: Client) -> Result<Vec<Topic>> {
     #[derive(Deserialize)]
     struct Asked {
         topics: Vec<Topic>,
@@ -298,7 +317,8 @@ async fn topics(store: &Store, settings: &Settings, client: Client) -> Result<Ve
         query: String,
     }
 
-    let llm = Llm::of(settings.agent.as_ref())?;
+    let meter = Meter::client(store, Some(client.id));
+    let llm = Llm::of(settings.agent.as_ref(), &meter)?;
     let now = Local::now();
     let posts: Vec<String> = store
         .chats()?
@@ -337,7 +357,7 @@ async fn topics(store: &Store, settings: &Settings, client: Client) -> Result<Ve
         messages.push(assistant(&reply.text, &reply.calls));
         for call in &reply.calls {
             let found = match arguments::<Query>(call) {
-                Ok(asked) => search::find(settings, &asked.query).await.map(|found| found.text),
+                Ok(asked) => search::find(settings, &asked.query, &meter).await.map(|found| found.text),
                 Err(error) => Err(error),
             };
             let content = found.unwrap_or_else(|error| format!("Не вышло: {error}"));
@@ -739,6 +759,11 @@ impl Work {
         let asking = media::lock(&self.asking).take();
         let is_question = asking.is_some();
         let done = self.store.edit_chat(self.chat_id, |chat| {
+            // Сколько переставляемых после ответа сообщений память уже прошла: по каждой из двух границ.
+            let (bounds, mut passed) = ([chat.noted, chat.noting], [0, 0]);
+            if chat.said_at != 0 {
+                chat.said_at = Local::now().timestamp();
+            }
             chat.busy = false;
             let mut late: Vec<Message> = Vec::new();
             if is_answer {
@@ -754,10 +779,16 @@ impl Work {
                     chat.answered =
                         answered.filter(|message| matches!(message, Message::User { .. })).count();
                 }
+                let mut at = 0;
                 (late, chat.messages) = std::mem::take(&mut chat.messages).into_iter().partition(|message| {
                     let is_own = is_from_person(message);
                     seen += usize::from(is_own);
-                    is_own && seen > read
+                    let is_late = is_own && seen > read;
+                    for (passed, bound) in passed.iter_mut().zip(bounds) {
+                        *passed += usize::from(is_late && at < bound);
+                    }
+                    at += 1;
+                    is_late
                 });
             }
             // На одну правку текста агент сам не отвечает: это платный запрос.
@@ -793,7 +824,14 @@ impl Work {
                         });
                 }
             }
+            let late_at = chat.messages.len();
             chat.messages.extend(late);
+            // Пропущенное памятью переехало дальше: граница переезжает за ним.
+            for (bound, passed) in [&mut chat.noted, &mut chat.noting].into_iter().zip(passed) {
+                if passed > 0 {
+                    *bound = late_at + passed;
+                }
+            }
             (chat.kind, has_late)
         });
         self.agents.tell_updated(self.chat_id, &updated.unwrap_or_default());
@@ -801,8 +839,12 @@ impl Work {
         (is_answer && kind == ChatKind::About, has_late)
     }
 
+    fn meter(&self) -> Meter {
+        Meter::chat(&self.store, self.chat_id)
+    }
+
     async fn talk(&self) -> Result<String, Outcome> {
-        let llm = Llm::of(self.settings.agent.as_ref())?;
+        let llm = Llm::of(self.settings.agent.as_ref(), &self.meter())?;
         let chat = self.store.chat(self.chat_id)?;
         let client = self.store.client(chat.client_id)?;
         self.store.check_client_dir(client.id)?;
@@ -1198,11 +1240,13 @@ impl Work {
             let slides = current.scene.slides.len() as u32;
             let length = current.scene.duration_ms();
             // После правки руками агент видит все кадры, а не только отмеченные.
+            let is_answer =
+                |message: &Message| matches!(message, Message::Agent { text } if text != texts::NOT_ORDERED);
             let is_hand_edited = chat
                 .messages
                 .iter()
                 .rev()
-                .take_while(|message| !matches!(message, Message::Agent { .. }))
+                .take_while(|message| !is_answer(message))
                 .any(|message| matches!(message, Message::Version { by_hand: true, .. }));
             let (frames, shown) = spawn_blocking(move || {
                 if is_video {
@@ -1356,7 +1400,7 @@ impl Work {
                     )
                     .into());
                 }
-                Ok(Done::Found(search::find(&self.settings, &query).await?))
+                Ok(Done::Found(search::find(&self.settings, &query, &self.meter()).await?))
             }
             "listen" => self.listen(arguments(call)?).await,
             "compose" => self.compose(call, arguments(call)?).await,
@@ -1464,7 +1508,7 @@ impl Work {
                 Ok(Done::Text("Записал.".into()))
             }
             "remember" => {
-                let Remember { text, for_all, section } = arguments(call)?;
+                let Remember { text, for_all } = arguments(call)?;
                 if self.is_refused(is_told_to_forget)? {
                     return Err(anyhow!("человек просил не запоминать: никуда это не пиши").into());
                 }
@@ -1488,14 +1532,24 @@ impl Work {
                         .into());
                     }
                     self.check_addresses(&text)?;
-                    let shared = self.store.shared();
                     let rule = text.trim().trim_start_matches("- ");
-                    self.store.save_shared(format!("{}\n- {rule}\n", shared.trim_end()).trim_start())?;
+                    self.store.edit_shared(|shared| {
+                        format!("{}\n- {rule}\n", shared.trim_end()).trim_start().to_owned()
+                    })?;
                 } else {
-                    let section = section.filter(|name| !name.trim().is_empty());
-                    let section = section.as_deref().unwrap_or("Как говорит");
-                    self.edit_section(section, |about| about::remember(about, section, &text))?;
+                    self.edit_about(SECTION, |about| Ok(about::remember(about, SECTION, &text)))?;
                 }
+                // Просьбу уже выполнили: разбор разговора не вернёт запись, которую человек потом сотрёт.
+                // Просит то сообщение, что модель видела: дописанное после него разбирается как обычно.
+                let (read, _) = *media::lock(&self.seen);
+                self.store.edit_chat(self.chat_id, |chat| {
+                    let asked = from_person(chat)
+                        .take(read)
+                        .filter(|message| matches!(message, Message::User { .. }))
+                        .last()
+                        .cloned();
+                    chat.auto.extend(asked);
+                })?;
                 Ok(Done::Text("Запомнил.".into()))
             }
             name => Err(anyhow!("инструмента {name} нет").into()),
@@ -1533,9 +1587,9 @@ impl Work {
 
     /// Деньги уже потрачены: файл не потеряется, даже если приложение сейчас закроют.
     /// Тот же заказ после обрыва второй раз не оплачиваем.
-    fn made_before(&self, kind: &str, order: &str) -> Result<Option<String>> {
+    fn made_before(&self, kind: &str, is_same: impl Fn(&str) -> bool) -> Result<Option<String>> {
         let chat = self.store.chat(self.chat_id)?;
-        let name = find_made(&chat.made, kind, order);
+        let name = find_made(&chat.made, kind, is_same);
         Ok(name.filter(|name| self.store.file(chat.client_id, name).is_ok_and(|path| path.is_file())))
     }
 
@@ -1690,6 +1744,13 @@ impl Work {
 
     fn write_about(&self, asked: WriteAbout) -> Result<Done, Failed> {
         self.check_may_write()?;
+        // Память дописывают remember и наблюдатель, а переписывает about только по просьбе забыть.
+        let is_memory = asked.section.trim().to_lowercase() == SECTION.to_lowercase();
+        let asks =
+            ["забудь", "забыть", "удали", "убери", "сотри", "вычеркни", "не помни", "исправь", "поправь"];
+        if is_memory && !self.asked_for(&asks)? {
+            return Err(anyhow!("раздел «{SECTION}» не переписывай: чтобы запомнить, есть remember").into());
+        }
         let is_changed = self
             .edit_section(&asked.section, |about| about::set_section(about, &asked.section, &asked.text))?;
         Ok(Done::Text(if is_changed { "Записал." } else { "Там уже так и написано." }.into()))
@@ -1729,7 +1790,7 @@ impl Work {
         })
         .await
         .map_err(anyhow::Error::from)??;
-        let llm = Llm::of(self.settings.agent.as_ref())?;
+        let llm = Llm::of(self.settings.agent.as_ref(), &self.meter())?;
         let asked = json!({ "role": "user", "content": [
             { "type": "text", "text": prompt::LISTEN },
             audio_part(&wav),
@@ -1750,7 +1811,7 @@ impl Work {
     }
 
     async fn compose(&self, call: &Call, asked: Compose) -> Result<Done, Failed> {
-        let llm = match Llm::of(self.settings.music.as_ref()) {
+        let llm = match Llm::of(self.settings.music.as_ref(), &self.meter()) {
             Err(LlmError::NoModel) => {
                 self.offer("Музыку сочиняет отдельная модель, её можно выбрать.", Fix::Settings);
                 return Err(anyhow!(
@@ -1763,7 +1824,7 @@ impl Work {
         let prompt = format!("{}. Instrumental, steady {} BPM from the first beat.", asked.prompt, asked.bpm);
         let client_id = self.client_id()?;
         let order = format!(", bpm {}: {}", asked.bpm, asked.prompt);
-        let ready = self.made_before("музыка", &order)?;
+        let ready = self.made_before("музыка", |made| made == order)?;
         let is_ready = ready.is_some();
         let name = match ready {
             Some(name) => name,
@@ -1796,7 +1857,7 @@ impl Work {
             self.offer("Без поиска референсы не найти.", Fix::Settings);
             return Err(anyhow!("поиск не подключён, настройки человеку уже предложены").into());
         }
-        let pictures = search::pictures(&self.settings, query).await?;
+        let pictures = search::pictures(&self.settings, query, &self.meter()).await?;
         let dir = self.store.references_dir(self.chat_id);
         fs::create_dir_all(&dir).map_err(anyhow::Error::from)?;
         let set = Local::now().timestamp();
@@ -1912,31 +1973,37 @@ impl Work {
             )
             .into());
         }
-        let llm = Llm::of(model).map_err(|error| match error {
+        let llm = Llm::of(model, &self.meter()).map_err(|error| match error {
             LlmError::NoModel => Failed::Tool(anyhow!(
                 "модель для картинок не выбрана: скажи человеку, что её можно выбрать в настройках, и обойдись его снимками, образец вместо картинки не бери"
             )),
             error => Failed::Llm(error),
         })?;
         let client_id = self.store.chat(self.chat_id)?.client_id;
+        let paths: Result<Vec<_>> =
+            asked.references.iter().take(4).map(|name| self.store.file(client_id, name)).collect();
+        let references = spawn_blocking(move || {
+            paths?.iter().map(|path| render::small_jpeg(path, 1536)).collect::<Result<Vec<_>>>()
+        })
+        .await
+        .map_err(anyhow::Error::from)?;
         let aspect = if matches!(asked.format, Format::Story | Format::Reel) { "9:16" } else { "4:5" };
-        let order = format!(", {:?}, {aspect}: {} {:?}", asked.kind, asked.prompt, asked.references);
-        if let Some(name) = self.made_before("картинка", &order)? {
+        let about = format!(": {} {:?}", asked.prompt, asked.references);
+        let head = format!(", {:?}, {aspect}, ", asked.kind);
+        let print = references.as_ref().ok().map(|references| print_of(references));
+        let ready = self.made_before("картинка", |made| {
+            // Без вида, формата и отпечатка картинки записывала прежняя версия приложения.
+            // Исходник мог пропасть: за готовое всё равно второй раз не платят.
+            let rest = made.strip_prefix(&head).and_then(|made| made.strip_suffix(&about));
+            made == about || rest.is_some_and(|was| print.as_ref().is_none_or(|print| print == was))
+        })?;
+        if let Some(name) = ready {
             let seen = self.pictures(client_id, std::slice::from_ref(&name)).await?;
             let ready = Done::Look(format!("Уже готово, файл «{name}»."), seen);
             return Ok(Done::Reused("Взял готовую картинку", Box::new(ready)));
         }
-        let paths = asked
-            .references
-            .iter()
-            .take(4)
-            .map(|name| self.store.file(client_id, name))
-            .collect::<Result<Vec<_>>>()?;
-        let references = spawn_blocking(move || {
-            paths.iter().map(|path| render::small_jpeg(path, 1536)).collect::<Result<Vec<_>>>()
-        })
-        .await
-        .map_err(anyhow::Error::from)??;
+        let references = references?;
+        let order = format!("{head}{}{about}", print_of(&references));
         let question =
             if asked.kind == ImageKind::Edit { texts::EDIT_QUESTION } else { texts::IMAGE_QUESTION };
         let ask = order_of(call, &llm, question, &references);
@@ -1992,7 +2059,7 @@ impl Work {
         let chat = self.store.chat(self.chat_id)?;
         // Начатый заказ знает только тот сервис, что его принял.
         let by = if has_open_order(&chat) { &chat.video_by } else { &self.settings.video };
-        let llm = match Llm::of(by.as_ref()) {
+        let llm = match Llm::of(by.as_ref(), &self.meter()) {
             Err(LlmError::NoModel) => {
                 self.offer("Видео снимает отдельная модель, её можно выбрать.", Fix::Settings);
                 return Err(anyhow!(
@@ -2005,12 +2072,13 @@ impl Work {
         let client_id = self.client_id()?;
         let image = asked.image.as_deref().unwrap_or("нет");
         let order = format!(", seconds {}, image {image}, prompt: {}", asked.seconds, asked.prompt);
-        let ready = self.made_before("видео", &order)?;
+        let ready = self.made_before("видео", |made| made == order)?;
         let is_ready = ready.is_some();
         let name = match ready {
             Some(name) => name,
             None => {
-                let id = match find_made(&self.store.chat(self.chat_id)?.made, ORDERED, &order) {
+                let id = match find_made(&self.store.chat(self.chat_id)?.made, ORDERED, |made| made == order)
+                {
                     Some(id) => id,
                     None => {
                         let made = self.store.chat(self.chat_id)?.made;
@@ -2060,17 +2128,21 @@ impl Work {
     }
 }
 
-fn order_of(call: &Call, llm: &Llm, question: &str, sources: &[Vec<u8>]) -> Asked {
+fn print_of(sources: &[Vec<u8>]) -> String {
     let mut print = Sha256::new();
     for source in sources {
         print.update(Sha256::digest(source));
     }
+    BASE64_URL_SAFE_NO_PAD.encode(print.finalize())
+}
+
+fn order_of(call: &Call, llm: &Llm, question: &str, sources: &[Vec<u8>]) -> Asked {
     Asked {
         question: question.into(),
         tool: call.name.clone(),
         arguments: call.arguments.clone(),
         model: llm.name(),
-        sources: BASE64_URL_SAFE_NO_PAD.encode(print.finalize()),
+        sources: print_of(sources),
         is_agreed: false,
     }
 }
@@ -2079,10 +2151,10 @@ fn has_open_order(chat: &Chat) -> bool {
     chat.made.iter().any(|made| made.starts_with(ORDERED))
 }
 
-fn find_made(made: &[String], kind: &str, order: &str) -> Option<String> {
+fn find_made(made: &[String], kind: &str, is_same: impl Fn(&str) -> bool) -> Option<String> {
     made.iter().find_map(|made| {
         let (name, about) = made.strip_prefix(kind)?.strip_prefix(" «")?.split_once('»')?;
-        (about == order).then(|| name.to_owned())
+        is_same(about).then(|| name.to_owned())
     })
 }
 
@@ -2299,7 +2371,6 @@ struct Remember {
     text: String,
     #[serde(default)]
     for_all: bool,
-    section: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2333,13 +2404,13 @@ struct AskedBuild {
 }
 
 /// Каждое слово с пробелом впереди, поэтому «всем» не находится в «совсем».
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let words = text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty());
     words.fold(String::new(), |all, word| all + " " + word)
 }
 
 /// «Не запоминай» и «запоминать не надо», но не «не забудь записать» и не «не помню».
-fn is_told_to_forget(said: &str) -> bool {
+pub(crate) fn is_told_to_forget(said: &str) -> bool {
     is_told_not_to_write(said) || is_refused(said, &["помнить", "учит", "учес"], &["учитыв"])
 }
 
@@ -2444,6 +2515,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    use crate::spend::{Entry, Kind};
 
     #[test]
     fn a_rule_is_not_remembered_when_the_person_said_so() {
@@ -2788,6 +2860,12 @@ mod tests {
                 assert_eq!(messages[messages.len() - 2], told, "{tool}: {no}");
             }
         }
+        // В расходы попадает заказ, а не вопрос и не отказ.
+        let counted = |agents: &Arc<Agents>| {
+            let is_order = |entry: &&Entry| matches!(entry.kind, Kind::Images | Kind::Music | Kind::Video);
+            agents.store.spent().unwrap().iter().filter(is_order).count()
+        };
+        assert_eq!(counted(&agents), 0);
         // Тот же вопрос словами самой модели согласия не даёт.
         let echo = json!({ "content": texts::IMAGE_QUESTION });
         is(turn(&agents, Some("ещё"), &[echo]).await, texts::IMAGE_QUESTION, "");
@@ -2802,6 +2880,7 @@ mod tests {
         drop(agents);
         agents = open();
         is(turn(&agents, Some("да"), &[wants(&[("make_image", "a")])]).await, "Понял.", "a c");
+        assert_eq!(counted(&agents), 2);
 
         // Ответ потерялся, деньги могли уйти: повтор спрашивает снова.
         let broken = json!({ "choices": [{ "delta": { "audio": { "data": "AAAA" } } }] });
