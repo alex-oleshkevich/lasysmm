@@ -38,12 +38,21 @@ pub struct Kit {
     /// Метка отправки: по ней видно, какой из комплектов дошёл до сервера.
     pub rev: String,
     pub version: u32,
+    /// Метка утверждённой сборки: у коллеги под тем же номером могла быть другая картинка.
+    pub build: String,
     pub caption: String,
     pub comment: String,
     pub account: Account,
     pub at: i64,
     /// Выложит сам человек: в это время придёт напоминание.
     pub is_manual: bool,
+}
+
+impl Kit {
+    /// У поста, утверждённого до появления меток, сверять нечего.
+    pub fn is_of(&self, version: &Version) -> bool {
+        self.build.is_empty() || self.build == version.key
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
