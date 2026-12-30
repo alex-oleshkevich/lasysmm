@@ -601,7 +601,7 @@ impl Workspace {
     pub fn show_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = tab;
         if self.page() != self.page {
-            self.turn(0.0);
+            self.turn(0.0, cx);
         }
         self.menu = None;
         self.notice = None;
