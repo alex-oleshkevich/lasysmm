@@ -24,7 +24,7 @@ use crate::model::{
     Scene, Status, Topic, Version,
 };
 use crate::release::Server;
-use crate::settings::{ImageKind, Settings};
+use crate::settings::{ImageKind, Model, Settings};
 use crate::spend::Meter;
 use crate::store::{Store, write_whole};
 use crate::{about, dates, hand, library, media, prompt, render, search, skills, texts};
@@ -226,6 +226,7 @@ impl Agents {
             agents: self.clone(),
             store: self.store.clone(),
             settings: settings.with(&chosen),
+            common_video: settings.video.clone(),
             chat_id,
             run,
             shown: Mutex::default(),
@@ -664,6 +665,8 @@ struct Work {
     agents: Arc<Agents>,
     store: Arc<Store>,
     settings: Settings,
+    /// Без выбора в чате: по ней ищут заказ прежнего выпуска.
+    common_video: Option<Model>,
     chat_id: i64,
     run: u64,
     /// Карточки этой работы: встают в чат после текста ответа.
@@ -2070,7 +2073,7 @@ impl Work {
         let chat = self.store.chat(self.chat_id)?;
         // Начатый заказ знает только тот сервис, что его принял. Прежний выпуск брал его из общих настроек.
         let by = if has_open_order(&chat) {
-            chat.video_by.or_else(|| media::lock(&self.agents.settings).video.clone())
+            chat.video_by.or_else(|| self.common_video.clone())
         } else {
             self.settings.video.clone()
         };
@@ -2859,7 +2862,7 @@ mod tests {
         let jpeg = render::jpeg(&image::RgbImage::new(8, 8), 90).unwrap();
         agents.store.save_file(client, "а.jpg", &jpeg).unwrap();
         let chat = agents.store.add_chat(client, ChatKind::Post, "").unwrap();
-        let model = Some(crate::settings::Model { service: url, ..Default::default() });
+        let model = Some(Model { service: url, ..Default::default() });
         let settings = Settings {
             agent: model.clone(),
             images: model.clone(),
@@ -2948,7 +2951,7 @@ mod tests {
         // Заказ не приняли: «Повторить» отправляет его по тому же «да», но не другой модели.
         let busy = || vec![(429, "{}".to_owned()); 4];
         let mut other = settings.clone();
-        other.images = Some(crate::settings::Model { id: "другая".into(), ..other.images.unwrap() });
+        other.images = Some(Model { id: "другая".into(), ..other.images.unwrap() });
         for (settings, text, ordered) in
             [(&settings, "Понял.", "e e e e e"), (&other, texts::IMAGE_QUESTION, "e e e e")]
         {
@@ -3033,7 +3036,7 @@ mod tests {
 
         // Видео заказано, а модель в чате сменили: забираем у того, кто взял деньги. Так и с заказом прежнего выпуска.
         let model = settings.video.clone().unwrap();
-        let dear = crate::settings::Model { service: format!("{}/b", model.service), ..model };
+        let dear = Model { service: format!("{}/b", model.service), ..model };
         let mut both = settings.clone();
         both.services.push(crate::settings::Service { url: dear.service.clone(), ..Default::default() });
         for is_old in [false, true] {
