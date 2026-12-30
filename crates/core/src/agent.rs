@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -16,11 +16,12 @@ use tokio::time::sleep;
 use crate::RUNTIME;
 use crate::llm::{Call, Llm, LlmError, Reply, audio_part, image_part};
 use crate::model::{
-    Chat, ChatKind, Client, Fix, Format, Idea, Mark, Message, Reference, Scene, Status, Topic, Version,
+    Chat, ChatKind, Client, Clip, Fix, Format, Idea, Mark, Message, Part, Reference, Scene, Status, Topic,
+    Version,
 };
 use crate::release::Server;
 use crate::settings::{ImageKind, Settings};
-use crate::store::Store;
+use crate::store::{Store, write_whole};
 use crate::{about, dates, media, prompt, reel, render, search, skills, texts};
 
 const MAX_STEPS: usize = 40;
@@ -36,16 +37,47 @@ const LISTED: usize = 300;
 const MAX_READ: usize = 20_000;
 
 /// Новый клиент начинается с одной строки: аккаунт, сайт или пара слов.
-pub fn add_client(store: &Store, words: &str) -> Result<i64> {
+/// Имя и аккаунт клиента из первых слов о нём.
+fn called(words: &str) -> (String, String) {
     let name = words.split([',', '\n']).next().unwrap_or(words).trim();
     // «Уют https://uyut.by»: имя уже сказано, адрес прочтёт агент.
     let name = name.split_once(" http").map_or(name, |(name, _)| name.trim());
     let name = name.split("://").last().unwrap_or(name).trim_start_matches("www.").trim_end_matches('/');
     let handle = name.strip_prefix('@').unwrap_or_default().to_owned();
-    let client = store.add_client(&short(name.trim_start_matches('@')))?;
-    store.edit_client(client.id, |client| client.handle = handle)?;
-    store.save_about(client.id, &about::blank(&client.name))?;
-    Ok(client.id)
+    let name = short(name.trim_start_matches('@'));
+    (if name.is_empty() { "Новый клиент".into() } else { name }, handle)
+}
+
+/// Новый клиент ложится на видное место: `Документы/lasysmm/<имя>`.
+pub fn folder_for(store: &Store, words: &str) -> PathBuf {
+    let documents =
+        dirs::document_dir().unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join("Documents"));
+    store.free_folder(&documents.join("lasysmm"), &called(words).0)
+}
+
+pub fn add_client(store: &Store, words: &str, folder: &Path) -> Result<i64> {
+    let (name, handle) = called(words);
+    fs::create_dir_all(folder).with_context(|| format!("папка {}", folder.display()))?;
+    let id = store.open_folder(folder)?;
+    if store.about(id).trim().is_empty() {
+        store.save_about(id, &about::blank(&name))?;
+    }
+    store.edit_client(id, |client| (client.name, client.handle) = (name, handle))?;
+    Ok(id)
+}
+
+/// Файлы, приложенные до первого сообщения, ждали в своей папке и переезжают к клиенту.
+pub fn hand_over(store: &Store, from: i64, to: i64, files: &[String]) -> Result<Vec<String>> {
+    let names = files.iter().map(|name| {
+        let new = store.import_file(to, &store.file(from, name)?)?;
+        if let Ok(poster) = fs::read(store.poster(from, name)) {
+            write_whole(&store.poster(to, &new), &poster)?;
+        }
+        Ok(new)
+    });
+    let names = names.collect::<Result<_>>()?;
+    store.delete_client(from)?;
+    Ok(names)
 }
 
 /// Возвращает клиента и правду, если о нём ещё ничего не известно.
@@ -144,6 +176,8 @@ impl Agents {
             written: Mutex::default(),
             text_fixes: Mutex::default(),
             read: AtomicUsize::default(),
+            base: Mutex::default(),
+            seen: Mutex::default(),
             has_video: AtomicBool::default(),
         };
         let task = RUNTIME.spawn(async move {
@@ -293,6 +327,39 @@ pub fn answer_proposal(store: &Store, chat_id: i64, message: usize, is_accepted:
     })
 }
 
+fn has_ext(name: &str, known: &[&str]) -> bool {
+    let ext = Path::new(name).extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    known.contains(&ext.as_str())
+}
+
+fn is_picture(name: &str) -> bool {
+    has_ext(name, &["jpg", "jpeg", "png", "webp"])
+}
+
+/// Те же куски в другом порядке — это один заход, а не два. Отрывки одной съёмки считаются разными кусками.
+fn check_pieces<'a>(
+    scenes: impl Iterator<Item = &'a Scene>,
+    material: usize,
+    place: impl Fn(&str) -> PathBuf,
+) -> Result<()> {
+    // У снимка время внутри файла ничего не меняет.
+    let start = |clip: &Clip| if is_picture(&clip.file) { 0 } else { clip.from_ms / 1000 };
+    let sets: Vec<BTreeSet<_>> = scenes
+        .filter(|scene| scene.is_video())
+        .map(|scene| scene.clips.iter().map(|clip| (place(&clip.file), start(clip))).collect())
+        .collect();
+    let clips = sets.iter().flatten();
+    let has_choice = material > 1
+        || clips.clone().any(|(file, _)| !is_picture(&file.to_string_lossy()))
+        || clips.clone().collect::<BTreeSet<_>>().len() > 1;
+    if has_choice && (1..sets.len()).any(|i| sets[..i].contains(&sets[i])) {
+        bail!(
+            "в двух заходах одни и те же куски, порядок не в счёт. Возьми разные снимки или другие отрывки съёмки, а если материала мало, пусть заход будет из одного снимка"
+        );
+    }
+    Ok(())
+}
+
 fn rewritten(chat: &mut Chat, nth: usize) -> Option<&mut Message> {
     chat.messages.iter_mut().filter(|message| matches!(message, Message::Rewritten { .. })).nth(nth)
 }
@@ -411,6 +478,52 @@ fn users(chat: &Chat) -> impl Iterator<Item = &Message> {
     chat.messages.iter().filter(|message| matches!(message, Message::User { .. }))
 }
 
+fn is_from_person(message: &Message) -> bool {
+    matches!(message, Message::User { .. } | Message::Edited { .. })
+}
+
+fn from_person(chat: &Chat) -> impl Iterator<Item = &Message> {
+    chat.messages.iter().filter(|message| is_from_person(message))
+}
+
+fn edited(part: Part, version: Option<u32>, was: &str, now: &str) -> Value {
+    let of = version.map(|n| format!(", версия {n}")).unwrap_or_default();
+    let said = format!("{}{of} — моя правка, без тебя.\nБыло: {was}\nСтало: {now}", part.title());
+    json!({ "role": "user", "content": said })
+}
+
+/// Версия, с которой агент работает, пока человек не показал другую.
+fn base(chat: &Chat) -> Option<u32> {
+    let last = chat.messages.iter().rev().find_map(|message| match message {
+        Message::User { version, .. } => Some(version.or(chat.version)),
+        Message::Version { n, .. } => Some(Some(*n)),
+        _ => None,
+    });
+    last.unwrap_or(chat.version)
+}
+
+/// Версия готова, но слова, которые человек поправил во время сборки, остаются его.
+/// Правка другой версии остаётся в ней: `base` — та, из которой собрана эта.
+fn set_texts(chat: &mut Chat, (seen, base): (usize, Option<u32>), caption: String, comment: String) -> bool {
+    let mut kept = [None, None];
+    for message in from_person(chat).skip(seen) {
+        if let Message::Edited { part, version, now, .. } = message
+            && *version == base
+        {
+            kept[usize::from(*part == Part::Comment)] = Some(now.clone());
+        }
+    }
+    (chat.caption, chat.comment) = (caption, comment);
+    let is_kept = kept != [None, None];
+    for (part, now) in [Part::Caption, Part::Comment].into_iter().zip(kept) {
+        if let Some(now) = now {
+            // Запись о новой версии: по ней агент узнает эти слова, а следующая сборка их сохранит.
+            chat.rewrite(part, now);
+        }
+    }
+    is_kept
+}
+
 fn has_refusal(chat: &Chat, is_refusal: fn(&str) -> bool) -> bool {
     users(chat).skip(chat.answered).any(|message| {
         let Message::User { text, marks, .. } = message else { return false };
@@ -447,6 +560,9 @@ struct Work {
     text_fixes: Mutex<u32>,
     /// Сколько сообщений человека модель уже видела.
     read: AtomicUsize,
+    base: Mutex<Option<u32>>,
+    /// Сколько она видела и с какой версией работала, когда просила нынешние инструменты.
+    seen: Mutex<(usize, Option<u32>)>,
     has_video: AtomicBool,
 }
 
@@ -515,14 +631,16 @@ impl Work {
                 // Незабранное видео уже оплачено: ответ невпопад не должен его потерять.
                 chat.made.retain(|made| made.starts_with(ORDERED));
                 let (read, mut seen) = (self.read.load(Ordering::Relaxed), 0);
-                chat.answered = read;
+                let answered = from_person(chat).take(read);
+                chat.answered = answered.filter(|message| matches!(message, Message::User { .. })).count();
                 (late, chat.messages) = std::mem::take(&mut chat.messages).into_iter().partition(|message| {
-                    let is_user = matches!(message, Message::User { .. });
-                    seen += usize::from(is_user);
-                    is_user && seen > read
+                    let is_own = is_from_person(message);
+                    seen += usize::from(is_own);
+                    is_own && seen > read
                 });
             }
-            let has_late = !late.is_empty();
+            // На одну правку текста агент сам не отвечает: это платный запрос.
+            let has_late = late.iter().any(|message| matches!(message, Message::User { .. }));
             // «Да», написанное до вопроса, не должно встать после него и сойти за согласие.
             if matches!(&outcome, Outcome::Answer(text) if text == texts::VIDEO_QUESTION) {
                 chat.messages.append(&mut late);
@@ -587,7 +705,8 @@ impl Work {
                 format!("Уже готово с прошлого раза, второй раз не заказывай:\n{}", chat.made.join("\n"));
             messages.push(json!({ "role": "user", "content": made }));
         }
-        self.read.store(users(&chat).count(), Ordering::Relaxed);
+        self.read.store(from_person(&chat).count(), Ordering::Relaxed);
+        *media::lock(&self.base) = base(&chat);
         let tools = match chat.kind {
             ChatKind::About => prompt::recon_tools(),
             ChatKind::Post => prompt::post_tools(),
@@ -597,9 +716,12 @@ impl Work {
             let reply = self.ask(&llm, &messages, &tools).await?;
             let text = reply.text.trim().to_owned();
             let before = self.read.load(Ordering::Relaxed);
-            let news = self.news().await?;
+            *media::lock(&self.seen) = (before, *media::lock(&self.base));
+            let (news, is_asked) = self.news().await?;
             if reply.calls.is_empty() {
-                if news.is_empty() {
+                if !is_asked {
+                    // Правка текста подождёт следующего сообщения: ради неё одной модель не зовём.
+                    self.read.store(before, Ordering::Relaxed);
                     return Ok(text);
                 }
                 messages.push(json!({ "role": "assistant", "content": text }));
@@ -727,17 +849,23 @@ impl Work {
         }
     }
 
-    /// Что человек дописал, пока агент работал.
-    async fn news(&self) -> Result<Vec<Value>> {
+    /// Что человек дописал, пока агент работал, и ждёт ли он ответа.
+    async fn news(&self) -> Result<(Vec<Value>, bool)> {
         let chat = self.store.chat(self.chat_id)?;
-        let mut news = Vec::new();
-        let read = self.read.swap(users(&chat).count(), Ordering::Relaxed);
-        for message in users(&chat).skip(read) {
-            if let Message::User { text, marks, version, files } = message {
-                news.push(self.user(&chat, text, marks, *version, files, true).await?);
+        let (mut news, mut is_asked) = (Vec::new(), false);
+        let read = self.read.swap(from_person(&chat).count(), Ordering::Relaxed);
+        for message in from_person(&chat).skip(read) {
+            match message {
+                Message::User { text, marks, version, files } => {
+                    is_asked = true;
+                    *media::lock(&self.base) = version.or(chat.version);
+                    news.push(self.user(&chat, text, marks, *version, files, true).await?);
+                }
+                Message::Edited { part, version, was, now } => news.push(edited(*part, *version, was, now)),
+                _ => {}
             }
         }
-        Ok(news)
+        Ok((news, is_asked))
     }
 
     async fn history(&self, chat: &Chat) -> Result<Vec<Value>> {
@@ -748,6 +876,10 @@ impl Work {
                 Message::User { text, marks, version, files } => {
                     let is_last = Some(i) == last_user;
                     history.push(self.user(chat, text, marks, *version, files, is_last).await?);
+                    continue;
+                }
+                Message::Edited { part, version, was, now } => {
+                    history.push(edited(*part, *version, was, now));
                     continue;
                 }
                 Message::Agent { text } => text.clone(),
@@ -1259,7 +1391,11 @@ impl Work {
         if !hard.is_empty() {
             bail!("исправь подпись: {}", hard.join("; "));
         }
-        let found = texts::problems(caption, comment, &self.store.about(self.client_id()?));
+        let chat = self.store.chat(self.chat_id)?;
+        if chat.caption == caption && chat.comment == comment {
+            return Ok(());
+        }
+        let found = texts::problems(caption, comment, &self.store.about(chat.client_id));
         let mut fixes = self.text_fixes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if found.is_empty() || *fixes == MAX_TEXT_FIXES {
             return Ok(());
@@ -1385,6 +1521,22 @@ impl Work {
         ))
     }
 
+    /// Сколько снимков и видео есть для поста: приложенные к чату, а без них все у клиента.
+    fn material(&self) -> Result<usize> {
+        let chat = self.store.chat(self.chat_id)?;
+        let is_media = |name: &&String| is_picture(name) || has_ext(name, &["mp4", "mov", "m4v", "webm"]);
+        let files = chat.messages.iter().filter_map(|message| match message {
+            Message::User { files, .. } => Some(files),
+            _ => None,
+        });
+        let attached = files.flatten().filter(is_media).collect::<BTreeSet<_>>().len();
+        Ok(if attached > 0 {
+            attached
+        } else {
+            self.store.files(chat.client_id).iter().filter(is_media).count()
+        })
+    }
+
     async fn ideas(&self, asked: AskedIdeas) -> Result<Done, Failed> {
         for idea in &asked.ideas {
             self.check_text(&idea.caption, &idea.comment)?;
@@ -1392,6 +1544,10 @@ impl Work {
         if asked.ideas.len() < 3 {
             return Err(anyhow!("нужно три разных захода").into());
         }
+        let client_id = self.client_id()?;
+        // Модель называет один файл то с папкой files, то без неё.
+        let place = |name: &str| self.store.file(client_id, name).unwrap_or_else(|_| name.into());
+        check_pieces(asked.ideas.iter().map(|idea| &idea.scene), self.material()?, place)?;
         let set = Local::now().timestamp_micros();
         let mut ideas = Vec::new();
         for (i, idea) in asked.ideas.into_iter().take(3).enumerate() {
@@ -1418,12 +1574,14 @@ impl Work {
         // С первой версией у поста появляется папка, и названа она по чату.
         self.rename(&asked.title)?;
         let n = self.store.add_version(self.chat_id, version, &build)?;
-        self.store.edit_chat(self.chat_id, |chat| {
-            chat.caption = asked.caption;
-            chat.comment = asked.comment;
-        })?;
+        *media::lock(&self.base) = Some(n);
+        let seen = *media::lock(&self.seen);
+        let is_kept =
+            self.store.edit_chat(self.chat_id, |chat| set_texts(chat, seen, asked.caption, asked.comment))?;
         self.show(Message::Version { n, note: asked.note });
-        Ok(Done::Text(format!("Версия {n} собрана, человек её видит.")))
+        let kept =
+            if is_kept { " Его правка текста осталась на месте." } else { "" };
+        Ok(Done::Text(format!("Версия {n} собрана, человек её видит.{kept}")))
     }
 
     fn rename(&self, title: &str) -> Result<()> {
@@ -1978,8 +2136,8 @@ mod tests {
     fn neither_text_of_a_section_is_lost_when_it_is_taken_back() {
         let root = std::env::temp_dir().join(format!("lasysmm-section-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let store = Store::open(root.clone()).unwrap();
-        let client = add_client(&store, "Петля").unwrap();
+        let store = Store::open(root.join("data")).unwrap();
+        let client = add_client(&store, "Петля", &root.join("Петля")).unwrap();
         let chat = store.about_chat(client).unwrap();
         let write = |body: &str| {
             store.edit_about(client, |about| Ok(about::set_section(about, "Бизнес", body))).unwrap();
@@ -2031,5 +2189,49 @@ mod tests {
         swap_section(&store, chat, 0).unwrap();
         assert_eq!(read(), "Третье.");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ideas_of_the_same_pieces_are_refused() {
+        let reel = |files: &[&str]| {
+            let clip = |file: &&str| Clip { file: (*file).into(), to_ms: 3000, ..Clip::default() };
+            Scene { clips: files.iter().map(clip).collect(), ..Scene::default() }
+        };
+        fn as_is(name: &str) -> PathBuf {
+            name.into()
+        }
+        let check = |ideas: [&[&str]; 3]| check_pieces(ideas.map(reel).iter(), 1, as_is);
+        assert!(check([&["а", "б", "в"], &["в", "а", "б"], &["б"]]).is_err());
+        assert!(check([&["а"], &["б"], &["а", "б"]]).is_ok());
+        assert!(check([&["а.jpg"], &["а.jpg"], &["а.jpg"]]).is_ok());
+        assert!(check([&["а.mp4"], &["а.mp4"], &["а.mp4"]]).is_err());
+        assert!(check_pieces([reel(&["а"]), reel(&["а"])].iter(), 2, as_is).is_err());
+        for (file, is_new) in [("files/а.jpg", false), ("files/а.mp4", true)] {
+            let mut later = reel(&[file]);
+            later.clips[0].from_ms = 5000;
+            let pair = [reel(&[file]), later];
+            assert_eq!(check_pieces(pair.iter(), 2, as_is).is_ok(), is_new, "{file}");
+        }
+    }
+
+    #[test]
+    fn a_new_version_keeps_the_text_the_person_changed_meanwhile() {
+        let mut chat =
+            Chat { caption: "старая".into(), version: Some(1), busy: true, ..Chat::default() };
+        chat.rewrite(Part::Caption, "прочитанная".into());
+        let seen = (from_person(&chat).count(), Some(1));
+        assert!(!set_texts(&mut chat, seen, "агента".into(), "от агента".into()));
+        assert_eq!(chat.caption, "агента");
+        chat.rewrite(Part::Caption, "человека".into());
+        // Пока шла сборка, человек открыл другую версию и поправил и её.
+        (chat.version, chat.caption) = (Some(2), "второй версии".into());
+        chat.rewrite(Part::Caption, "чужая".into());
+        chat.version = Some(3);
+        assert!(set_texts(&mut chat, seen, "другая".into(), "новый".into()));
+        assert_eq!((chat.caption.as_str(), chat.comment.as_str()), ("человека", "новый"));
+        // Следующая сборка того же ответа идёт уже от третьей версии.
+        chat.version = Some(4);
+        assert!(set_texts(&mut chat, (seen.0, Some(3)), "ещё одна".into(), "новый".into()));
+        assert_eq!(chat.caption, "человека");
     }
 }

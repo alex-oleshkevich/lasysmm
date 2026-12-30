@@ -220,6 +220,39 @@ impl Chat {
     }
 }
 
+impl Chat {
+    /// Человек сам поправил текст. Правки подряд — одна запись, если агент не успел прочесть первую.
+    pub fn rewrite(&mut self, part: Part, now: String) {
+        let own = match part {
+            Part::Caption => &mut self.caption,
+            Part::Comment => &mut self.comment,
+        };
+        let was = std::mem::replace(own, now.clone());
+        if was == now {
+            return;
+        }
+        // У другой версии свой текст: правки двух версий в одну запись не складываются.
+        let version = self.version;
+        let is_same = |message: &Message| match message {
+            Message::Edited { part: other, version: of, .. } => (*other, *of) == (part, version),
+            _ => false,
+        };
+        let is_edit = |message: &&Message| matches!(message, Message::Edited { .. });
+        let fresh = self.messages.iter().rev().take_while(is_edit).position(is_same);
+        let fresh = fresh.filter(|_| !self.busy).map(|back| self.messages.len() - 1 - back);
+        // Правка из присланной папки чужая: свою в неё не вливаем.
+        let Some(at) = fresh.filter(|at| *at >= self.foreign) else {
+            self.messages.push(Message::Edited { part, version, was, now });
+            return;
+        };
+        if let Message::Edited { was, .. } = self.messages.remove(at)
+            && was != now
+        {
+            self.messages.insert(at, Message::Edited { part, version, was, now });
+        }
+    }
+}
+
 impl Draft {
     pub fn is_empty(&self) -> bool {
         self.text.trim().is_empty() && self.marks.is_empty() && self.files.is_empty()
@@ -249,6 +282,14 @@ pub enum Message {
         version: Option<u32>,
         #[serde(default)]
         files: Vec<String>,
+    },
+    /// Человек сам поправил текст поста.
+    Edited {
+        part: Part,
+        #[serde(default)]
+        version: Option<u32>,
+        was: String,
+        now: String,
     },
     Agent {
         text: String,
@@ -293,6 +334,22 @@ pub enum Message {
         text: String,
         fix: Fix,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Part {
+    Caption,
+    Comment,
+}
+
+impl Part {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Caption => "Подпись",
+            Self::Comment => "Первый комментарий",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -541,4 +598,35 @@ pub struct Layer {
     /// У субтитров в ролике: когда слой на экране.
     pub from_ms: Option<u64>,
     pub to_ms: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_in_a_row_are_one_note_until_the_agent_may_have_read_it() {
+        let mut chat = Chat { caption: "а".into(), ..Chat::default() };
+        chat.rewrite(Part::Caption, "б".into());
+        chat.rewrite(Part::Comment, "к".into());
+        chat.rewrite(Part::Caption, "в".into());
+        let edited = |part, was: &str, now: &str| Message::Edited {
+            part,
+            version: None,
+            was: was.into(),
+            now: now.into(),
+        };
+        assert_eq!(chat.messages, [edited(Part::Caption, "а", "в"), edited(Part::Comment, "", "к")]);
+        chat.rewrite(Part::Caption, "а".into());
+        assert_eq!(chat.messages, [edited(Part::Comment, "", "к")]);
+        chat.version = Some(2);
+        chat.rewrite(Part::Comment, "".into());
+        let other =
+            Message::Edited { part: Part::Comment, version: Some(2), was: "к".into(), now: "".into() };
+        assert_eq!(chat.messages, [edited(Part::Comment, "", "к"), other]);
+        chat.busy = true;
+        chat.rewrite(Part::Comment, "ещё".into());
+        assert_eq!(chat.messages.len(), 3);
+        assert_eq!((chat.caption.as_str(), chat.comment.as_str()), ("а", "ещё"));
+    }
 }

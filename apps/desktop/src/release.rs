@@ -2,13 +2,12 @@ use std::time::Duration;
 
 use chrono::{Days, Local, Timelike};
 use gpui::{
-    AnyElement, App, Context, Div, Entity, Focusable, FontWeight, Subscription, Window, deferred, div,
-    prelude::*, px,
+    AnyElement, App, Context, Div, Entity, FontWeight, Subscription, Window, deferred, div, prelude::*, px,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use lasysmm_core::RUNTIME;
 use lasysmm_core::dates;
-use lasysmm_core::model::{Account, Chat, CommentStatus, Kit, Message, Status, Version};
+use lasysmm_core::model::{Account, Chat, CommentStatus, Kit, Message, Part, Status, Version};
 use lasysmm_core::release::{CHECKING, NO_ACCOUNT, Server, is_manual, local, on_server};
 
 use crate::app::{Menu, Place, Workspace};
@@ -122,24 +121,24 @@ pub fn keep_syncing(cx: &mut App) {
 }
 
 impl Workspace {
-    /// Поля карточки заводятся вместе с ней и подхватывают правки агента.
+    /// Поля для подписи и комментария одни на карточку и на пост. Они подхватывают правки агента.
     pub fn refresh_release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(chat) = self.chat().filter(|chat| chat.messages.contains(&Message::Release)).cloned() else {
+        let has_text = |chat: &&Chat| chat.version.is_some() || chat.messages.contains(&Message::Release);
+        let Some(chat) = self.chat().filter(has_text).cloned() else {
             self.release = None;
             return;
         };
         if let Some(form) = self.release.as_mut().filter(|form| form.chat_id == chat.id) {
             let fields = [(&form.caption, chat.caption), (&form.comment, chat.comment)];
             for ((input, text), seen) in fields.into_iter().zip(&mut form.seen) {
-                let is_focused = input.read(cx).focus_handle(cx).is_focused(window);
                 let value = input.read(cx).value();
                 if value != text {
-                    if is_focused && value != *seen {
+                    if value != *seen {
                         continue;
                     }
-                    input.update(cx, |input, cx| input.set_value(text.clone(), window, cx));
+                    input.update(cx, |input, cx| input.set_value(text, window, cx));
                 }
-                *seen = text;
+                *seen = input.read(cx).value().to_string();
             }
             return;
         }
@@ -158,30 +157,105 @@ impl Workspace {
                 })
             })
             .into();
+        let seen = [&caption, &comment].map(|input| input.read(cx).value().to_string());
         self.release = Some(ReleaseForm {
             chat_id: chat.id,
             caption,
             comment,
             wants_comment: !chat.comment.is_empty(),
-            seen: [chat.caption, chat.comment],
+            seen,
             _listen: listen,
         });
     }
 
-    pub fn keep_release(&mut self, cx: &mut Context<Self>) {
-        let Some(form) = &mut self.release else { return };
+    /// `false` — текст не записался и остаётся в поле. Уходить от него и выпускать пост нельзя.
+    pub fn keep_release(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(form) = &mut self.release else { return true };
         let now = [&form.caption, &form.comment].map(|input| input.read(cx).value().to_string());
         if now == form.seen {
-            return;
+            return true;
         }
-        let old = std::mem::replace(&mut form.seen, now.clone());
-        let _ = hub(cx).store.edit_chat(form.chat_id, |chat| {
-            for ((text, now), old) in [&mut chat.caption, &mut chat.comment].into_iter().zip(now).zip(old) {
+        let kept = hub(cx).store.edit_chat(form.chat_id, |chat| {
+            for ((part, now), old) in [Part::Caption, Part::Comment].into_iter().zip(&now).zip(&form.seen) {
                 if now != old {
-                    *text = now;
+                    chat.rewrite(part, now.clone());
                 }
             }
         });
+        match kept {
+            Ok(()) => {
+                form.seen = now;
+                self.is_closing = false;
+            }
+            Err(error) => {
+                self.notice = Some(format!("Текст поста не сохранился: {error}"));
+                cx.notify();
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn open_caption(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_field(cx);
+        if let Some(form) = &self.release {
+            form.caption.update(cx, |input, cx| input.focus(window, cx));
+            self.is_caption_open = true;
+        }
+        cx.notify();
+    }
+
+    pub fn close_caption(&mut self, cx: &mut Context<Self>) -> bool {
+        let was_open = self.is_caption_open;
+        if was_open {
+            self.is_caption_open = !self.keep_release(cx);
+            cx.notify();
+        }
+        was_open
+    }
+
+    /// Подпись целиком и первый комментарий поверх кадра, их правят прямо здесь.
+    pub fn caption_form(&self, height: f32, cx: &mut Context<Self>) -> Option<Div> {
+        let c = colors(cx);
+        let form = self.release.as_ref().filter(|_| self.is_caption_open)?;
+        let form = div()
+            .id("caption-form")
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .max_h(px(height * 0.8))
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .rounded_b(px(10.0))
+            .border_t_1()
+            .border_color(c.line)
+            .bg(c.paper)
+            .text_color(c.ink)
+            .child(
+                div()
+                    .id("caption-fields")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(14.0))
+                    .mx(px(-14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(text_field("Подпись", &form.caption, false, cx).flex_none())
+                    .child(text_field("Первый комментарий", &form.comment, false, cx).flex_none()),
+            )
+            .child(div().flex_none().flex().justify_end().child(
+                ui::outlined("caption-done", "Готово", cx).on_click(cx.listener(|view, _, _, cx| {
+                    view.notice = None;
+                    view.close_caption(cx);
+                })),
+            ))
+            .on_mouse_down_out(cx.listener(|view, _, _, cx| _ = view.close_caption(cx)));
+        // Клик мимо только закрывает правку: без заслона он ещё и поставил бы метку на кадре.
+        Some(div().absolute().inset_0().occlude().child(form))
     }
 
     pub fn open_release(&mut self, cx: &mut Context<Self>) {
@@ -199,7 +273,10 @@ impl Workspace {
     }
 
     pub fn approve(&mut self, cx: &mut Context<Self>) {
-        self.keep_release(cx);
+        self.notice = None;
+        if !self.keep_release(cx) {
+            return;
+        }
         if let Place::Chat(id) = self.place {
             hub(cx).releases.approve(server(cx), hub(cx).settings.publishes, id);
         }
@@ -369,14 +446,7 @@ impl Workspace {
         let has_caption = format.is_none_or(|format| format.has_caption());
         let line = || div().border_b_1().border_color(c.line).px(px(14.0));
         let part = |label: &'static str, input: &Entity<TextareaState>| {
-            line().py(px(9.0)).child(div().text_size(px(12.0)).text_color(c.dim).child(label)).child(
-                Textarea::new(input)
-                    .aria_label(label)
-                    .appearance(false)
-                    .mx(px(-10.0))
-                    .text_size(px(14.0))
-                    .line_height(px(20.0)),
-            )
+            line().py(px(9.0)).child(text_field(label, input, self.is_caption_open, cx))
         };
         let comment = if form.wants_comment || !chat.comment.is_empty() {
             part("Первый комментарий", &form.comment).into_any_element()
@@ -930,6 +1000,22 @@ fn copy_as(files: &[std::path::PathBuf], first: &std::path::Path) -> std::io::Re
         std::fs::copy(file, to)?;
     }
     Ok(())
+}
+
+/// Одно поле стоит на экране один раз: пока текст правят в посте, в карточке он просто написан.
+fn text_field(label: &'static str, input: &Entity<TextareaState>, is_elsewhere: bool, cx: &App) -> Div {
+    let field = div().child(div().text_size(px(12.0)).text_color(colors(cx).dim).child(label));
+    if is_elsewhere {
+        return field.child(div().py(px(8.0)).child(input.read(cx).value()));
+    }
+    field.child(
+        Textarea::new(input)
+            .aria_label(label)
+            .appearance(false)
+            .mx(px(-10.0))
+            .text_size(px(14.0))
+            .line_height(px(20.0)),
+    )
 }
 
 fn needs_account(chat: &Chat) -> bool {

@@ -142,6 +142,21 @@ impl Store {
         Ok(client)
     }
 
+    /// Папка с таким именем, которой ещё нет. Место унесённой папки клиента занято: иначе новый получил бы его чаты.
+    pub fn free_folder(&self, inside: &Path, title: &str) -> PathBuf {
+        let name = dir_name(title);
+        let name = if name.is_empty() { "Новый клиент" } else { &name };
+        let gone: Vec<_> =
+            self.clients().unwrap_or_default().into_iter().map(|client| client.folder).collect();
+        let is_gone = |name: &str| {
+            gone.iter().any(|folder| folder.file_name().is_some_and(|own| own == name) && !folder.exists())
+        };
+        let free = |name: &String| inside.join(name).symlink_metadata().is_err() && !is_gone(name);
+        let more = (2..).map(|i| format!("{name}-{i}"));
+        let name = std::iter::once(name.to_owned()).chain(more).find(free).unwrap_or_default();
+        inside.join(name)
+    }
+
     /// Папка человека становится клиентом. Если с ней уже работали, чаты и версии возвращаются.
     pub fn open_folder(&self, folder: &Path) -> Result<i64> {
         let folder = folder.canonicalize().with_context(|| format!("папка {}", folder.display()))?;
@@ -274,6 +289,17 @@ impl Store {
         self.move_into_posts(client.id)?;
         self.touch();
         Ok(client.id)
+    }
+
+    /// Подойдёт ли папка новому клиенту. `true` — с ней уже работали.
+    pub fn look_at_folder(&self, folder: &Path) -> Result<(PathBuf, bool)> {
+        let folder = folder.canonicalize().with_context(|| format!("папка {}", folder.display()))?;
+        let is_open = self.clients()?.iter().any(|client| client.folder == folder);
+        if !is_open {
+            self.check_folder(&folder, None)?;
+        }
+        let is_known = is_open || folder.join(OWN).exists();
+        Ok((folder, is_known))
     }
 
     /// Человек перенёс папку клиента и показывает, где она теперь.
@@ -563,11 +589,9 @@ impl Store {
             chat.post_key = new_id(chat_id);
             self.edit_chat(chat_id, |fresh| fresh.post_key = chat.post_key.clone())?;
         }
-        let title: String = clean_name(&chat.title).chars().take(MAX_TITLE).collect();
-        let title =
-            Some(title.trim().trim_end_matches('.')).filter(|title| !title.is_empty()).unwrap_or("Пост");
+        let title = Some(dir_name(&chat.title)).filter(|title| !title.is_empty()).unwrap_or("Пост".into());
         for i in 1.. {
-            let name = if i == 1 { title.to_owned() } else { format!("{title}-{i}") };
+            let name = if i == 1 { title.clone() } else { format!("{title}-{i}") };
             let post = posts.join(&name);
             match fs::create_dir(&post) {
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
@@ -1178,6 +1202,11 @@ fn clear_own(dir: &Path) {
     }
 }
 
+fn dir_name(title: &str) -> String {
+    let name: String = clean_name(title).chars().take(MAX_TITLE).collect();
+    name.trim().trim_end_matches('.').trim_end().to_owned()
+}
+
 fn clean_name(name: &str) -> String {
     let clean: String =
         name.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':') { '-' } else { c }).collect();
@@ -1301,6 +1330,17 @@ mod tests {
         fs::create_dir_all(base.join("Петля/съёмка")).unwrap();
         let base = base.canonicalize().unwrap();
         (base.join("data"), base.join("Петля"))
+    }
+
+    #[test]
+    fn a_new_client_does_not_take_the_place_of_one_whose_folder_was_moved_away() {
+        let (root, folder) = scratch("gone");
+        let store = Store::open(root).unwrap();
+        store.open_folder(&folder).unwrap();
+        let inside = folder.parent().unwrap();
+        fs::rename(&folder, inside.join("унесли")).unwrap();
+        assert_eq!(store.free_folder(inside, "Петля"), inside.join("Петля-2"));
+        fs::remove_dir_all(inside).unwrap();
     }
 
     #[test]
@@ -1500,10 +1540,13 @@ mod tests {
     fn client_folders_never_overlap_and_a_moved_one_must_be_the_same() {
         let (root, folder) = scratch("overlap");
         let store = Store::open(root.clone()).unwrap();
+        assert!(!store.look_at_folder(&folder).unwrap().1);
         let id = store.open_folder(&folder).unwrap();
         assert_eq!(store.open_folder(&folder).unwrap(), id);
+        assert!(store.look_at_folder(&folder).unwrap().1);
         for bad in [folder.join("съёмка"), root.parent().unwrap().into(), root.clone()] {
             assert!(store.open_folder(&bad).is_err(), "{}", bad.display());
+            assert!(store.look_at_folder(&bad).is_err(), "{}", bad.display());
         }
         let moved = folder.with_file_name("Архив");
         fs::rename(&folder, &moved).unwrap();

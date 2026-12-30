@@ -18,16 +18,6 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
     svg().path(SharedString::from(format!("icons/{name}.svg"))).size(px(size)).flex_none().text_color(color)
 }
 
-/// Текст пишет и модель: из его ссылок системе уходят только сайты, а не файлы и чужие программы.
-pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> TextView {
-    TextView::markdown(id, text).on_link_click(|url, event, _, cx| {
-        let is_site = ["http://", "https://"].iter().any(|start| url.to_lowercase().starts_with(start));
-        if is_site && !event.is_right_click() {
-            cx.open_url(url);
-        }
-    })
-}
-
 pub fn spinner(size: f32, cx: &App) -> Svg {
     // Обычная анимация перерисовывала бы всё окно на каждом кадре.
     let turn = TimedTransformation::rotation(Duration::from_millis(900), Transformation::default());
@@ -138,6 +128,17 @@ pub fn round_button(
         .child(icon(name, 18.0, c.ink))
 }
 
+pub fn stop_button(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+    let c = colors(cx);
+    base(id, &label.into())
+        .size(px(32.0))
+        .rounded_full()
+        .bg(c.bad)
+        .hover(|style| style.opacity(0.88))
+        .focus_visible(|style| style.border_2().border_color(c.ink))
+        .child(icon("stop", 18.0, c.paper))
+}
+
 pub fn segments(cx: &App) -> Div {
     div().flex().p(px(2.0)).rounded(px(8.0)).bg(colors(cx).track)
 }
@@ -225,6 +226,18 @@ pub fn read(path: &Path, window: &mut Window, cx: &mut App) -> Option<<Picture a
 
 pub fn file(path: PathBuf) -> ImageSource {
     ImageSource::from(move |window: &mut Window, cx: &mut App| read(&path, window, cx))
+}
+
+/// Текст пишет модель: картинка из сети ушла бы запросом без спроса, а ссылка на файл запустила бы его.
+pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> TextView {
+    let is_web = |url: &str| {
+        let url = url.to_ascii_lowercase();
+        url.starts_with("https://") || url.starts_with("http://")
+    };
+    TextView::markdown(id, text)
+        .image_source(|_| ImageSource::from(PathBuf::new()))
+        .link(move |link, _| is_web(&link.url).then(|| link.clone()))
+        .selectable(true)
 }
 
 pub fn photo(path: PathBuf) -> gpui::Img {

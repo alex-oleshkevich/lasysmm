@@ -11,7 +11,7 @@ use lasysmm_core::planner::{Reply, Undo};
 use lasysmm_core::release::local;
 use lasysmm_core::{RUNTIME, dates};
 
-use crate::app::{Place, Tab, Workspace};
+use crate::app::{Edge, Place, Tab, Workspace};
 use crate::hub::hub;
 use crate::theme::{self, colors};
 use crate::ui;
@@ -155,7 +155,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn schedule_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn schedule_page(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let today = Local::now().date_naive();
         let monday = today - Days::new(u64::from(today.weekday().num_days_from_monday()));
@@ -219,7 +219,7 @@ impl Workspace {
             .child(names)
             .children(weeks)
             .child(self.planner_line(cx));
-        let side = self.schedule_side(cx);
+        let side = self.schedule_side(window, cx);
         div()
             .flex_1()
             .min_h_0()
@@ -229,7 +229,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn schedule_side(&self, cx: &mut Context<Self>) -> Div {
+    fn schedule_side(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let c = colors(cx);
         let store = hub(cx).store.clone();
         let now = Local::now();
@@ -309,14 +309,13 @@ impl Workspace {
                 })
                 .collect();
         div()
-            .w(px(232.0))
+            .relative()
+            .w(px(self.side_width(window, cx)))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
             .bg(c.side)
-            .border_r_1()
-            .border_color(c.line)
             .child(
                 div()
                     .id("side-list")
@@ -351,6 +350,7 @@ impl Workspace {
                         })),
                 ),
             )
+            .child(Edge::Side.handle())
     }
 
     fn day(&self, date: NaiveDate, today: NaiveDate, cx: &mut Context<Self>) -> AnyElement {
@@ -550,12 +550,16 @@ impl Workspace {
             Some(div().text_color(c.bad).child(notice.clone()))
         } else {
             self.schedule.reply.clone().map(|reply| {
-                div().flex().items_center().justify_between().child(reply.text).children(
-                    Some(reply.undo).filter(|undo| !undo.is_empty()).map(|undo| {
+                let text = ui::markdown("planner-reply", reply.text);
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().flex_1().min_w_0().child(text))
+                    .children(Some(reply.undo).filter(|undo| !undo.is_empty()).map(|undo| {
                         ui::quiet("undo", "Вернуть", cx)
                             .on_click(cx.listener(move |view, _, _, cx| view.undo(undo.clone(), cx)))
-                    }),
-                )
+                    }))
             })
         };
         div()

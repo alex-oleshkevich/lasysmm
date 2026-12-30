@@ -27,13 +27,21 @@ PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9100
 SITE = f"http://127.0.0.1:{PORT}/site"
 
 MODELS = [
-    ("anthropic/claude-opus-5.6", "Claude Opus 5.6", ["text", "image"], ["text"]),
-    ("google/gemini-nano-banana-3", "Nano Banana 3", ["text", "image"], ["image", "text"]),
-    ("google/lyria-4", "Lyria 4", ["text"], ["text", "audio"]),
-    ("recraft/recraft-v4.1-flash", "Recraft V4.1 Flash", ["text"], ["image"]),
-    ("google/veo-3.1", "Veo 3.1", ["text", "image"], ["video"]),
-    ("black-forest-labs/flux-video-upscale", "FLUX Video Upscale", ["text", "video"], ["video"]),
+    ("google/gemini-helium", "Gemini Helium", ["text", "image"], ["text"], {"prompt": "0.0000015", "completion": "0.0000075"}),
+    ("anthropic/claude-opus-5.6", "Claude Opus 5.6", ["text", "image"], ["text"], {"prompt": "0.000004", "completion": "0.00002"}),
+    ("openrouter/auto", "Auto Router", ["text", "image"], ["text"], {"prompt": "-1", "completion": "-1"}),
+    ("google/gemini-nano-banana-3", "Nano Banana 3", ["text", "image"], ["image", "text"],
+     {"prompt": "0.0000015", "completion": "0.0000075", "image_output": "0.00003"}),
+    ("google/lyria-4", "Lyria 4", ["text"], ["text", "audio"], {"prompt": "0", "completion": "0", "request": "0.1"}),
+    ("recraft/recraft-v4.1-flash", "Recraft V4.1 Flash", ["text"], ["image"], {}),
+    ("google/gemini-omni-1.2-flash", "Gemini Omni 1.2 Flash", ["text", "image"], ["text", "video"], {"prompt": "0.0000015", "completion": "0.000009"}),
+    ("google/veo-3.1", "Veo 3.1", ["text", "image"], ["video"], {"prompt": "0", "completion": "0"}),
+    ("black-forest-labs/flux-video-upscale", "FLUX Video Upscale", ["text", "video"], ["video"], {}),
 ]
+VIDEO_PRICES = {
+    "google/gemini-omni-1.2-flash": {"duration_seconds_with_audio": "0.104256", "duration_seconds_with_audio_720p": "0.069504"},
+    "google/veo-3.1": {"cents_per_second_output": "40"},
+}
 
 # Платные заказы: что и в какую модель. Файл lost в папке снимков теряет заказ видео.
 # Файл deaf там же: модель не принимает звук.
@@ -225,6 +233,13 @@ def answer(messages):
                               for a, b, line in re.findall(r"^(\d+)-(\d+) (.+)$", heard, re.M)]
         return "Ставлю фразы.", [("build", {"note": "субтитры", "scene": scene, "comment": "",
                                            "caption": "Зима бывает мягкой\n\n#шарф #меринос #вяжемсами"})]
+    if "заходы" in words and "ролик" in words:
+        reel = lambda name, picks: {"title": name, "caption": CAPTION, "scene": {"format": "reel", "clips": [
+            {"file": stills[i % len(stills)], "from_ms": 0, "to_ms": 7500 // len(picks)} for i in picks]}}
+        sets = [(0, 1, 2), (1, 2, 0), (2, 0, 1)] if not results else [(0, 1, 2), (1,), (2, 0)]
+        say = "Три захода на ролик. Какой ближе?"
+        return "Собираю три ролика: первый со снегом и прогулкой, второй только **крупная вязка**, третий короче остальных, без лиц.", [("ideas", {"title": "Ролик про шарф", "say": say, "ideas": [
+            reel(name, picks) for name, picks in zip(("Снег", "Крупно", "Прогулка"), sets)]})]
     if "ролик" in words:
         if not results:
             return "Смотрю, что в видео.", [("look", {"files": files[:4]})]
@@ -287,7 +302,7 @@ def recon(said, results):
 
     steps = [
         ("Открываю сайт, смотрю товары и цены.", [("read_page", {"url": SITE})]),
-        ("Вяжут шарфы и шапки из мериноса, сайт свежий.", [
+        ("Вяжут **шарфы** и шапки из мериноса, [сайт](https://petlya.example) свежий, цены видны сразу на первой странице.", [
             ("set_client", {"name": "Петля", "handle": "petlya.wool"}),
             ("save_picture", {"url": SITE + "/logo.jpg", "name": "логотип", "is_avatar": True}),
             ("save_picture", {"url": SITE + "/1.jpg", "name": "шапка со спины"}),
@@ -316,7 +331,7 @@ def recon(said, results):
 def plan(system, words, results):
     posts = re.findall(r"Пост (\d+): «([^»]+)», [^,]+, \S+ (\S+) (\d\d:\d\d), ждёт", system)
     if not posts:
-        return "В расписании пусто.", []
+        return "В расписании **пусто**.", []
     post, name, day, clock = posts[0]
     if results:
         return ("Убрал из расписания." if "убери" in words else f"«{name}» теперь на день позже."), []
@@ -325,7 +340,7 @@ def plan(system, words, results):
     if "перенеси" in words:
         later = datetime.strptime(day, "%Y-%m-%d") + timedelta(days=1)
         return "", [("move_post", {"post": int(post), "date": later.strftime("%Y-%m-%d"), "time": clock})]
-    return "Какой именно пост?", []
+    return "Какой **именно** пост?", []
 
 
 def film():
@@ -493,8 +508,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_file(film(), "video/mp4")
         elif self.path.startswith("/v1/models") and self.allowed():
             self.send_json(200, {"data": [
-                {"id": i, "name": n, "architecture": {"input_modalities": a, "output_modalities": o}}
-                for i, n, a, o in MODELS]})
+                {"id": i, "name": n, "architecture": {"input_modalities": a, "output_modalities": o}, "pricing": p}
+                for i, n, a, o, p in MODELS]})
+        elif path == "/v1/videos/models" and self.allowed():
+            self.send_json(200, {"data": [{"id": i, "pricing_skus": p} for i, p in VIDEO_PRICES.items()]})
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))

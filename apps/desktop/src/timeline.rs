@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, Bounds, Context, Div, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Window,
@@ -61,6 +61,17 @@ impl Track {
             })
             .collect()
     }
+}
+
+/// По кадру из середины каждого куска.
+pub fn pieces(dir: &Path, scene: &Scene) -> Vec<PathBuf> {
+    let mut start = 0;
+    let pieces = scene.clips.iter().map(|clip| {
+        let middle = start + clip.length_ms() / 2;
+        start += clip.length_ms();
+        dir.join(format!("t{:03}.jpg", middle * THUMBS_PER_SECOND / 1000 + 1))
+    });
+    pieces.collect()
 }
 
 /// Протягивание по дорожке. Пока сдвиг мал, это просто клик.

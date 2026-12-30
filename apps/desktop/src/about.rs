@@ -34,6 +34,7 @@ impl Workspace {
                     .px(px(24.0))
                     .flex()
                     .justify_end()
+                    .children(self.about_button(cx))
                     .children(self.about_chat().map(|chat| {
                         let id = chat.id;
                         ui::quiet("about-chat", "Разговор", cx).on_click(
@@ -73,7 +74,21 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Документ о клиенте. Клик открывает его как обычный текст, уход сохраняет.
+    pub fn about_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.client.as_ref().filter(|client| client.folder.is_dir())?;
+        // Нажатие на «Готово» уже сохраняет документ уходом из поля, поэтому номера у кнопок разные.
+        Some(if self.about_edit.is_some() {
+            ui::quiet("about-done", "Готово", cx)
+                .on_click(cx.listener(|view, _, _, cx| view.save_about(cx)))
+                .into_any_element()
+        } else {
+            ui::quiet("about-edit", "Править", cx)
+                .on_click(cx.listener(|view, _, window, cx| view.edit_about(window, cx)))
+                .into_any_element()
+        })
+    }
+
+    /// Документ о клиенте. Уход из поля сохраняет правку.
     pub fn about_doc(&self, top: f32, cx: &mut Context<Self>) -> AnyElement {
         let Some(client) = &self.client else { return div().into_any_element() };
         let store = hub(cx).store.clone();
@@ -101,18 +116,12 @@ impl Workspace {
                     .line_height(px(25.0)),
             ),
             None => column.child(
-                div()
-                    .id("about-text")
-                    .cursor_text()
-                    .on_click(cx.listener(|view, _, window, cx| view.edit_about(window, cx)))
-                    .child(
-                        ui::markdown(("about", id as u64), store.about(id))
-                            .image_source(move |uri| match store.file(id, uri) {
-                                Ok(path) => ui::file(path),
-                                Err(_) => ImageSource::from(std::path::PathBuf::new()),
-                            })
-                            .style(style()),
-                    ),
+                ui::markdown(("about", id as u64), store.about(id))
+                    .image_source(move |uri| match store.file(id, uri) {
+                        Ok(path) => ui::file(path),
+                        Err(_) => ImageSource::from(std::path::PathBuf::new()),
+                    })
+                    .style(style()),
             ),
         };
         div()
@@ -209,6 +218,10 @@ fn style() -> gpui_component::text::TextViewStyle {
 impl Workspace {
     /// «Кого ведём?»: первый запуск и каждый новый клиент.
     pub fn start_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let folder = self.new_folder(cx);
+        let home = std::env::home_dir().unwrap_or_default();
+        let shown = folder.strip_prefix(&home).unwrap_or(&folder).display().to_string();
         div()
             .flex_1()
             .flex()
@@ -231,13 +244,20 @@ impl Workspace {
                     )
                     .child(self.composer(56.0, cx))
                     .child(
-                        div().mt(px(12.0)).flex().justify_center().child(
-                            ui::quiet("open-folder", "Открыть папку клиента", cx)
-                                .on_click(cx.listener(|view, _, window, cx| view.ask_folder(window, cx))),
-                        ),
+                        div()
+                            .mt(px(12.0))
+                            .pl(px(14.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().flex_none().text_color(c.dim).child("Файлы клиента"))
+                            .child(div().flex_1().min_w_0().truncate().child(shown))
+                            .child(ui::quiet("choose-folder", "Выбрать папку", cx).on_click(
+                                cx.listener(|view, _, window, cx| view.ask_new_folder(window, cx)),
+                            )),
                     ),
             )
-            .text_color(colors(cx).ink)
+            .text_color(c.ink)
             .into_any_element()
     }
 }
