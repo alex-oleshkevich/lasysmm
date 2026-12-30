@@ -182,7 +182,14 @@ impl Chat {
         }
     }
 
-    pub fn show_version(&mut self, n: u32) {
+    pub fn open_version(&mut self, version: &Version) {
+        self.show_version(version.n);
+        if let Some((caption, comment)) = version.texts.clone() {
+            (self.caption, self.comment) = (caption, comment);
+        }
+    }
+
+    fn show_version(&mut self, n: u32) {
         if self.version == Some(n) {
             return;
         }

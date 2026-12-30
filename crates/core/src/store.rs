@@ -5,9 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
+use base64::Engine;
+use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use crate::model::{Chat, ChatKind, Client, Draft, Fix, Layer, Message, Status, Version};
@@ -182,23 +185,28 @@ impl Store {
                 bail!("в папке поста «{name}» есть ссылки, такую папку открывать опасно");
             }
         }
-        for (name, key) in found {
-            if saved.iter().any(|(chat, _)| chat.folder == name) {
+        for (name, key) in &found {
+            if saved.iter().any(|(chat, _)| chat.folder == *name) {
                 continue;
             }
-            let post = posts.join(&name);
+            let post = posts.join(name);
             let Some(chat) = read_json::<Chat>(&post.join(CHAT))? else { continue };
-            let mut chat = Chat { folder: name, post_key: key, ..chat };
+            let mut own = key.clone();
             // Папку поста скопировали: у копии будет своя метка, иначе чаты спутают папки.
-            if saved.iter().any(|(other, _)| other.post_key == chat.post_key) {
-                let old = std::mem::replace(&mut chat.post_key, new_id(chat.id));
-                for version in made_in(&post, &old)? {
-                    let mark = post.join(format!("v{}", version.n)).join(OWN);
-                    write_whole(&mark, version_key(&chat.post_key, version.n).as_bytes())?;
+            if saved.iter().any(|(other, _)| other.post_key == *key) {
+                // Метка выводится из прежней: после обрыва получится та же, и работа продолжится.
+                while found.iter().any(|(_, key)| *key == own)
+                    || saved.iter().any(|(other, _)| other.post_key == own)
+                {
+                    own = BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{own}/{name}")));
                 }
-                write_whole(&post.join(OWN), chat.post_key.as_bytes())?;
+                for version in made_in(&post, key)? {
+                    let mark = post.join(format!("v{}", version.n)).join(OWN);
+                    write_whole(&mark, version_key(&own, version.n).as_bytes())?;
+                }
+                write_whole(&post.join(OWN), own.as_bytes())?;
             }
-            saved.push((chat, None));
+            saved.push((Chat { folder: name.clone(), post_key: own, ..chat }, None));
         }
         saved.sort_by_key(|(chat, _)| chat.id);
         let mut known: Vec<String> =
@@ -219,7 +227,10 @@ impl Store {
                     versions.extend(made_in(&posts.join(&chat.folder), &chat.post_key)?);
                 }
                 if !versions.iter().any(|version| Some(version.n) == chat.version) {
-                    chat.version = versions.iter().map(|version| version.n).max();
+                    match versions.iter().max_by_key(|version| version.n) {
+                        Some(last) => chat.open_version(last),
+                        None => chat.version = None,
+                    }
                 }
                 for version in versions {
                     tx.execute(
@@ -467,13 +478,7 @@ impl Store {
     pub fn open_version(&self, chat_id: i64, n: u32) -> Result<()> {
         self.keep_texts(chat_id)?;
         let version = self.version(chat_id, n)?;
-        self.edit_chat(chat_id, |chat| {
-            chat.show_version(n);
-            if let Some((caption, comment)) = version.texts {
-                chat.caption = caption;
-                chat.comment = comment;
-            }
-        })
+        self.edit_chat(chat_id, |chat| chat.open_version(&version))
     }
 
     fn keep_texts(&self, chat_id: i64) -> Result<()> {
@@ -843,8 +848,9 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let mut part = path.as_os_str().to_owned();
-    part.push(".part");
+    // Имя скрытое: после обрыва в файле остаётся переписка, агенту её видеть нельзя.
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let part = path.with_file_name(format!(".{name}.part"));
     // Папка клиента бывает чужой: по заранее положенной ссылке запись ушла бы в другой файл.
     let _ = fs::remove_file(&part);
     fs::File::create_new(&part)?.write_all(bytes)?;
@@ -962,7 +968,8 @@ fn versions_in(dir: &Path) -> Result<Vec<Version>> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let n = entry.file_name().to_str().and_then(|name| name.strip_prefix('v')?.parse::<u32>().ok());
-        let Some(n) = n else { continue };
+        // `v01` рядом с `v1` завёл человек.
+        let Some(n) = n.filter(|n| entry.file_name() == *format!("v{n}")) else { continue };
         match read_json::<Version>(&entry.path().join(VERSION)) {
             Ok(version) => versions.extend(version.filter(|version| version.n == n)),
             Err(error) => tracing::warn!(error = format!("{error:#}"), "версия не прочиталась"),
@@ -1076,9 +1083,12 @@ fn mirror(folder: &Path, name: &Path, value: &impl Serialize) {
 }
 
 fn next_version(db: &Connection, chat_id: i64) -> Result<u32> {
-    let last: Option<u32> =
-        db.query_row("SELECT max(n) FROM version WHERE chat_id = ?1", [chat_id], |row| row.get(0))?;
-    Ok(last.unwrap_or(0) + 1)
+    // Утверждённая версия могла не приехать вместе с папкой: её номер не должен достаться другой картинке.
+    let sql = "SELECT max(coalesce((SELECT max(n) FROM version WHERE chat_id = ?1), 0),
+                          coalesce(data ->> '$.kit.version', 0), coalesce(data ->> '$.sent.version', 0))
+               FROM chat WHERE id = ?1";
+    let last: u32 = db.query_row(sql, [chat_id], |row| row.get(0))?;
+    Ok(last.checked_add(1).context("номера версий кончились")?)
 }
 
 fn one<T: DeserializeOwned>(db: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Option<T>> {
@@ -1167,7 +1177,7 @@ mod tests {
             fs::remove_file(folder.join(place)).unwrap();
         }
         let id = store.open_folder(&folder).unwrap();
-        std::os::unix::fs::symlink(&secret, folder.join("about.md.part")).unwrap();
+        std::os::unix::fs::symlink(&secret, folder.join(".about.md.part")).unwrap();
         store.save_about(id, "# Петля").unwrap();
         assert_eq!(store.about(id), "# Петля");
         fs::create_dir_all(folder.join("files")).unwrap();
@@ -1285,7 +1295,10 @@ mod tests {
         for name in [OWN, "chat.json", "v1/version.json", "v1/.lasysmm"] {
             fs::copy(post.join(name), copy.join(name)).unwrap();
         }
-        let twin = read_json::<Chat>(&post.join("chat.json")).unwrap().unwrap();
+        let mut twin = read_json::<Chat>(&post.join("chat.json")).unwrap().unwrap();
+        twin.kit = Some(crate::model::Kit { version: 7, ..Default::default() });
+        let foreign = Version { n: 1, files: vec!["моё.jpg".into()], ..Version::default() };
+        write_json(&post.join("v01/version.json"), &foreign).unwrap();
         write_json(&folder.join(OWN).join("chats/99/chat.json"), &twin).unwrap();
         let id = store.open_folder(&folder).unwrap();
         fs::rename(&post, &renamed).unwrap();
@@ -1297,6 +1310,11 @@ mod tests {
             store.chats().unwrap().iter().filter(|chat| store.version_dir(chat.id, 1).exists()).count()
         };
         assert_eq!(made(&store), 2);
+        let chats = store.chats().unwrap();
+        assert!(chats.iter().all(|chat| !store.versions(chat.id).unwrap().contains(&foreign)));
+        let twin = chats.iter().find(|chat| chat.folder.is_empty()).unwrap().id;
+        assert_eq!(store.next_version(twin).unwrap(), 8);
+        store.edit_chat(twin, |chat| chat.kit = None).unwrap();
 
         // Версии двух постов перепутали местами, пока клиента не было в приложении.
         store.delete_client(id).unwrap();
