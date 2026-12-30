@@ -11,7 +11,6 @@ use serde::de::DeserializeOwned;
 use tokio::sync::watch;
 
 use crate::model::{Chat, ChatKind, Client, Draft, Fix, Layer, Message, Scene, Status, Version};
-use crate::reel::THUMBS_PER_SECOND;
 use crate::release::new_id;
 
 const NEW: &str = "new-";
@@ -135,6 +134,7 @@ impl Store {
     pub fn open_folder(&self, folder: &Path) -> Result<i64> {
         let folder = folder.canonicalize().with_context(|| format!("папка {}", folder.display()))?;
         if let Some(client) = self.clients()?.into_iter().find(|client| client.folder == folder) {
+            self.check_client_dir(client.id)?;
             self.move_into_posts(client.id)?;
             return Ok(client.id);
         }
@@ -363,8 +363,8 @@ impl Store {
         let Some(post) = post else { return Ok(()) };
         for version in versions {
             let dir = post.join(format!("v{}", version.n));
-            if is_real_dir(&dir) {
-                remove_made(&dir, &version.scene);
+            if is_version(&dir, &version) {
+                remove_made(&dir, &version);
             }
         }
         let _ = fs::remove_file(post.join(CHAT));
@@ -440,8 +440,8 @@ impl Store {
                 n += 1;
             }
             let dir = post.join(format!("v{n}"));
-            let version = Version { n, ..version };
-            write_json(&build.join("version.json"), &version)?;
+            let mut version = Version { n, ..version };
+            sign(chat_id, &mut version, build)?;
             fs::rename(build, &dir)?;
             db.execute(
                 "INSERT INTO version (chat_id, n, data) VALUES (?1, ?2, ?3)",
@@ -470,14 +470,17 @@ impl Store {
         let Some(n) = chat.version else { return Ok(()) };
         let mut version = self.version(chat_id, n)?;
         version.texts = Some((chat.caption, chat.comment));
-        self.db().execute(
-            "UPDATE version SET data = ?3 WHERE chat_id = ?1 AND n = ?2",
-            params![chat_id, n, serde_json::to_string(&version)?],
-        )?;
+        self.save_version(chat_id, &version)?;
         let dir = self.version_dir(chat_id, n);
         if is_real_dir(&dir) {
             write_json(&dir.join("version.json"), &version)?;
         }
+        Ok(())
+    }
+
+    fn save_version(&self, chat_id: i64, version: &Version) -> Result<()> {
+        let sql = "UPDATE version SET data = ?3 WHERE chat_id = ?1 AND n = ?2";
+        self.db().execute(sql, params![chat_id, version.n, serde_json::to_string(version)?])?;
         Ok(())
     }
 
@@ -559,6 +562,9 @@ impl Store {
         if !dir.is_dir() {
             bail!("папки клиента нет на месте: {}", dir.display());
         }
+        if key_of(&dir).is_some() {
+            bail!("на месте папки клиента лежит папка одного поста: {}", dir.display());
+        }
         refuse_links(&dir)?;
         Ok(dir)
     }
@@ -566,11 +572,13 @@ impl Store {
     pub fn version_dir(&self, chat_id: i64, n: u32) -> PathBuf {
         let name = format!("v{n}");
         let own = self.chat_dir(chat_id).join(&name);
-        match self.post_dir(chat_id) {
-            // Версия, которая не смогла переехать, лежит на старом месте. Папки поста нет — нет и файлов.
-            Some(post) if !own.is_dir() => post.join(name),
-            _ => own,
+        // Версия, которая не смогла переехать, лежит на старом месте. Папки поста нет — нет и файлов.
+        if own.is_dir() {
+            return own;
         }
+        let made = self.post_dir(chat_id).map(|post| post.join(name));
+        made.filter(|dir| self.version(chat_id, n).is_ok_and(|version| is_version(dir, &version)))
+            .unwrap_or(own)
     }
 
     pub fn references_dir(&self, chat_id: i64) -> PathBuf {
@@ -654,8 +662,8 @@ impl Store {
         let real = |path: PathBuf| -> Option<PathBuf> {
             let real = path.canonicalize().ok().filter(|real| real.is_file())?;
             let root = dir.canonicalize().ok()?;
-            let is_hidden =
-                real.ancestors().skip(1).take_while(|dir| *dir != root).any(|dir| key_of(dir).is_some());
+            let mut dirs = real.ancestors().skip(1).take_while(|dir| dir.starts_with(&root));
+            let is_hidden = dirs.any(|dir| key_of(dir).is_some());
             (!is_hidden && is_open(real.strip_prefix(root).ok()?)).then_some(path)
         };
         // Модель часто теряет папку files, а раньше имена были без неё.
@@ -698,14 +706,15 @@ impl Store {
         let mut files = Vec::new();
         let mut dirs = std::collections::VecDeque::from([root.clone()]);
         while let Some(dir) = dirs.pop_front() {
+            if key_of(&dir).is_some() {
+                continue;
+            }
             for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
                 let path = entry.path();
                 let Some(name) = path.strip_prefix(&root).ok().filter(|path| is_open(path)) else { continue };
                 let Ok(info) = entry.metadata() else { continue };
                 if info.is_dir() {
-                    if key_of(&path).is_none() {
-                        dirs.push_back(path);
-                    }
+                    dirs.push_back(path);
                 } else if info.is_file()
                     && name != Path::new(ABOUT)
                     && let (Some(name), Ok(modified)) = (name.to_str(), info.modified())
@@ -781,14 +790,17 @@ impl Store {
 
     fn move_versions(&self, chat_id: i64) -> Result<()> {
         let own = self.chat_dir(chat_id);
-        let names = self.versions(chat_id)?.into_iter().map(|version| format!("v{}", version.n));
-        let left: Vec<String> = names.filter(|name| own.join(name).is_dir()).collect();
-        if left.is_empty() {
-            return Ok(());
-        }
-        let post = self.claim_post_dir(chat_id)?;
-        for name in left {
-            fs::rename(own.join(&name), post.join(&name))?;
+        for mut version in self.versions(chat_id)? {
+            let name = format!("v{}", version.n);
+            let old = own.join(&name);
+            if !old.is_dir() {
+                continue;
+            }
+            if version.key.is_empty() {
+                sign(chat_id, &mut version, &old)?;
+                self.save_version(chat_id, &version)?;
+            }
+            fs::rename(old, self.claim_post_dir(chat_id)?.join(name))?;
         }
         Ok(())
     }
@@ -949,31 +961,26 @@ fn versions_in(dir: &Path) -> Result<Vec<Version>> {
     Ok(versions)
 }
 
+/// Метка и список файлов готовой сборки.
+fn sign(chat_id: i64, version: &mut Version, build: &Path) -> Result<()> {
+    const SAVED: &str = "version.json";
+    let files = fs::read_dir(build)?.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
+    version.files = files.filter(|name| name != SAVED).chain([SAVED.into()]).collect();
+    version.key = new_id(chat_id);
+    write_json(&build.join(SAVED), version)
+}
+
+/// На место версии могли положить папку другого поста или ссылку.
+fn is_version(dir: &Path, version: &Version) -> bool {
+    is_real_dir(dir)
+        && read_json::<Version>(&dir.join("version.json"))
+            .is_ok_and(|saved| saved.is_none_or(|saved| saved.key == version.key))
+}
+
 /// Из папки версии уходят только файлы её сборки, а сама она, если больше в ней ничего нет.
-fn remove_made(dir: &Path, scene: &Scene) {
-    let frames = scene.duration_ms().saturating_mul(THUMBS_PER_SECOND) / 1000 + 2;
-    let is_made = |name: &str| {
-        // Имя сверяем целиком: `01.jpg` рядом с `1.jpg` положил человек.
-        let number = |prefix: &str| -> Option<u64> {
-            name.strip_prefix(prefix)?.strip_suffix(".jpg")?.parse().ok().filter(|n| *n > 0)
-        };
-        let slides = scene.slides.len() as u64;
-        match name {
-            "layers.json" | "version.json" => true,
-            "video.mp4" | "cover.jpg" => scene.is_video(),
-            "wave.json" => scene.is_video() && scene.music.is_some(),
-            _ if scene.is_video() => {
-                number("t").is_some_and(|n| n <= frames && name == format!("t{n:03}.jpg"))
-            }
-            _ => ["", "s"]
-                .iter()
-                .any(|size| number(size).is_some_and(|n| n <= slides && name == format!("{size}{n}.jpg"))),
-        }
-    };
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        if entry.file_name().to_str().is_some_and(is_made) {
-            let _ = fs::remove_file(entry.path());
-        }
+fn remove_made(dir: &Path, version: &Version) {
+    for name in version.files.iter().filter(|name| is_name(name)) {
+        let _ = fs::remove_file(dir.join(name));
     }
     let _ = fs::remove_dir(dir);
 }
@@ -981,7 +988,7 @@ fn remove_made(dir: &Path, scene: &Scene) {
 fn clean_name(name: &str) -> String {
     let clean: String =
         name.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':') { '-' } else { c }).collect();
-    clean.trim_start_matches('.').to_owned()
+    clean.trim_start_matches(|c: char| c == '.' || c.is_whitespace()).to_owned()
 }
 
 fn is_name(name: &str) -> bool {
@@ -1303,14 +1310,14 @@ mod tests {
             .unwrap()
             .execute_batch(
                 r#"INSERT INTO client (data) VALUES ('{"name":"Петля"}');
-                   INSERT INTO chat (client_id, data) VALUES (1, '{"client_id":1,"version":1}');
+                   INSERT INTO chat (client_id, data) VALUES (1, '{"client_id":1,"version":1,"title":"... .NET за неделю"}');
                    INSERT INTO version (chat_id, n, data) VALUES (1, 1, '{"n":1}');"#,
             )
             .unwrap();
         let store = Store::open(root.clone()).unwrap();
         assert!(store.version_dir(1, 1).join("1.jpg").exists());
         assert!(store.version_dir(1, 1).join("version.json").exists());
-        assert!(root.join("clients/1/posts/Пост/v1/1.jpg").exists());
+        assert!(root.join("clients/1/posts/NET за неделю/v1/1.jpg").exists());
         assert!(store.file(1, "фото.jpg").is_ok());
         store.delete_client(1).unwrap();
         assert!(!root.join("clients/1").exists());
@@ -1393,8 +1400,17 @@ mod tests {
         let [second, post] = ["Шарф- 1-2", "Другой"].map(|name| posts.join(name));
         assert!(Store::open(root.with_file_name("другой")).unwrap().open_folder(&post).is_err());
         fs::write(post.join("v1/2026.jpg"), "x").unwrap();
-        fs::write(post.join("v1/01.jpg"), "x").unwrap();
+        fs::write(post.join("v1/t014.jpg"), "x").unwrap();
         fs::create_dir(post.join("v2")).unwrap();
+        // На место версии положили версию другого поста.
+        let (mine, foreign) = (post.join("v1"), second.join("v1"));
+        fs::rename(&mine, post.join("исходник")).unwrap();
+        fs::create_dir(&mine).unwrap();
+        ["version.json", "1.jpg"].map(|name| fs::copy(foreign.join(name), mine.join(name)).unwrap());
+        assert!(!store.version_dir(chats[0], 1).exists());
+        fs::remove_dir_all(&mine).unwrap();
+        fs::rename(post.join("исходник"), &mine).unwrap();
+
         let build = store.new_build(chats[0]);
         fs::create_dir_all(&build).unwrap();
         assert_eq!(store.add_version(chats[0], one_slide(), &build).unwrap(), 3);
@@ -1414,7 +1430,7 @@ mod tests {
         fs::rename(&aside, &posts).unwrap();
         store.delete_chat(chats[0]).unwrap();
         assert!(away.join("v1/1.jpg").exists() && away.join("chat.json").exists());
-        assert!(["v1/2026.jpg", "v1/01.jpg", "v2"].iter().all(|own| post.join(own).exists()));
+        assert!(["v1/2026.jpg", "v1/t014.jpg", "v2"].iter().all(|own| post.join(own).exists()));
         assert!(["v1/1.jpg", "v3", "chat.json"].iter().all(|made| !post.join(made).exists()));
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }

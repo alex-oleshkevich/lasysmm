@@ -300,6 +300,9 @@ pub struct Version {
     /// Подпись и первый комментарий, с которыми версию оставили.
     #[serde(default)]
     pub texts: Option<(String, String)>,
+    /// По метке узнают папку версии, по списку удаляют только её файлы.
+    pub key: String,
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

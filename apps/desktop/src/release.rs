@@ -751,10 +751,10 @@ impl Workspace {
         let Some(scene) = self.versions.iter().find(|version| version.n == n).map(|v| v.scene.clone()) else {
             return;
         };
-        let dir = hub(cx).store.version_dir(chat.id, n);
-        let files: Vec<_> = scene.files().into_iter().map(|name| dir.join(name)).collect();
+        let (id, client) = (chat.id, chat.client_id);
+        let names = scene.files();
         let ext = if scene.is_video() { "mp4" } else { "jpg" };
-        let number = if files.len() > 1 { " 1" } else { "" };
+        let number = if names.len() > 1 { " 1" } else { "" };
         let name = format!("{}{number}.{ext}", chat.title.replace(['/', '\\'], "-"));
         let home = std::env::home_dir().unwrap_or_default();
         let asked = cx.prompt_for_new_path(&home, Some(&name));
@@ -762,6 +762,11 @@ impl Workspace {
             let asked = asked.await;
             let _ = view.update(cx, |view: &mut Self, cx| match asked {
                 Ok(Ok(Some(path))) => {
+                    // Пока окно было открыто, папки постов могли переименовать.
+                    let store = &hub(cx).store;
+                    let _ = store.relink(client);
+                    let dir = store.version_dir(id, n);
+                    let files: Vec<_> = names.iter().map(|name| dir.join(name)).collect();
                     if let Err(error) = copy_as(&files, &path) {
                         view.notice = Some(format!("Файл не сохранился: {error}"));
                         cx.notify();
