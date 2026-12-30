@@ -1,4 +1,4 @@
-use crate::model::{Clip, Scene, Subtitle};
+use crate::model::{Clip, Mark, Scene, Subtitle};
 
 /// Короче этого не бывает ни кусок, ни фраза.
 pub const MIN_MS: u64 = 300;
@@ -78,6 +78,17 @@ pub fn span(old: &[Clip], new: &[Clip], from: u64, to: u64) -> (u64, u64) {
     // Куски отрезка разъехались: он остаётся у своего начала той же длины.
     let total = new.iter().map(Clip::length_ms).sum();
     (start, start.saturating_add(to.saturating_sub(from)).min(total))
+}
+
+/// Метка на времени едет вместе со своим куском.
+pub fn move_mark(mark: &mut Mark, old: &[Clip], new: &[Clip]) {
+    match (mark.at_ms, mark.to_ms) {
+        (Some(at), Some(to)) => {
+            let (at, to) = span(old, new, at, to);
+            (mark.at_ms, mark.to_ms) = (Some(at), Some(to));
+        }
+        _ => mark.at_ms = mark.at_ms.map(|ms| moment(old, new, ms)),
+    }
 }
 
 /// Новые куски и субтитры при них: фраза едет со своим куском и уходит вместе с ним.

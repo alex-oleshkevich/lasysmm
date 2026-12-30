@@ -9,6 +9,7 @@ use gpui::{
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use image::{DynamicImage, Frame, RgbaImage};
+use lasysmm_core::cut;
 use lasysmm_core::hand::{self, AbortHandle, Shift};
 use lasysmm_core::library::{Kind, kind, make_poster};
 use lasysmm_core::model::{Align, Format, Layer, Scene, Slide, Text};
@@ -587,10 +588,19 @@ impl Workspace {
                 if shift.is_some() && view.chat().is_some_and(|chat| chat.id == id) {
                     view.save_field(cx);
                 }
-                let done = built
-                    .map_err(anyhow::Error::from)
-                    .and_then(|scene| scene)
-                    .and_then(|scene| hand::commit(&store, id, from, scene, &dir, shift.as_ref()));
+                let built = built.map_err(anyhow::Error::from).and_then(|scene| scene);
+                // Открытая метка ролика помнит время прежней сборки.
+                let is_shown = view.chat().is_some_and(|chat| chat.id == id && chat.version == Some(from));
+                let old = view.scene().filter(|_| is_shown).map(|scene| scene.clips.clone());
+                let new = built.as_ref().ok().map(|scene| scene.clips.clone());
+                let done =
+                    built.and_then(|scene| hand::commit(&store, id, from, scene, &dir, shift.as_ref()));
+                if done.is_ok()
+                    && let (Some(old), Some(new), Some(field)) = (old, new, &mut view.field)
+                    && old != new
+                {
+                    cut::move_mark(&mut field.mark, &old, &new);
+                }
                 match done {
                     Ok((n, gone)) => {
                         if view.hand.of == Some((id, from)) {
@@ -1166,7 +1176,13 @@ impl Workspace {
                 .gap(px(10.0))
                 .child(label)
                 .child(div().w(px(110.0)).child(Slider::new(state).accessibility_label(label)))
-                .child(div().w(px(36.0)).text_color(c.dim).child(format!("{:.0}%", value * 100.0)))
+                .child(
+                    div()
+                        .w(px(44.0))
+                        .whitespace_nowrap()
+                        .text_color(c.dim)
+                        .child(format!("{:.0}%", value * 100.0)),
+                )
         };
         let bar = ui::menu(cx)
             .flex_row()

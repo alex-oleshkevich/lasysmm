@@ -207,6 +207,10 @@ impl Workspace {
         cx.spawn(async move |view, cx| {
             let found = work.await;
             let _ = view.update(cx, |view, _| {
+                // Пока читали, клиента могли сменить.
+                if view.hand.reel.client != client {
+                    return;
+                }
                 view.hand.reel.lengths.extend(found.into_iter().map(|(length, name)| (name, length)));
             });
         })

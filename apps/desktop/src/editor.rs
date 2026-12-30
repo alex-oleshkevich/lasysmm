@@ -122,7 +122,7 @@ impl Workspace {
             .children(self.timeline(room_w, cx).filter(|_| scene.is_video()))
             .child(self.versions_menu(cx).bottom(px(bottom)))
             .children(self.release_corner(room_w < 700.0, cx).map(|corner| corner.bottom(px(bottom))))
-            .children(self.crop_bar(bottom, cx))
+            .children(self.crop_bar(if is_carousel { panel - 42.0 } else { bottom }, cx))
             .children(self.cut_bar(bottom, cx))
             .children(self.photo_picker(cx))
             .children(self.slide_menu(cx))
