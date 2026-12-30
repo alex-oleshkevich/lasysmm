@@ -118,6 +118,16 @@ fn seen() -> Value {
     } })
 }
 
+/// Добавка в конец подсказки: встроенные правила она не заменяет.
+fn instructions(client: &Client) -> String {
+    match client.instructions.trim() {
+        "" => String::new(),
+        text => format!(
+            "\n\n# Указания человека для этого клиента\nОни главнее общих правил и документа о клиенте.\n\n{text}"
+        ),
+    }
+}
+
 pub fn system(
     kind: ChatKind,
     client: &Client,
@@ -140,7 +150,7 @@ pub fn system(
          # Общие правила для всех клиентов\n{}\n\n\
          # Клиент: {}\nЕсли правила клиента и общие спорят, важнее правила клиента.\n\n{}\n\n\
          # Последние подписи: не повторяй их начало и концовку\n{}\n\n\
-         # Файлы клиента, новые сверху\n{}",
+         # Файлы клиента, новые сверху\n{}{}",
         if kind == ChatKind::About {
             RECON.to_owned()
         } else {
@@ -152,6 +162,7 @@ pub fn system(
         or(about, "О клиенте пока ничего не известно."),
         or(&captions.join("\n---\n"), "Пока нет."),
         or(&files, "Пока нет."),
+        instructions(client),
     )
 }
 
@@ -190,11 +201,12 @@ pub fn topics(
          - title — сама тема, 2–5 слов. reason — почему сейчас, 2–6 слов: «7 января, пора снимать», «спрашивают в отзывах».\n\
          - Дату события бери только из документа или найденного источника.\n\n\
          # Общие праздники на два месяца\n{}\n\n# Недавние посты\n{}\n\n# Отвергнутые темы\n{}\n\n\
-         # Общие правила\n{shared}\n\n# О клиенте\n{about}",
+         # Общие правила\n{shared}\n\n# О клиенте\n{about}{}",
         client.name,
         list(holidays),
         list(posts.to_vec()),
         list(client.rejected_topics.clone()),
+        instructions(client),
     )
 }
 
