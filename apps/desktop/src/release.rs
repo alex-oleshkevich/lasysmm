@@ -802,7 +802,7 @@ impl Workspace {
     }
 
     /// Правый низ редактора: скачать, запланировать или заменить.
-    pub fn release_corner(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub fn release_corner(&self, is_tight: bool, cx: &mut Context<Self>) -> Option<Div> {
         let chat = self.chat()?;
         let c = colors(cx);
         let n = chat.version?;
@@ -827,8 +827,8 @@ impl Workspace {
                     div()
                         .text_color(c.dim)
                         .whitespace_nowrap()
-                        .map(|note| match scene.is_video() {
-                            // Посередине стоит плеер: подпись идёт строкой над кнопками.
+                        .map(|note| match scene.is_video() || is_tight {
+                            // Внизу тесно или стоит плеер: подпись идёт строкой над кнопками.
                             true => note.absolute().right_0().bottom(px(42.0)),
                             false => note.mr(px(6.0)),
                         })

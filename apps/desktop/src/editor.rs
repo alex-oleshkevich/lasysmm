@@ -55,7 +55,8 @@ impl Workspace {
         let is_replacing = self.chat().is_some_and(|chat| {
             chat.status == Status::Scheduled && chat.kit.as_ref().map(|kit| kit.version) != chat.version
         });
-        let beside = if is_replacing { 432.0 } else { 217.0 };
+        // Справа кнопки расписания, слева версия с отменой: берётся широкая сторона.
+        let beside = if is_replacing { 432.0 } else { 236.0 };
         let is_crowded = scene.slides.len() as f32 * 86.0 / 2.0 + beside > room_w / 2.0;
 
         // Панель под кадром и низ, на котором стоят кнопки.
@@ -118,7 +119,7 @@ impl Workspace {
             }))
             .children(self.timeline(room_w, cx).filter(|_| scene.is_video()))
             .child(self.versions_menu(cx).bottom(px(bottom)))
-            .children(self.release_corner(cx).map(|corner| corner.bottom(px(bottom))))
+            .children(self.release_corner(room_w < 700.0, cx).map(|corner| corner.bottom(px(bottom))))
             .children(self.crop_bar(bottom, cx))
             .children(self.slide_menu(cx))
             .into_any_element()
