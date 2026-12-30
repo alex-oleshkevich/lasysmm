@@ -366,11 +366,8 @@ impl Workspace {
             .gap(px(10.0))
             .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Раздел «{section}»")))
             .child(
-                TextView::markdown(
-                    SharedString::from(format!("proposal-{:?}-{i}", self.place)),
-                    text.to_owned(),
-                )
-                .selectable(true),
+                ui::markdown(SharedString::from(format!("proposal-{:?}-{i}", self.place)), text.to_owned())
+                    .selectable(true),
             )
             .child(answer)
     }
@@ -380,7 +377,7 @@ impl Workspace {
             Place::Chat(id) => id,
             _ => 0,
         };
-        TextView::markdown(SharedString::from(format!("words-{id}-{i}")), text.to_owned()).selectable(true)
+        ui::markdown(SharedString::from(format!("words-{id}-{i}")), text.to_owned()).selectable(true)
     }
 
     fn ideas(

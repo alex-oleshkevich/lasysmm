@@ -2,7 +2,6 @@ use gpui::{
     AnyElement, Context, Entity, FontWeight, ImageSource, Subscription, Window, div, prelude::*, px, rems,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
-use gpui_component::text::TextView;
 use lasysmm_core::about;
 use lasysmm_core::model::Message;
 
@@ -107,7 +106,7 @@ impl Workspace {
                     .cursor_text()
                     .on_click(cx.listener(|view, _, window, cx| view.edit_about(window, cx)))
                     .child(
-                        TextView::markdown(("about", id as u64), store.about(id))
+                        ui::markdown(("about", id as u64), store.about(id))
                             .image_source(move |uri| match store.file(id, uri) {
                                 Ok(path) => ImageSource::from(path),
                                 Err(_) => ImageSource::from(std::path::PathBuf::new()),
