@@ -243,6 +243,9 @@ pub enum Message {
         section: String,
         other: String,
         is_returned: bool,
+        /// Текст из документа, пока обмен не закончен.
+        #[serde(default)]
+        kept: Option<String>,
     },
     /// Встречается только в старых чатах: раньше агент спрашивал, прежде чем менять документ.
     Proposal {

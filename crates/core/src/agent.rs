@@ -294,30 +294,29 @@ pub fn answer_proposal(store: &Store, chat_id: i64, message: usize, is_accepted:
 
 /// Прежний и новый текст раздела меняются местами, поэтому не теряется ни один.
 pub fn swap_section(store: &Store, chat_id: i64, message: usize) -> Result<()> {
-    let mut before = None;
-    let saved = store.edit_about(store.chat(chat_id)?.client_id, |about| {
-        // Текст из документа ложится в чат раньше, чем документ изменится: сбой его не потеряет.
+    store.edit_about(store.chat(chat_id)?.client_id, |about| {
+        // Пока документ не записан, в чате лежат оба текста: обрыв на любом шаге не потеряет ни один.
         store.edit_chat(chat_id, |chat| {
-            let Some(Message::Rewritten { section, other, is_returned }) = chat.messages.get_mut(message)
-            else {
+            let Some(Message::Rewritten { section, other, kept, .. }) = chat.messages.get_mut(message) else {
                 return about.to_owned();
             };
-            let new = about::set_section(about, section, other);
             let now = about::section(about, section).unwrap_or_default();
-            before = Some(std::mem::replace(other, now));
-            *is_returned = !*is_returned;
-            new
-        })
-    });
-    if let (Err(_), Some(text)) = (&saved, before) {
-        store.edit_chat(chat_id, |chat| {
-            if let Some(Message::Rewritten { other, is_returned, .. }) = chat.messages.get_mut(message) {
-                *other = text;
-                *is_returned = !*is_returned;
+            // Прошлый обмен оборвался уже после записи документа: остаётся его закончить.
+            if kept.is_some() && now == *other {
+                return about.to_owned();
             }
-        })?;
-    }
-    saved.map(|_| ())
+            *kept = Some(now);
+            about::set_section(about, section, other)
+        })
+    })?;
+    store.edit_chat(chat_id, |chat| {
+        if let Some(Message::Rewritten { other, is_returned, kept, .. }) = chat.messages.get_mut(message)
+            && let Some(text) = kept.take()
+        {
+            *other = text;
+            *is_returned = !*is_returned;
+        }
+    })
 }
 
 /// Выбор захода сразу делает версию: превью уже собрано, модель не нужна.
@@ -1070,8 +1069,11 @@ impl Work {
         let mut said = String::new();
         for message in chat.messages.iter().skip(chat.foreign).rev() {
             match message {
-                Message::User { text, .. } if said.is_empty() => {
+                Message::User { text, marks, .. } if said.is_empty() => {
                     said = text.to_lowercase();
+                    for mark in marks {
+                        said += &format!(" {}", mark.text.to_lowercase());
+                    }
                     let first = said.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default();
                     if !["да", "ага", "угу", "давай", "ок", "конечно"].contains(&first)
                     {
@@ -1141,16 +1143,20 @@ impl Work {
 
     /// Возвращает, изменился ли документ. `part` человек увидит в уведомлении.
     fn edit_about(&self, part: &str, edit: impl FnOnce(&str) -> Result<String>) -> Result<bool> {
-        let is_changed = self.store.edit_about(self.client_id()?, |about| {
+        let client_id = self.client_id()?;
+        // Замок держим до конца записи: «Остановить» дождётся её и назовёт раздел в уведомлении.
+        let mut running = self.agents.running();
+        let running = running
+            .get_mut(&self.chat_id)
+            .filter(|running| running.run == self.run)
+            .context("работу остановили")?;
+        let is_changed = self.store.edit_about(client_id, |about| {
             let new = edit(about)?;
             self.check_addresses(&new)?;
             Ok(new)
         })?;
         let part = short(part);
-        if is_changed
-            && let Some(running) = self.agents.running().get_mut(&self.chat_id)
-            && !running.updated.iter().any(|other| other.to_lowercase() == part.to_lowercase())
-        {
+        if is_changed && !running.updated.iter().any(|other| other.to_lowercase() == part.to_lowercase()) {
             running.updated.push(part);
         }
         Ok(is_changed)
@@ -1161,33 +1167,35 @@ impl Work {
         if section.is_empty() || section.contains(char::is_control) {
             bail!("название раздела — одна непустая строка");
         }
-        let mut has_card = false;
+        let mut card = None;
         let saved = self.edit_about(section, |about| {
             let new = edit(about);
             self.check_addresses(&new)?;
             let body = |text| about::section(text, section).unwrap_or_default();
             let (old, now) = (body(about), body(&new));
             if old == now {
-                return Ok(new);
+                return Ok(about.to_owned());
             }
             let mut written = self.written.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let is_own = written.insert(section.to_lowercase(), now).as_ref() == Some(&old);
             if !is_own && !about::is_empty(&old) {
                 // Прежний текст ложится в чат раньше, чем документ изменится: ни сбой, ни «Остановить» его не потеряют.
-                self.store.edit_chat(self.chat_id, |chat| {
-                    chat.messages.push(Message::Rewritten {
-                        section: section.into(),
-                        other: old,
-                        is_returned: false,
-                    });
-                })?;
-                has_card = true;
+                let message = Message::Rewritten {
+                    section: section.into(),
+                    other: old,
+                    is_returned: false,
+                    kept: None,
+                };
+                self.store.say(self.chat_id, message.clone())?;
+                card = Some(message);
             }
             Ok(new)
         });
-        if saved.is_err() && has_card {
+        if saved.is_err() && card.is_some() {
             self.store.edit_chat(self.chat_id, |chat| {
-                chat.messages.pop_if(|message| matches!(message, Message::Rewritten { .. }))
+                if let Some(at) = chat.messages.iter().rposition(|message| Some(message) == card.as_ref()) {
+                    chat.messages.remove(at);
+                }
             })?;
         }
         saved
@@ -1195,7 +1203,10 @@ impl Work {
 
     fn write_about(&self, asked: WriteAbout) -> Result<Done, Failed> {
         let is_study = self.store.chat(self.chat_id)?.kind == ChatKind::About;
-        if !is_study && is_told_to_forget(&self.said()?) {
+        let said = self.said()?;
+        // «Не учитывай старый сайт» говорит о разведке, а не о том, что ничего не записывать.
+        let is_refused = if is_study { is_told_not_to_write(&said) } else { is_told_to_forget(&said) };
+        if is_refused {
             return Err(anyhow!("человек просил не запоминать: в документ это не пиши").into());
         }
         let is_changed = self
@@ -1776,6 +1787,15 @@ fn plain(text: &str) -> String {
 
 /// «Не запоминай» и «запоминать не надо», но не «не забудь записать» и не «не помню».
 fn is_told_to_forget(said: &str) -> bool {
+    is_told_not_to_write(said) || is_refused(said, &["помнить", "учит", "учес"], &["учитыв"])
+}
+
+fn is_told_not_to_write(said: &str) -> bool {
+    is_refused(said, &["запомин", "запомн", "запис"], &["запомин", "записыв"])
+}
+
+/// `whole` — начала слов на «ть», `short` — остальных.
+fn is_refused(said: &str, whole: &[&str], short: &[&str]) -> bool {
     let words: Vec<&str> = said.split_whitespace().collect();
     let is_no = |at: usize| {
         let is_reminder =
@@ -1785,10 +1805,9 @@ fn is_told_to_forget(said: &str) -> bool {
     let is_one = |word: &str, stems: &[&str]| stems.iter().any(|stem| word.starts_with(stem));
     words.iter().enumerate().any(|(at, word)| {
         if word.ends_with("ть") {
-            is_one(word, &["запомин", "запомн", "запис", "помн", "учит", "учес"])
-                && (at.saturating_sub(3)..=at + 1).any(is_no)
+            is_one(word, whole) && (at.saturating_sub(3)..=at + 1).any(is_no)
         } else {
-            is_one(word, &["запомин", "записыв", "учитыв"]) && at > 0 && is_no(at - 1)
+            is_one(word, short) && at > 0 && is_no(at - 1)
         }
     })
 }
@@ -1883,6 +1902,9 @@ mod tests {
         ] {
             assert!(is_told_to_forget(&plain(said)), "{said}");
         }
+        assert!(is_told_to_forget(&plain("не учитывай старый сайт")));
+        assert!(!is_told_not_to_write(&plain("не учитывай старый сайт")));
+        assert!(is_told_not_to_write(&plain("эту цену не запоминай")));
     }
 
     #[test]
@@ -1897,10 +1919,12 @@ mod tests {
         };
         let read = || about::section(&store.about(client), "Бизнес").unwrap();
         write("Новое.");
-        let card =
-            Message::Rewritten {
-                section: "Бизнес".into(), other: "Прежнее.".into(), is_returned: false
-            };
+        let card = Message::Rewritten {
+            section: "Бизнес".into(),
+            other: "Прежнее.".into(),
+            is_returned: false,
+            kept: None,
+        };
         store.edit_chat(chat, |chat| chat.messages.push(card)).unwrap();
         write("Новое, и моя правка.");
         swap_section(&store, chat, 0).unwrap();
@@ -1916,6 +1940,14 @@ mod tests {
         assert!(
             matches!(&messages[0], Message::Rewritten { other, is_returned: false, .. } if other == "Прежнее.")
         );
+
+        // Документ записан, а приложение закрылось раньше, чем это попало в чат.
+        fs::remove_dir_all(store.client_dir(client).join("about.md.part")).unwrap();
+        write("Прежнее.");
+        swap_section(&store, chat, 0).unwrap();
+        assert_eq!(read(), "Прежнее.");
+        swap_section(&store, chat, 0).unwrap();
+        assert_eq!(read(), "Новое, и моя правка.");
         fs::remove_dir_all(root).unwrap();
     }
 }
