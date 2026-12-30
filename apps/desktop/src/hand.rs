@@ -25,7 +25,7 @@ actions!(
     ]
 );
 
-const PANEL_W: f32 = 560.0;
+const PANEL_W: f32 = 600.0;
 const PANEL_H: f32 = 44.0;
 /// Ближе этого, в точках экрана, текст прилипает.
 const SNAP: f32 = 6.0;
@@ -907,9 +907,8 @@ impl Workspace {
             .text_size(px(13.0))
             .font_weight(FontWeight::NORMAL)
             .child(
-                ui::quiet("font", "Шрифт", cx)
+                ui::quiet("font", text.font.clone(), cx)
                     .px(px(6.0))
-                    .child(text.font.clone())
                     .child(ui::icon("chevron-down", 14.0, c.ink))
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.hand.is_picking_font = !view.hand.is_picking_font;
@@ -920,19 +919,19 @@ impl Workspace {
                 div()
                     .flex()
                     .items_center()
-                    .child(ui::quiet("smaller", "Меньше", cx).px(px(6.0)).child("−").on_click(cx.listener(
+                    .child(ui::quiet("smaller", "−", cx).px(px(6.0)).on_click(cx.listener(
                         move |view, _, _, cx| {
                             view.change_text(|text| text.size = (size / 1.1).max(0.015), cx)
                         },
                     )))
                     .child(format!("{:.0}", size * 1080.0))
-                    .child(ui::quiet("bigger", "Больше", cx).px(px(6.0)).child("+").on_click(cx.listener(
+                    .child(ui::quiet("bigger", "+", cx).px(px(6.0)).on_click(cx.listener(
                         move |view, _, _, cx| view.change_text(|text| text.size = (size * 1.1).min(0.4), cx),
                     ))),
             )
             .child(div().flex().gap(px(4.0)).children(colors_row))
             .child(
-                ui::quiet("align", "Выравнивание", cx).px(px(6.0)).child(align_name).on_click(
+                ui::quiet("align", align_name, cx).px(px(6.0)).on_click(
                     cx.listener(move |view, _, _, cx| view.change_text(|text| text.align = align, cx)),
                 ),
             )
@@ -940,7 +939,6 @@ impl Workspace {
                 ui::quiet("box", "Плашка", cx)
                     .px(px(6.0))
                     .when(has_box, |button| button.bg(c.stage))
-                    .child("Плашка")
                     .on_click(cx.listener(move |view, _, _, cx| {
                         let new = (!has_box).then(|| box_color.to_owned());
                         view.change_text(|text| text.box_color = new, cx);
@@ -949,13 +947,11 @@ impl Workspace {
             .child(
                 ui::quiet("mark-text", "Метка", cx)
                     .px(px(6.0))
-                    .child("Метка")
                     .on_click(cx.listener(|view, _, window, cx| view.mark_picked(window, cx))),
             )
             .child(
                 ui::quiet("remove-text", "Удалить", cx)
                     .px(px(6.0))
-                    .child("Удалить")
                     .on_click(cx.listener(|view, _, _, cx| view.remove_picked(cx))),
             )
             .children(fonts)

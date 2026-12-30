@@ -377,7 +377,6 @@ impl Workspace {
             before.filter(|_| current == Some(n)).map(|before| {
                 ui::quiet(("back", n as usize), "Вернуть", cx)
                     .text_color(c.ink)
-                    .child("Вернуть")
                     .on_click(cx.listener(move |view, _, _, cx| view.set_version(before, cx)))
             }),
         )
