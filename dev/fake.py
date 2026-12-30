@@ -184,6 +184,10 @@ def answer(messages):
             {"file": f, "trick": t} for f, t in zip(names, tricks)]})]
     if "карусель" in words:
         if not results:
+            return "Вспоминаю, что держит внимание в карусели.", [("open_skill", {"name": "carousel-writer"})]
+        if len(results) == 1:
+            return "Смотрю, как писать кадры.", [("open_skill", {"name": "carousel-writer/references/slide-craft.md"})]
+        if len(results) == 2:
             heads = ["Хлеб живёт четыре дня", "Держите в ткани", "Не в плёнке", "Режьте перед едой", "Зачерствел? В гренки"]
             return "На каждом кадре один совет.", [("build", {
                 "title": "Как хранить хлеб", "note": "первая", "comment": "",
@@ -194,7 +198,9 @@ def answer(messages):
                     for i, head in enumerate(heads)]}})]
         return "Пять кадров, на каждом один совет.", []
     if "сторис" in words:
-        if not results:
+        if len(results) < 2:
+            return "Ищу приёмы для сторис.", [("open_skill", {"name": ("stories", "ig-story")[len(results)]})]
+        if len(results) == 2:
             return "Собираю вертикальный кадр.", [("build", {
                 "title": "Сторис про скидку", "note": "первая", "caption": "", "comment": "",
                 "scene": {"format": "story", "slides": [
@@ -530,7 +536,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if LOG:
             with open(LOG, "a") as log:
-                log.write(re.sub(r"base64,[A-Za-z0-9+/=]+", "base64,…", json.dumps(messages[1:], ensure_ascii=False)) + "\n")
+                log.write(re.sub(r"base64,[A-Za-z0-9+/=]+", "base64,…", json.dumps(
+                    [*messages[1:], {"tools": [tool["function"]["name"] for tool in body.get("tools", [])]}], ensure_ascii=False)) + "\n")
         said = next(text_of(m) for m in reversed(messages) if is_said(m))
         time.sleep(DELAY)
         is_sound = any(part["type"] == "input_audio" for m in messages if isinstance(m.get("content"), list) for part in m["content"])
