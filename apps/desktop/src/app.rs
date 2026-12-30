@@ -9,6 +9,7 @@ use gpui::{
     FocusHandle, FontWeight, Hsla, MouseButton, Pixels, ScrollHandle, SpringAnimation, SpringConfig,
     Subscription, Task, TitlebarOptions, Window, actions, div, point, prelude::*, px,
 };
+use gpui_base::ElementExt as _;
 use gpui_component::input::{InputEvent, RopeExt, TextareaState};
 use gpui_component::resizable::{HandleEdge, resize_handle};
 use gpui_component::{TitleBar, window_paddings};
@@ -1286,23 +1287,27 @@ impl Workspace {
         self.schedule.moved.clear();
     }
 
-    /// Узкая часть страницы проявляется на месте, фон под ней стоит.
-    pub fn steady(&self, id: &'static str, back: Hsla, part: impl IntoElement) -> Div {
+    /// Узкая часть страницы проявляется на месте, фон под ней стоит. Выделение текста из части не выходит.
+    pub fn steady(&self, id: &'static str, back: Hsla, part: impl IntoElement) -> AnyElement {
         let back = div().flex_none().h_full().bg(back);
-        if self.turns == 0 {
-            return back.child(part);
-        }
-        back.child(ui::appear((id, self.turns), 180, (0.0, 0.0), div().h_full().child(part)))
+        let back = if self.turns == 0 {
+            back.child(part)
+        } else {
+            back.child(ui::appear((id, self.turns), 180, (0.0, 0.0), div().h_full().child(part)))
+        };
+        back.contain_text_selection(id).into_any_element()
     }
 
     /// Широкая часть проявляется, приходя со сдвига.
-    pub fn arriving(&self, id: &'static str, shift: f32, back: Hsla, part: impl IntoElement) -> Div {
+    pub fn arriving(&self, id: &'static str, shift: f32, back: Hsla, part: impl IntoElement) -> AnyElement {
         let back = div().flex_1().min_w_0().h_full().flex().overflow_hidden().bg(back);
-        if self.turns == 0 {
-            return back.child(part);
-        }
-        let part = div().flex_1().min_w_0().h_full().flex().child(part);
-        back.child(ui::appear((id, self.turns), 180, (shift, 0.0), part))
+        let back = if self.turns == 0 {
+            back.child(part)
+        } else {
+            let part = div().flex_1().min_w_0().h_full().flex().child(part);
+            back.child(ui::appear((id, self.turns), 180, (shift, 0.0), part))
+        };
+        back.contain_text_selection(id).into_any_element()
     }
 
     /// Календарю остаётся не меньше 800 пикселей: в узких днях обрезается «Подобрать тему».
@@ -1453,7 +1458,7 @@ impl Render for Workspace {
                         view.attach(paths.paths().to_vec(), window, cx);
                     }))
             })
-            .child(self.bar(window, cx))
+            .child(self.bar(window, cx).contain_text_selection("bar"))
             .children(self.close_warning.clone().map(|warning| {
                 div()
                     .flex_none()

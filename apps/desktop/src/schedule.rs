@@ -5,6 +5,7 @@ use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, Entity, FontWeight, Subscription, Window, div,
     prelude::*, px,
 };
+use gpui_base::ElementExt as _;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use lasysmm_core::model::{Chat, ChatKind, Client, Status};
 use lasysmm_core::planner::{Reply, Undo};
@@ -468,6 +469,7 @@ impl Workspace {
                     .children(cards)
                     .children(ask),
             )
+            .contain_text_selection(("day-text", id))
             .into_any_element()
     }
 

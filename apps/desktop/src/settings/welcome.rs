@@ -4,6 +4,7 @@ use gpui::{
     AnyElement, Context, Div, EventEmitter, FontWeight, SharedString, Stateful, Window, div, img, prelude::*,
     px, relative, rgb,
 };
+use gpui_base::ElementExt as _;
 use gpui_component::input::Input;
 use lasysmm_core::RUNTIME;
 use lasysmm_core::login::Login;
@@ -185,7 +186,7 @@ impl SettingsView {
             .on_action(cx.listener(Self::close_models))
             .size_full()
             .flex()
-            .child(left)
+            .child(left.contain_text_selection("steps"))
             .child(
                 div()
                     .w(relative(0.5))
@@ -198,7 +199,8 @@ impl SettingsView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(example(cx)),
+                    .child(example(cx))
+                    .contain_text_selection("example"),
             )
             .into_any_element()
     }
