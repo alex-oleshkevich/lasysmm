@@ -93,6 +93,8 @@ pub fn open_folder(store: &Store, folder: &Path) -> Result<(i64, bool)> {
 /// Ход работы, который видит человек.
 #[derive(Clone, Debug)]
 pub struct Live {
+    /// Номер работы: по нему окно отличает её строки от прошлых.
+    pub run: u64,
     pub lines: Vec<Line>,
     pub now: String,
     pub since: Instant,
@@ -158,7 +160,8 @@ impl Agents {
             }
             let mut runs = self.runs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             *runs += 1;
-            let live = Live { lines: Vec::new(), now: "Думаю".into(), since: Instant::now() };
+            let live =
+                Live { run: *runs, lines: Vec::new(), now: "Думаю".into(), since: Instant::now() };
             running.insert(chat_id, Running { live, updated: Vec::new(), abort: None, run: *runs });
             *runs
         };
@@ -625,6 +628,10 @@ impl Work {
         let line = match result {
             // Это вопрос человеку: видео ещё не снимали.
             Ok(Done::Over(say)) if say == texts::VIDEO_QUESTION => return,
+            // Параллельные сборки получают разные номера: пишем тот, что вышел.
+            Ok(Done::Built(n, _)) => {
+                Line::Did { did: format!("Собрал версию {n}"), failed: false }
+            }
             Ok(_) => Line::Did { did: done, failed: false },
             Err(_) => Line::Did { did: format!("{doing} — не вышло"), failed: true },
         };
@@ -774,25 +781,37 @@ impl Work {
             }
             messages.push(assistant(&text, &reply.calls));
             let next_version = self.store.next_version(self.chat_id)?;
+            let offered = &asked_with;
+            // Модель может позвать и то, чего ей не давали: такой вызов в чат не пишем.
             let labels: Vec<_> = reply
                 .calls
                 .iter()
                 .map(|call| {
                     let is_many = reply.calls.iter().filter(|other| other.name == call.name).count() > 1;
-                    label(&call.name, next_version, is_many)
+                    label(&call.name, next_version, is_many).filter(|_| is_offered(offered, &call.name))
                 })
                 .collect();
-            self.now(labels.iter().flatten().next().map_or("Думаю", |(doing, _)| doing));
+            let running: Vec<_> =
+                labels.iter().map(|label| label.as_ref().map(|(doing, _)| doing.clone())).collect();
+            self.now(running.iter().flatten().next().map_or("Думаю", String::as_str));
+            let running = &Mutex::new(running);
 
-            let offered = &asked_with;
-            let results = join_all(reply.calls.iter().zip(labels).map(|(call, label)| async move {
-                // Модель может позвать и то, чего ей не давали: такой вызов в чат не пишем.
+            let calls = reply.calls.iter().zip(labels).enumerate();
+            let results = join_all(calls.map(|(i, (call, label))| async move {
                 if !is_offered(offered, &call.name) {
                     return Err(Failed::Tool(anyhow!("инструмент {} сейчас недоступен", call.name)));
                 }
                 let result = self.call(call).await;
                 if let Some(label) = label {
                     self.did(label, &result);
+                    let next = {
+                        let mut running = running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        running[i] = None;
+                        running.iter().flatten().next().cloned()
+                    };
+                    if let Some(next) = next {
+                        self.edit_live(|live| live.now = next);
+                    }
                 }
                 result
             }))
@@ -803,7 +822,7 @@ impl Work {
                 let is_source = result.is_ok()
                     && matches!(call.name.as_str(), "find_references" | "insta" | "read_page" | "read_file");
                 let content = match result {
-                    Ok(Done::Text(text)) => text,
+                    Ok(Done::Text(text) | Done::Built(_, text)) => text,
                     Ok(Done::Found(found)) => {
                         self.learn(&found.links.join("\n"))?;
                         found.text
@@ -1711,7 +1730,7 @@ impl Work {
         self.show(Message::Version { n, note: asked.note });
         let kept =
             if is_kept { " Его правка текста осталась на месте." } else { "" };
-        Ok(Done::Text(format!("Версия {n} собрана, человек её видит.{kept}")))
+        Ok(Done::Built(n, format!("Версия {n} собрана, человек её видит.{kept}")))
     }
 
     fn rename(&self, title: &str) -> Result<()> {
@@ -1964,6 +1983,8 @@ fn clip_frames(video: &Path, length: u64, marks: &[Mark]) -> (Vec<Vec<u8>>, Stri
 
 enum Done {
     Text(String),
+    /// Номер собранной версии и ответ модели.
+    Built(u32, String),
     Found(search::Found),
     Look(String, Vec<Value>),
     /// Последнее слово сказано, модель больше не нужна.
@@ -2210,7 +2231,11 @@ fn label(name: &str, next_version: u32, is_many: bool) -> Option<(String, String
         "insta" => ("Смотрю посты в Инстаграме", "Посмотрел посты в Инстаграме"),
         "read_page" => ("Читаю страницу", "Прочитал страницу"),
         "save_picture" => ("Сохраняю снимок", "Сохранил снимок"),
-        "about" | "set_client" | "remember" => ("Записываю", "Записал"),
+        "about" => ("Записываю в «О клиенте»", "Записал в «О клиенте»"),
+        "set_client" => ("Записываю клиента", "Записал клиента"),
+        "remember" => ("Запоминаю", "Запомнил"),
+        "references" => ("Отбираю референсы", "Показал референсы"),
+        "release" => ("Готовлю выпуск", "Подготовил выпуск"),
         _ => return None,
     };
     Some((doing.into(), done.into()))

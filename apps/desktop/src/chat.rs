@@ -280,7 +280,9 @@ impl Workspace {
                             })),
                     )
                     .when(is_open, |steps| {
-                        steps.children(self.steps(&i.to_string(), lines, cx).into_iter().map(|(_, row)| row))
+                        steps.children(
+                            self.steps(&i.to_string(), lines, usize::MAX, cx).into_iter().map(|(_, row)| row),
+                        )
                     })
                     .into_any_element()
             }
@@ -536,7 +538,13 @@ impl Workspace {
     }
 
     /// Действия подряд сворачиваются в одну строку, слова агента их разделяют. Номер — первой строки.
-    fn steps(&self, id: &str, lines: &[Line], cx: &mut Context<Self>) -> Vec<(usize, AnyElement)> {
+    fn steps(
+        &self,
+        id: &str,
+        lines: &[Line],
+        new_from: usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<(usize, AnyElement)> {
         let mut start = 0;
         lines
             .chunk_by(|a, b| matches!((a, b), (Line::Did { .. }, Line::Did { .. })))
@@ -546,14 +554,21 @@ impl Workspace {
                 let row = match group {
                     [Line::Said(text)] => self.words(format!("{id}-{first}"), text).into_any_element(),
                     [Line::Did { did, failed }] => action(did.clone(), *failed, cx).into_any_element(),
-                    _ => self.group(format!("{id}-{first}"), group, cx),
+                    _ => self.group(format!("{id}-{first}"), group, first, new_from, cx),
                 };
                 (first, row)
             })
             .collect()
     }
 
-    fn group(&self, id: String, lines: &[Line], cx: &mut Context<Self>) -> AnyElement {
+    fn group(
+        &self,
+        id: String,
+        lines: &[Line],
+        first: usize,
+        new_from: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let c = colors(cx);
         let actions = lines.iter().filter_map(|line| match line {
             Line::Did { did, failed } => Some((did.as_str(), *failed)),
@@ -561,7 +576,7 @@ impl Workspace {
         });
         let actions: Vec<(&str, bool)> = actions.collect();
         let is_open = self.open_groups.contains(&id);
-        let is_failed = actions.last().is_some_and(|(_, failed)| *failed);
+        let is_failed = actions.iter().any(|(_, failed)| *failed);
         let chevron = if is_open { "chevron-down" } else { "chevron-right" };
         let key = id.clone();
         div()
@@ -582,9 +597,10 @@ impl Workspace {
                     })),
             )
             .when(is_open, |group| {
-                group.children(
-                    actions.iter().map(|(did, failed)| action((*did).to_owned(), *failed, cx).pl(px(25.0))),
-                )
+                group.children(actions.iter().enumerate().map(|(n, (did, failed))| {
+                    let row = action((*did).to_owned(), *failed, cx).pl(px(25.0));
+                    self.fresh_line(("action", first + n), first + n >= new_from, row.into_any_element())
+                }))
             })
             .into_any_element()
     }
@@ -597,10 +613,14 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(9.0))
-            .children(self.steps("live", &live.lines, cx).into_iter().map(|(i, row)| {
-                let row = div().text_color(c.dim).child(row);
-                self.fresh_line(("line", i), i >= self.seen.1, row.into_any_element())
-            }))
+            .children(
+                self.steps(&format!("live-{}", live.run), &live.lines, self.seen.1, cx).into_iter().map(
+                    |(i, row)| {
+                        let row = div().text_color(c.dim).child(row);
+                        self.fresh_line(("line", i), i >= self.seen.1, row.into_any_element())
+                    },
+                ),
+            )
             .child(
                 div().h(px(30.0)).flex().items_center().gap(px(9.0)).child(ui::spinner(16.0, cx)).child(now),
             )
