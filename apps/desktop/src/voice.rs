@@ -48,9 +48,17 @@ impl Voice {
 pub struct Trouble {
     /// Запись остаётся, чтобы не диктовать заново.
     wav: Option<Vec<u8>>,
+    /// Оплаченный текст, который не записался в чужой черновик.
+    said: Option<String>,
     text: String,
     needs_settings: bool,
     at: Target,
+}
+
+impl Trouble {
+    fn can_retry(&self) -> bool {
+        self.wav.is_some() || self.said.is_some()
+    }
 }
 
 impl Workspace {
@@ -102,7 +110,7 @@ impl Workspace {
         }
         let at = self.target();
         // Прошлый отказ без записи больше не нужен, а с записью ждёт «Повторить».
-        if self.troubles.get(&at.key).is_some_and(|old| old.wav.is_none()) {
+        if self.troubles.get(&at.key).is_some_and(|old| !old.can_retry()) {
             self.troubles.remove(&at.key);
         }
         if hub(cx).settings.voice.is_none() {
@@ -126,11 +134,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         // Прежняя запись ждёт «Повторить» со своей причиной, новый отказ без записи встаёт отдельной строкой.
-        if wav.is_none() && self.troubles.get(&at.key).is_some_and(|old| old.wav.is_some()) {
+        if wav.is_none() && self.troubles.get(&at.key).is_some_and(Trouble::can_retry) {
             self.notice = Some(text);
             return cx.notify();
         }
-        self.troubles.insert(at.key, Trouble { wav, text, needs_settings, at });
+        self.troubles.insert(at.key, Trouble { wav, said: None, text, needs_settings, at });
         cx.notify();
     }
 
@@ -201,7 +209,12 @@ impl Workspace {
             if before.is_empty() { said.to_owned() } else { format!("{before} {said}") }
         };
         if at.key != self.draft_key() {
-            return self.edit_draft_of(at.place, at.fresh, cx, |draft| draft.text = join(&draft.text));
+            if !self.edit_draft_of(at.place, at.fresh, cx, |draft| draft.text = join(&draft.text)) {
+                let text = "Расшифровка не сохранилась".into();
+                let said = Some(said.to_owned());
+                self.troubles.insert(at.key, Trouble { wav: None, said, text, needs_settings: false, at });
+            }
+            return;
         }
         let text = join(&self.composer.read(cx).value());
         self.composer.update(cx, |input, cx| {
@@ -227,9 +240,11 @@ impl Workspace {
             return cx.notify();
         }
         match self.troubles.remove(&self.draft_key()) {
+            Some(Trouble { said: Some(said), at, .. }) => self.put_said(&said, at, window, cx),
             Some(Trouble { wav: Some(wav), at, .. }) => self.read_voice(wav, at, window, cx),
-            _ => cx.notify(),
+            _ => {}
         }
+        cx.notify();
     }
 
     /// Микрофон рядом с «Отправить».
@@ -267,8 +282,8 @@ impl Workspace {
     pub fn voice_trouble(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let trouble = self.troubles.get(&self.draft_key())?;
         let c = colors(cx);
-        let (text, has_wav, needs_settings) =
-            (trouble.text.clone(), trouble.wav.is_some(), trouble.needs_settings);
+        let (text, can_retry, needs_settings) =
+            (trouble.text.clone(), trouble.can_retry(), trouble.needs_settings);
         let card = div()
             .p(px(10.0))
             .rounded(px(12.0))
@@ -284,7 +299,7 @@ impl Workspace {
                         .on_click(|_, _, cx| crate::settings::open(cx)),
                 )
             })
-            .when(has_wav, |card| {
+            .when(can_retry, |card| {
                 card.child(
                     ui::outlined("voice-retry", "Повторить", cx)
                         .on_click(cx.listener(|view, _, window, cx| view.retry_voice(window, cx))),

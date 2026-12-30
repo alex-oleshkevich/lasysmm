@@ -149,6 +149,11 @@ impl Workspace {
     fn pick_topic(&mut self, client: i64, date: NaiveDate, window: &mut Window, cx: &mut Context<Self>) {
         self.schedule.asking = None;
         self.open_client(client, window, cx);
+        // Просьба встала бы на место набранного, а расшифровка дописалась бы уже к ней.
+        if self.is_dictating() {
+            self.notice = Some("Голос ещё не стал текстом. Подберите тему, когда он появится в поле".into());
+            return cx.notify();
+        }
         let name = dates::holiday(date).unwrap_or("праздник");
         let text = format!("Пост к {}, {name}. Предложи темы", dates::day_month(date));
         self.composer.update(cx, |input, cx| input.set_value(text, window, cx));

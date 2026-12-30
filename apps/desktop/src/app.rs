@@ -432,7 +432,8 @@ impl Workspace {
         fresh: i64,
         cx: &mut Context<Self>,
         edit: impl FnOnce(&mut Draft),
-    ) {
+    ) -> bool {
+        let mut is_saved = true;
         match place {
             Place::New | Place::NewClient | Place::About | Place::Library if fresh == 0 => {
                 edit(&mut self.fresh)
@@ -447,12 +448,16 @@ impl Workspace {
                         let known = self.clients.iter_mut().chain(&mut self.client);
                         known.filter(|client| client.id == fresh).for_each(|client| *client = saved.clone());
                     }
-                    Err(error) => self.notice = Some(format!("Черновик не сохранился: {error}")),
+                    Err(error) => {
+                        is_saved = false;
+                        self.notice = Some(format!("Черновик не сохранился: {error}"));
+                    }
                 }
             }
             Place::Chat(id) => {
                 let store = &hub(cx).store;
                 if let Err(error) = store.edit_chat(id, |chat| edit(&mut chat.draft)) {
+                    is_saved = false;
                     self.notice = Some(format!("Черновик не сохранился: {error}"));
                 }
                 if let Ok(fresh) = store.chat(id)
@@ -463,6 +468,7 @@ impl Workspace {
             }
         }
         cx.notify();
+        is_saved
     }
 
     pub fn keep_text(&mut self, cx: &mut Context<Self>) {
