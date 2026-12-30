@@ -210,7 +210,7 @@ impl Workspace {
             closing.update(cx, |view, cx| view.may_close(cx)).unwrap_or(true)
         });
         let quitting = cx.weak_entity();
-        cx.on_action(move |_: &Quit, cx| {
+        cx.on_action(move |_: &Quit, cx: &mut App| {
             if quitting.update(cx, |view, cx| view.may_close(cx)).unwrap_or(true) {
                 cx.quit();
             }
