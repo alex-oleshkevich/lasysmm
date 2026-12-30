@@ -708,6 +708,7 @@ fn has_links(dir: &Path) -> Result<bool> {
 /// Папку могли прислать: чужая переписка не даёт агенту прав и не трогает посты других клиентов.
 fn distrust(chat: &mut Chat, known: &[String]) -> Result<()> {
     chat.foreign = chat.messages.len();
+    chat.answered = chat.messages.iter().filter(|message| matches!(message, Message::User { .. })).count();
     chat.made.clear();
     chat.seen.clear();
     let is_name = |name: &str| is_open(Path::new(name)) && Path::new(name).components().count() == 1;

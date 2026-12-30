@@ -130,10 +130,9 @@ impl Agents {
             running.insert(chat_id, Running { live, updated: Vec::new(), abort: None, run: *runs });
             *runs
         };
-        let answered = self.store.edit_chat(chat_id, |chat| {
+        self.store.edit_chat(chat_id, |chat| {
             chat.busy = true;
             chat.drop_messages(|message| matches!(message, Message::Failure { .. }));
-            answered(chat)
         })?;
         let work = Work {
             agents: self.clone(),
@@ -144,7 +143,6 @@ impl Agents {
             shown: Mutex::default(),
             written: Mutex::default(),
             text_fixes: Mutex::default(),
-            answered,
             read: AtomicUsize::default(),
             has_video: AtomicBool::default(),
         };
@@ -205,6 +203,7 @@ impl Agents {
         let _ = self.store.edit_chat(chat_id, |chat| {
             chat.busy = false;
             push_steps(chat, running.live.lines);
+            chat.answered = users(chat).count();
             chat.messages.push(Message::Agent { text: "Остановил.".into() });
         });
         self.tell_updated(chat_id, &running.updated);
@@ -398,14 +397,8 @@ fn users(chat: &Chat) -> impl Iterator<Item = &Message> {
     chat.messages.iter().filter(|message| matches!(message, Message::User { .. }))
 }
 
-fn answered(chat: &Chat) -> usize {
-    let is_answer = |message: &Message| matches!(message, Message::Agent { .. });
-    let end = chat.messages.iter().rposition(is_answer).map_or(0, |at| at + 1).max(chat.foreign);
-    chat.messages.iter().take(end).filter(|message| matches!(message, Message::User { .. })).count()
-}
-
-fn has_refusal(chat: &Chat, answered: usize, is_refusal: fn(&str) -> bool) -> bool {
-    users(chat).skip(answered).any(|message| {
+fn has_refusal(chat: &Chat, is_refusal: fn(&str) -> bool) -> bool {
+    users(chat).skip(chat.answered).any(|message| {
         let Message::User { text, marks, .. } = message else { return false };
         let mut said = marks.iter().map(|mark| &mark.text).chain([text]);
         said.any(|said| is_refusal(&plain(&said.to_lowercase())))
@@ -438,8 +431,6 @@ struct Work {
     /// Разделы, написанные этой работой: возвращать в них нечего.
     written: Mutex<HashMap<String, String>>,
     text_fixes: Mutex<u32>,
-    /// Сколько сообщений человека были до этой работы: на них уже ответили.
-    answered: usize,
     /// Сколько сообщений человека модель уже видела.
     read: AtomicUsize,
     has_video: AtomicBool,
@@ -510,6 +501,7 @@ impl Work {
                 // Незабранное видео уже оплачено: ответ невпопад не должен его потерять.
                 chat.made.retain(|made| made.starts_with(ORDERED));
                 let (read, mut seen) = (self.read.load(Ordering::Relaxed), 0);
+                chat.answered = read;
                 (late, chat.messages) = std::mem::take(&mut chat.messages).into_iter().partition(|message| {
                     let is_user = matches!(message, Message::User { .. });
                     seen += usize::from(is_user);
@@ -1160,7 +1152,7 @@ impl Work {
     /// «Не запоминай» действует до конца работы, что бы человек ни дописал потом.
     fn is_refused(&self, is_refusal: fn(&str) -> bool) -> Result<bool> {
         let chat = self.store.chat(self.chat_id)?;
-        Ok(has_refusal(&chat, self.answered, is_refusal) || is_refusal(&self.said()?))
+        Ok(has_refusal(&chat, is_refusal) || is_refusal(&self.said()?))
     }
 
     fn check_may_write(&self) -> Result<()> {
@@ -1948,21 +1940,23 @@ mod tests {
             version: None,
             files: Vec::new(),
         };
+        let agent = |text: &str| Message::Agent { text: text.into() };
         let failure = Message::Failure { text: String::new(), fix: Fix::Retry };
-        let mut chat =
-            Chat { messages: vec![user("Не запоминай"), failure], foreign: 2, ..Chat::default() };
-        chat.messages.push(user("Запомни цвет, а цену не запоминай"));
+        let messages = vec![user("Не запоминай"), failure];
+        let mut chat = Chat { messages, foreign: 2, answered: 1, ..Chat::default() };
+        chat.messages.push(user("Сделай ярче"));
         chat.drop_messages(|message| matches!(message, Message::Failure { .. }));
-        let before = answered(&chat);
-        assert_eq!((chat.foreign, before), (1, 1));
-        chat.messages.push(user("Сделай заголовок крупнее"));
-        assert!(has_refusal(&chat, before, is_told_to_forget));
-        chat.messages.extend([Message::Agent { text: "Готово.".into() }, user("Запомни цену")]);
-        assert!(!has_refusal(&chat, answered(&chat), is_told_to_forget));
+        assert_eq!(chat.foreign, 1);
+        assert!(!has_refusal(&chat, is_told_to_forget));
+        // Вопрос агента встал после двух сообщений, которых он ещё не читал.
+        chat.messages.extend([user("Цену не запоминай"), user("Заголовок крупнее"), agent("Снимаем?")]);
+        assert!(has_refusal(&chat, is_told_to_forget));
+        chat.answered = users(&chat).count();
+        assert!(!has_refusal(&chat, is_told_to_forget));
         let marks =
             vec![Mark { text: "Здесь на ты, не запоминай".into(), ..Mark::default() }];
         chat.messages.push(Message::User { text: String::new(), marks, version: None, files: Vec::new() });
-        assert!(has_refusal(&chat, answered(&chat), is_told_to_forget));
+        assert!(has_refusal(&chat, is_told_to_forget));
     }
 
     #[test]

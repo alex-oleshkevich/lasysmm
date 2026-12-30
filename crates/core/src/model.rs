@@ -138,6 +138,8 @@ pub struct Chat {
     pub messages: Vec<Message>,
     /// Столько первых сообщений пришло вместе с папкой: просьбами человека они не считаются.
     pub foreign: usize,
+    /// На столько первых сообщений человека агент уже ответил.
+    pub answered: usize,
     pub caption: String,
     pub comment: String,
     pub version: Option<u32>,
