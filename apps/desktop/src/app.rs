@@ -11,7 +11,7 @@ use gpui::{
 };
 use gpui_component::TitleBar;
 use gpui_component::input::{InputEvent, RopeExt, TextareaState};
-use lasysmm_core::agent::{add_client, answer_proposal, choose_idea, open_folder};
+use lasysmm_core::agent::{add_client, answer_proposal, choose_idea, open_folder, swap_section};
 use lasysmm_core::model::{Chat, ChatKind, Client, Draft, Mark, Message, Version};
 use lasysmm_core::store::{Store, write_whole};
 use lasysmm_core::{media, render, search};
@@ -589,6 +589,15 @@ impl Workspace {
                 Some("В этой карточке есть адрес сайта. Если он нужен, напишите его в чат сами".into());
         }
         hides
+    }
+
+    pub fn swap_section(&mut self, message: usize, cx: &mut Context<Self>) {
+        let Place::Chat(id) = self.place else { return };
+        self.save_about(cx);
+        if let Err(error) = swap_section(&hub(cx).store, id, message) {
+            self.notice = Some(format!("Документ не сохранился: {error}"));
+        }
+        cx.notify();
     }
 
     pub fn take_topic(&mut self, title: String, window: &mut Window, cx: &mut Context<Self>) {

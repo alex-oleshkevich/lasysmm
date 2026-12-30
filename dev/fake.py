@@ -551,7 +551,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": {"message": "No endpoints found that support input audio", "code": 404}})
             return
         for word, status in (("нет денег", 402), ("упади", 500)):
-            if word in said:
+            # «Обнови документ, потом упади» падает уже после первого инструмента.
+            if word in said and ("потом" not in said or messages[-1]["role"] == "tool"):
                 self.send_json(status, {"error": {"message": word, "code": status}})
                 return
         is_music = "audio" in body.get("modalities", [])

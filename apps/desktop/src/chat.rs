@@ -264,6 +264,25 @@ impl Workspace {
             Message::Proposal { section, text, accepted } => {
                 self.proposal(i, section, text, *accepted, cx).into_any_element()
             }
+            Message::Rewritten { section, is_returned, .. } => {
+                let (text, label) = if *is_returned {
+                    (format!("В разделе «{section}» прежний текст"), "Взять новый")
+                } else {
+                    (format!("Раздел «{section}» обновлён"), "Вернуть")
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(div().min_w_0().text_color(c.dim).child(text))
+                    .child(
+                        ui::quiet(("swap", i), label, cx)
+                            .flex_none()
+                            .on_click(cx.listener(move |view, _, _, cx| view.swap_section(i, cx))),
+                    )
+                    .into_any_element()
+            }
             Message::Release => self.release_card(cx),
             Message::Offer { text, fix } => div()
                 .p(px(14.0))

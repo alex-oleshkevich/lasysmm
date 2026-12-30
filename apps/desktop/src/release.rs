@@ -44,19 +44,30 @@ fn server(cx: &App) -> anyhow::Result<Server> {
     Server::of(hub(cx).settings.server.as_deref())
 }
 
+fn notify(title: String, text: String) {
+    RUNTIME.spawn_blocking(move || {
+        // Рабочий стол на Linux читает текст как разметку, а слова в нём бывают чужие.
+        let text = text.replace('<', "");
+        let shown = notify_rust::Notification::new().appname("lasysmm").summary(&title).body(&text).show();
+        if let Err(error) = shown {
+            tracing::warn!(%error, "уведомление не показалось");
+        }
+    });
+}
+
+pub fn notify_updated(client: &str, sections: &str) {
+    notify(format!("Документ о клиенте «{client}» обновлён"), sections.into());
+}
+
 /// Сверка с сервером публикации. Он выкладывает и без нас, здесь только узнаём итог.
 pub fn sync(cx: &mut App) {
     let hub = hub(cx).clone();
     if let Ok(due) = hub.releases.due() {
         for chat in due {
-            RUNTIME.spawn_blocking(move || {
-                notify_rust::Notification::new()
-                    .appname("lasysmm")
-                    .summary(&format!("Пора выложить «{}»", chat.title))
-                    .body("Файл и подпись готовы, откройте пост в приложении")
-                    .show()
-                    .map(|_| ())
-            });
+            notify(
+                format!("Пора выложить «{}»", chat.title),
+                "Файл и подпись готовы, откройте пост в приложении".into(),
+            );
         }
     }
     // Посты, которые уже на сервере, выйдут и после выключения публикации: за ними следим дальше.
@@ -77,17 +88,7 @@ pub fn sync(cx: &mut App) {
                         Some(trouble) if trouble.is_lost => format!("«{}» не в расписании", chat.title),
                         _ => format!("«{}» не вышел", chat.title),
                     };
-                    let text = chat.trouble.map(|trouble| trouble.text).unwrap_or_default();
-                    let _ = RUNTIME
-                        .spawn_blocking(move || {
-                            notify_rust::Notification::new()
-                                .appname("lasysmm")
-                                .summary(&title)
-                                .body(&text)
-                                .show()
-                                .map(|_| ())
-                        })
-                        .await;
+                    notify(title, chat.trouble.map(|trouble| trouble.text).unwrap_or_default());
                 }
             }
             Err(error) => {

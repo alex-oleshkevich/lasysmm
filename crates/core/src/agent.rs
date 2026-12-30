@@ -78,15 +78,18 @@ pub struct Agents {
     running: Mutex<HashMap<i64, Running>>,
     runs: Mutex<u64>,
     preparing: Mutex<HashSet<i64>>,
+    /// Имя клиента и что поменялось в документе о нём.
+    on_update: fn(&str, &str),
 }
 
 impl Agents {
-    pub fn new(store: Arc<Store>) -> Arc<Self> {
+    pub fn new(store: Arc<Store>, on_update: fn(&str, &str)) -> Arc<Self> {
         Arc::new(Self {
             store,
             running: Mutex::default(),
             runs: Mutex::default(),
             preparing: Mutex::default(),
+            on_update,
         })
     }
 
@@ -137,6 +140,7 @@ impl Agents {
             run,
             shown: Mutex::default(),
             written: Mutex::default(),
+            updated: Mutex::default(),
             text_fixes: Mutex::default(),
             read: AtomicUsize::default(),
             has_video: AtomicBool::default(),
@@ -279,6 +283,23 @@ pub fn answer_proposal(store: &Store, chat_id: i64, message: usize, is_accepted:
     })
 }
 
+/// Прежний и новый текст раздела меняются местами, поэтому не теряется ни один.
+pub fn swap_section(store: &Store, chat_id: i64, message: usize) -> Result<()> {
+    let chat = store.chat(chat_id)?;
+    let Some(Message::Rewritten { section, other, .. }) = chat.messages.get(message) else {
+        return Ok(());
+    };
+    let text = store.about(chat.client_id);
+    let now = about::section(&text, section).unwrap_or_default();
+    store.save_about(chat.client_id, &about::set_section(&text, section, other))?;
+    store.edit_chat(chat_id, |chat| {
+        if let Some(Message::Rewritten { other, is_returned, .. }) = chat.messages.get_mut(message) {
+            *other = now;
+            *is_returned = !*is_returned;
+        }
+    })
+}
+
 /// Выбор захода сразу делает версию: превью уже собрано, модель не нужна.
 pub fn choose_idea(store: &Store, chat_id: i64, message: usize, index: usize) -> Result<()> {
     let chat = store.chat(chat_id)?;
@@ -379,8 +400,9 @@ struct Work {
     run: u64,
     /// Карточки этой работы: встают в чат после текста ответа.
     shown: Mutex<Vec<Message>>,
-    /// Разделы, написанные этой работой: их она может переписать без спроса.
+    /// Разделы, написанные этой работой: возвращать в них нечего.
     written: Mutex<HashMap<String, String>>,
+    updated: Mutex<Vec<String>>,
     text_fixes: Mutex<u32>,
     /// Сколько сообщений человека модель уже видела.
     read: AtomicUsize,
@@ -487,6 +509,12 @@ impl Work {
             chat.messages.extend(late);
             (chat.kind, has_late)
         });
+        let updated = std::mem::take(&mut *self.updated.lock().unwrap_or_else(|p| p.into_inner()));
+        if !updated.is_empty()
+            && let Ok(client) = self.client_id().and_then(|id| self.store.client(id))
+        {
+            (self.agents.on_update)(&client.name, &updated.join(", "));
+        }
         let (kind, has_late) = done.unwrap_or_default();
         (is_answer && kind == ChatKind::About, has_late)
     }
@@ -721,6 +749,14 @@ impl Work {
                     };
                     format!("Предложил раздел «{section}»: {text}\n({answer})")
                 }
+                Message::Rewritten { section, is_returned, .. } => {
+                    let answer = if *is_returned {
+                        " Человек вернул прежний текст."
+                    } else {
+                        ""
+                    };
+                    format!("Обновил раздел «{section}».{answer}")
+                }
                 Message::Release => "Показал карточку выпуска.".into(),
                 Message::Steps { .. } | Message::Offer { .. } | Message::Failure { .. } => continue,
             };
@@ -953,7 +989,7 @@ impl Work {
                 let client = self.store.client(id)?;
                 if client.is_named && client.name != name && !self.asked_for(&[&name.to_lowercase()])? {
                     return Err(anyhow!(
-                        "клиента уже зовут «{}»; другое имя — только если его назвал человек, спроси его",
+                        "клиента уже зовут «{}»; другое имя — только если его назвал человек",
                         client.name
                     )
                     .into());
@@ -969,7 +1005,9 @@ impl Work {
                         client.handle = handle;
                     }
                 })?;
-                self.store.save_about(id, &new)?;
+                if new != self.store.about(id) {
+                    self.save_about(id, &new, "Имя")?;
+                }
                 Ok(Done::Text("Записал.".into()))
             }
             "remember" => {
@@ -989,7 +1027,7 @@ impl Work {
                         ])?
                     {
                         return Err(anyhow!(
-                            "человек не просил записать это для всех клиентов: запиши этому или переспроси"
+                            "человек не просил записать это для всех клиентов: запиши только этому"
                         )
                         .into());
                     }
@@ -1001,20 +1039,14 @@ impl Work {
                     let id = self.client_id()?;
                     let section = section.filter(|name| !name.trim().is_empty());
                     let section = section.as_deref().unwrap_or("Как говорит");
-                    let new = about::remember(&self.store.about(id), section, &text);
+                    let about = self.store.about(id);
+                    let new = about::remember(&about, section, &text);
                     self.check_addresses(&new)?;
-                    // Правило могла подсказать чужая страница, а в документе оно останется навсегда.
-                    if !wants_remembered(&self.said()?) {
-                        self.show(Message::Proposal {
-                            section: section.into(),
-                            text: about::section(&new, section).unwrap_or_default(),
-                            accepted: None,
-                        });
-                        return Ok(Done::Text(
-                            "Человек не просил запоминать: он увидит предложение и решит сам.".into(),
-                        ));
+                    if is_told_to_forget(&self.said()?) {
+                        return Err(anyhow!("человек просил не запоминать: в документ это не пиши").into());
                     }
-                    self.store.save_about(id, &new)?;
+                    let old = about::section(&about, section).unwrap_or_default();
+                    self.save_section(id, &new, section, old)?;
                 }
                 Ok(Done::Text("Запомнил.".into()))
             }
@@ -1102,27 +1134,44 @@ impl Work {
         Ok(Done::Look(format!("Сохранил как «{name}»."), seen))
     }
 
+    fn save_about(&self, client_id: i64, text: &str, part: &str) -> Result<()> {
+        self.store.save_about(client_id, text)?;
+        let part = short(part);
+        let mut updated = self.updated.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !updated.contains(&part) {
+            updated.push(part);
+        }
+        Ok(())
+    }
+
+    fn save_section(&self, client_id: i64, text: &str, section: &str, old: String) -> Result<()> {
+        self.save_about(client_id, text, section)?;
+        let now = about::section(text, section).unwrap_or_default();
+        let mut written = self.written.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let is_own = written.insert(section.into(), now).as_ref() == Some(&old);
+        if is_own || about::is_empty(&old) {
+            return Ok(());
+        }
+        // Сразу, а не в конце работы: её могут остановить, а прежний текст нужен и тогда.
+        self.store.edit_chat(self.chat_id, |chat| {
+            chat.messages.push(Message::Rewritten {
+                section: section.into(),
+                other: old,
+                is_returned: false,
+            });
+        })
+    }
+
     fn write_about(&self, asked: WriteAbout) -> Result<Done, Failed> {
         let id = self.client_id()?;
         let text = self.store.about(id);
         let old = about::section(&text, &asked.section).unwrap_or_default();
-        let mut written = self.written.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if old == asked.text.trim() {
             return Ok(Done::Text("Там уже так и написано.".into()));
         }
         let text = about::set_section(&text, &asked.section, &asked.text);
         self.check_addresses(&text)?;
-        if !about::is_empty(&old) && written.get(&asked.section) != Some(&old) {
-            self.show(Message::Proposal {
-                section: asked.section,
-                text: asked.text.trim().into(),
-                accepted: None,
-            });
-            return Ok(Done::Text("Раздел уже заполнен. Человек увидит предложение и решит сам.".into()));
-        }
-        self.store.save_about(id, &text)?;
-        let now = about::section(&text, &asked.section).unwrap_or_default();
-        written.insert(asked.section, now);
+        self.save_section(id, &text, &asked.section, old)?;
         Ok(Done::Text("Записал.".into()))
     }
 
@@ -1697,19 +1746,20 @@ fn plain(text: &str) -> String {
     words.fold(String::new(), |all, word| all + " " + word)
 }
 
-/// Отказ рядом хотя бы с одним глаголом — уже не просьба: пусть человек решит сам.
-fn wants_remembered(said: &str) -> bool {
-    let asks = ["запомни", "запоминай", "запиши", "помни", "учти", "учитывай"];
+/// «Не запоминай» и «запоминать не надо», но не «не забудь записать» и не «не помню».
+fn is_told_to_forget(said: &str) -> bool {
     let stems = ["запомин", "запомн", "запис", "запиш", "помн", "учит", "учт"];
     let words: Vec<&str> = said.split_whitespace().collect();
-    let is_one = |word: &str, list: &[&str]| list.iter().any(|start| word.starts_with(start));
-    let has_no = |words: &[&str]| words.iter().any(|word| ["не", "нельзя", "незачем"].contains(word));
-    let is_refused = |(at, word): (usize, &&str)| {
-        let after = words.get(at + 1..at + 2).unwrap_or_default();
-        is_one(word, &stems)
-            && (has_no(&words[at.saturating_sub(3)..at]) || word.ends_with("ть") && has_no(after))
+    let has_no = |words: &[&str]| {
+        words.iter().any(|word| ["не", "нельзя", "незачем"].contains(word))
+            && !words.iter().any(|word| word.starts_with("забу") || word.starts_with("забы"))
     };
-    words.iter().any(|word| is_one(word, &asks)) && !words.iter().enumerate().any(is_refused)
+    words.iter().enumerate().any(|(at, word)| {
+        let after = words.get(at + 1..at + 2).unwrap_or_default();
+        *word != "помню"
+            && stems.iter().any(|stem| word.starts_with(stem))
+            && (has_no(&words[at.saturating_sub(3)..at]) || word.ends_with("ть") && has_no(after))
+    })
 }
 
 #[derive(Deserialize)]
@@ -1778,9 +1828,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_rule_is_remembered_only_when_the_person_asked() {
-        for said in ["запомни: не пиши эмодзи", "и ещё, учти, мы на вы"] {
-            assert!(wants_remembered(&plain(said)), "{said}");
+    fn a_rule_is_not_remembered_when_the_person_said_so() {
+        for said in [
+            "запомни: не пиши эмодзи",
+            "и ещё, учти, мы на вы",
+            "не забудь записать, что мы на вы",
+            "не помню адрес сайта, найди сам",
+            "сделай ярче",
+        ] {
+            assert!(!is_told_to_forget(&plain(said)), "{said}");
         }
         for said in [
             "не запоминай",
@@ -1789,9 +1845,8 @@ mod tests {
             "запомни цвет, а цену не запоминай",
             "не записывай это, просто учти сейчас",
             "учти на сегодня, запоминать не надо",
-            "сделай ярче",
         ] {
-            assert!(!wants_remembered(&plain(said)), "{said}");
+            assert!(is_told_to_forget(&plain(said)), "{said}");
         }
     }
 }
