@@ -912,6 +912,10 @@ impl Workspace {
                 self.open_folder(folder, window, cx)
             };
         }
+        // На настройках клиента поля сообщения нет: файл остался бы в черновике незамеченным.
+        if self.place == Place::ClientSettings {
+            return;
+        }
         let store = hub(cx).store.clone();
         let is_new = self.place == Place::NewClient || self.client.is_none();
         let client = match (&self.client, self.adopted) {
@@ -934,7 +938,7 @@ impl Workspace {
         };
         let (place, fresh, attempt) = (self.place, self.fresh_key(), self.attempt);
         let key = self.draft_key();
-        if !matches!(place, Place::Library | Place::ClientSettings) {
+        if place != Place::Library {
             self.importing.push(key);
         }
         cx.spawn_in(window, async move |view, cx| {

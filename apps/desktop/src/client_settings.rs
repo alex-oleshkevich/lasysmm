@@ -9,6 +9,7 @@ use crate::theme::colors;
 pub struct Instructions {
     client_id: i64,
     input: Entity<TextareaState>,
+    is_lost: bool,
     _listen: Subscription,
 }
 
@@ -27,23 +28,37 @@ impl Workspace {
                 view.keep_instructions(cx);
             }
         });
-        Some(Instructions { client_id, input, _listen: listen })
+        Some(Instructions { client_id, input, is_lost: false, _listen: listen })
     }
 
     /// `false` — не записалось: уходить с экрана нельзя, набранное пропадёт.
     pub fn keep_instructions(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(field) = &self.instructions else { return true };
+        let Some(field) = &mut self.instructions else { return true };
         let (id, text) = (field.client_id, field.input.read(cx).value().to_string());
         let store = hub(cx).store.clone();
-        if store.client(id).is_ok_and(|client| client.instructions == text) {
-            return true;
+        let saved = if store.client(id).is_ok_and(|client| client.instructions == text) {
+            Ok(())
+        } else {
+            store.edit_client(id, |client| client.instructions = text)
+        };
+        match saved {
+            Ok(()) => {
+                // Запись снова работает: прежняя ошибка и согласие закрыться без правки больше не в силе.
+                if std::mem::take(&mut field.is_lost) {
+                    self.notice = None;
+                    self.close_warning = None;
+                    self.is_closing = false;
+                    cx.notify();
+                }
+                true
+            }
+            Err(error) => {
+                field.is_lost = true;
+                self.notice = Some(format!("Указания не сохранились: {error}"));
+                cx.notify();
+                false
+            }
         }
-        let saved = store.edit_client(id, |client| client.instructions = text);
-        if let Err(error) = &saved {
-            self.notice = Some(format!("Указания не сохранились: {error}"));
-            cx.notify();
-        }
-        saved.is_ok()
     }
 
     pub fn client_settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
