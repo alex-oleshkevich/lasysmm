@@ -27,6 +27,7 @@ const ABOUT: &str = "about.md";
 // ponytail: предел обхода папки, дальше нужен индекс
 const MAX_FILES: usize = 5000;
 const MAX_TITLE: usize = 60;
+const MAX_CHAT_BYTES: u64 = 64 << 20;
 const MAX_TEXT_BYTES: u64 = 4 << 20;
 const COLORS: [u32; 6] = [0x2f5d8a, 0xa5561a, 0x7a4a9e, 0x1c7467, 0x9a3b5c, 0x5b6b1f];
 
@@ -941,8 +942,10 @@ fn key_of(dir: &Path) -> Option<String> {
 
 /// Архиватор мог выбросить скрытую метку: переписку в такой папке всё равно не показываем.
 fn is_post(dir: &Path) -> bool {
-    key_of(dir).is_some()
-        || matches!(read_json::<Chat>(&dir.join(CHAT)), Ok(Some(chat)) if !chat.post_key.is_empty())
+    let path = dir.join(CHAT);
+    let is_readable = path.symlink_metadata().is_ok_and(|info| info.is_file() && info.len() < MAX_CHAT_BYTES);
+    let has_key = |chat: serde_json::Value| chat["post_key"].as_str().is_some_and(|key| !key.is_empty());
+    key_of(dir).is_some() || is_readable && read_json(&path).ok().flatten().is_some_and(has_key)
 }
 
 fn own_post(client: &Path, name: &str, key: &str) -> Option<PathBuf> {
