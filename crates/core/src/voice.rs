@@ -83,9 +83,8 @@ impl Recorder {
         }
         let heard = std::mem::take(&mut *self.heard.lock().unwrap_or_else(PoisonError::into_inner));
         if heard.taken > 0 {
-            // Даже короткое «да» должно уйти: два громких кадра уже речь.
-            let is_said =
-                loud(&heard.samples, self.rate, heard.noise).iter().filter(|loud| **loud).count() >= 2;
+            // В остатке хватает и половины всплеска: последнее слово дороже копеечного запроса.
+            let is_said = longest_burst(&loud(&heard.samples, self.rate, heard.noise)) >= SPEECH_FRAMES / 2;
             return Ok(is_said.then(|| wav(&heard.samples, self.rate)));
         }
         let is_short = heard.samples.len() < self.rate as usize / 3;
@@ -122,19 +121,37 @@ fn loud(samples: &[f32], rate: u32, known_noise: Option<f32>) -> Vec<bool> {
     levels.iter().map(|level| *level > threshold).collect()
 }
 
-/// Где отрезать фразу: на первой паузе после речи, даже если говорят уже следующую.
-fn phrase_end(samples: &[f32], rate: u32) -> Option<usize> {
-    let (mut said, mut quiet) = (0, 0);
-    for (i, is_loud) in loud(samples, rate, None).into_iter().enumerate() {
-        if is_loud {
-            said += 1;
+/// Самый длинный связный всплеск в громких кадрах.
+fn longest_burst(loud: &[bool]) -> usize {
+    let (mut burst, mut quiet, mut longest) = (0, 0, 0);
+    for is_loud in loud {
+        if *is_loud {
+            burst += 1;
             quiet = 0;
+            longest = longest.max(burst);
         } else {
             quiet += 1;
-            if quiet == PAUSE_FRAMES && said >= SPEECH_FRAMES {
-                let speech = i + 1 - PAUSE_FRAMES;
-                return Some(((speech + PAUSE_FRAMES / 2) * frame(rate)).min(samples.len()));
+            if quiet > GAP_FRAMES {
+                burst = 0;
             }
+        }
+    }
+    longest
+}
+
+/// Где отрезать фразу и шум той паузы: на первой паузе после речи, даже если говорят уже следующую.
+fn phrase_end(samples: &[f32], rate: u32) -> Option<(usize, f32)> {
+    let loud = loud(samples, rate, None);
+    let mut quiet = 0;
+    for (i, is_loud) in loud.iter().enumerate() {
+        quiet = if *is_loud { 0 } else { quiet + 1 };
+        let speech = (i + 1).saturating_sub(PAUSE_FRAMES);
+        if quiet == PAUSE_FRAMES && longest_burst(&loud[..speech]) >= SPEECH_FRAMES {
+            let size = frame(rate);
+            let mut pause = levels(&samples[speech * size..((i + 1) * size).min(samples.len())], rate);
+            pause.sort_by(f32::total_cmp);
+            let end = ((speech + PAUSE_FRAMES / 2) * size).min(samples.len());
+            return Some((end, pause[pause.len() / 2]));
         }
     }
     None
@@ -226,12 +243,16 @@ mod tests {
         assert_eq!(phrase_end(&silence, RATE), None);
         assert_eq!(phrase_end(&speech, RATE), None);
         let said: Vec<f32> = [speech.clone(), silence.clone()].concat();
-        let end = phrase_end(&said, RATE).unwrap();
+        let (end, _) = phrase_end(&said, RATE).unwrap();
         // Речь уходит целиком, а в остатке только тишина.
         assert!(end >= RATE as usize && end < said.len());
         assert_eq!(phrase_end(&said[end..], RATE), None);
         // Пауза найдена и тогда, когда уже говорят дальше.
-        assert_eq!(phrase_end(&[said.clone(), speech].concat(), RATE), Some(end));
+        assert_eq!(phrase_end(&[said.clone(), speech].concat(), RATE).map(|cut| cut.0), Some(end));
+        // Щелчки клавиш — не речь, а короткое «да» — речь.
+        let click = [vec![0.2; 480], silence.clone()].concat();
+        assert_eq!(phrase_end(&click.repeat(8), RATE), None);
+        assert!(phrase_end(&[vec![0.2; 2880], silence].concat(), RATE).is_some());
         let whole = wav(&said, RATE);
         assert_eq!(join([wav(&said[..end], RATE), wav(&said[end..], RATE)]), whole);
     }
