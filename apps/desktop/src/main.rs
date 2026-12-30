@@ -16,7 +16,11 @@ mod ui;
 use std::sync::Arc;
 
 use anyhow::Result;
-use gpui::{App, AppContext, Bounds, KeyBinding, WindowBounds, WindowDecorations, WindowOptions, px, size};
+use gpui::{
+    App, AppContext, Bounds, KeyBinding, Menu, MenuItem, OsAction, WindowBounds, WindowDecorations,
+    WindowOptions, px, size,
+};
+use gpui_component::input::{Copy, Cut, Paste, SelectAll};
 use gpui_component::{Root, TitleBar};
 use lasysmm_core::agent::Agents;
 use lasysmm_core::planner::Planner;
@@ -79,6 +83,20 @@ fn start(cx: &mut App) -> Result<()> {
         KeyBinding::new(chord!("w"), app::CloseSettings, None),
         KeyBinding::new("space", app::TogglePlay, Some("Workspace && !Input")),
     ]);
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([KeyBinding::new("cmd-q", app::Quit, None)]);
+        cx.on_action(|_: &app::Quit, cx| cx.quit());
+        // Системное окно выбора папки вставляет по Cmd+V только через это меню.
+        cx.set_menus([
+            Menu::new("lasysmm").items([MenuItem::action("Завершить lasysmm", app::Quit)]),
+            Menu::new("Правка").items([
+                MenuItem::os_action("Вырезать", Cut, OsAction::Cut),
+                MenuItem::os_action("Скопировать", Copy, OsAction::Copy),
+                MenuItem::os_action("Вставить", Paste, OsAction::Paste),
+                MenuItem::os_action("Выбрать все", SelectAll, OsAction::SelectAll),
+            ]),
+        ]);
+    }
 
     let bounds = Bounds::centered(None, size(px(1376.0), px(840.0)), cx);
     let options = WindowOptions {
