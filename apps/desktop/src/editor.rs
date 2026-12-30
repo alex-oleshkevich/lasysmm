@@ -49,6 +49,7 @@ impl Workspace {
             self.under = None;
         }
         let is_carousel = scene.format == Format::Carousel;
+        self.hand_tidy(window, cx);
 
         // Лента карусели стоит между кнопками, а если не помещается — над ними.
         let is_replacing = self.chat().is_some_and(|chat| {
@@ -85,9 +86,22 @@ impl Workspace {
             .items_center()
             .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, window, cx| {
                 view.move_pull(event, window, cx);
+                view.hand_move(event, cx);
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|view, _, window, cx| view.end_pull(window, cx)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|view, _, window, cx| view.end_pull(window, cx)))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _, window, cx| {
+                    view.end_pull(window, cx);
+                    view.hand_up(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|view, _, window, cx| {
+                    view.end_pull(window, cx);
+                    view.hand_up(cx);
+                }),
+            )
             .child(div().flex_1().min_h_0().child(stage))
             .when(is_carousel, |page| page.child(self.strip(&scene, panel, is_crowded, cx)))
             .children(self.player.clone().filter(|_| scene.is_video()).map(|player| {
@@ -105,6 +119,7 @@ impl Workspace {
             .children(self.timeline(room_w, cx).filter(|_| scene.is_video()))
             .child(self.versions_menu(cx).bottom(px(bottom)))
             .children(self.release_corner(cx).map(|corner| corner.bottom(px(bottom))))
+            .children(self.crop_bar(bottom, cx))
             .children(self.slide_menu(cx))
             .into_any_element()
     }
@@ -147,6 +162,9 @@ impl Workspace {
 
     /// Слои, которые сейчас на экране: у карусели свой кадр, у ролика своё время.
     fn layers(&self, cx: &Context<Self>) -> Vec<Layer> {
+        if let Some(layers) = self.hand_layers() {
+            return layers;
+        }
         let Some(chat) = self.chat() else { return Vec::new() };
         let at = self.player.as_ref().map_or(0, |player| player.read(cx).position_ms());
         let mut layers = hub(cx).store.layers(chat.id, chat.version.unwrap_or(1));
@@ -346,6 +364,7 @@ impl Workspace {
                 .child(ui::photo(picture.clone()).w(px(72.0)).h(px(90.0)).rounded(px(4.0)))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.save_field(cx);
+                    view.hand.let_go();
                     view.slide = i;
                     cx.notify();
                 }))
@@ -452,6 +471,7 @@ impl Workspace {
         room_w: f32,
         cx: &mut Context<Self>,
     ) -> Div {
+        let over = self.hand_over(width, height, room_w, cx);
         let bounds = self.picture.clone();
         let marks = &self.draft().marks;
         let marked = |id: &str| {
@@ -482,15 +502,17 @@ impl Workspace {
                             .border_1()
                             .border_color(gpui::rgba(0x00000066))
                             .child(div().size_full().rounded(px(5.0)).border_2().border_color(gpui::white()))
-                            .when(!marked(&id), |frame| {
+                            .when(!marked(&id) || self.is_picked(&id), |frame| {
                                 frame.invisible().group_hover("layer", |style| style.visible())
                             }),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |view, _: &MouseDownEvent, window, cx| {
+                        cx.listener(move |view, event: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            view.point(corner.0, corner.1, Some(id.clone()), window, cx);
+                            if !view.touch_layer(&id, event, window, cx) {
+                                view.point(corner.0, corner.1, Some(id.clone()), window, cx);
+                            }
                         }),
                     )
             })
@@ -562,11 +584,15 @@ impl Workspace {
                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
                     // Иначе окно заберёт фокус у только что открытого поля.
                     cx.stop_propagation();
-                    let (x, y) = view.share(event.position);
-                    view.point(x, y, None, window, cx);
+                    if !view.touch_frame(event, window, cx) {
+                        let (x, y) = view.share(event.position);
+                        view.point(x, y, None, window, cx);
+                    }
                 }),
             )
+            .on_scroll_wheel(cx.listener(|view, event, window, cx| view.crop_wheel(event, window, cx)))
             .children(boxes)
+            .children(over)
             .children(pins)
             .children(field)
     }
@@ -610,7 +636,14 @@ impl Workspace {
     }
 
     /// Клик по кадру: останавливает ролик и открывает поле у точки.
-    fn point(&mut self, x: f32, y: f32, layer: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn point(
+        &mut self,
+        x: f32,
+        y: f32,
+        layer: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let at_ms = self.player.clone().map(|player| {
             player.update(cx, |player, cx| {
                 player.pause(cx);
@@ -719,7 +752,14 @@ impl Workspace {
                 view.menu = if view.menu == Some(Menu::Versions) { None } else { Some(Menu::Versions) };
                 cx.notify();
             }));
-        div().absolute().left(px(20.0)).children(menu).child(button)
+        div()
+            .absolute()
+            .left(px(20.0))
+            .flex()
+            .gap(px(8.0))
+            .children(menu)
+            .child(button)
+            .children(self.undo_buttons(cx))
     }
 
     pub fn transport(&self, player: &Entity<crate::player::PlayerView>, cx: &mut Context<Self>) -> Div {

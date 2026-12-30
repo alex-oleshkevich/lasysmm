@@ -308,6 +308,9 @@ pub enum Message {
     Version {
         n: u32,
         note: String,
+        /// Поправил человек, а не агент.
+        #[serde(default)]
+        by_hand: bool,
     },
     /// Агент переписал заполненный раздел. `other` — второй текст: прежний или, после возврата, новый.
     Rewritten {

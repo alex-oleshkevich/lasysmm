@@ -47,3 +47,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # ВРЕМЕННО: сборка для живой проверки, убрать перед слиянием.
+      - if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        run: cargo build --locked -p lasysmm && strip target/debug/lasysmm
+      - if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lasysmm-linux
+          path: target/debug/lasysmm
+          retention-days: 2

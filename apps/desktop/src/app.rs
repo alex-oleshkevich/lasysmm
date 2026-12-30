@@ -22,6 +22,7 @@ use lasysmm_core::{media, render, search};
 
 use crate::about::AboutEdit;
 use crate::editor::Field;
+use crate::hand::Hand;
 use crate::hub::{Hub, edit_settings, hub};
 use crate::library::Library;
 use crate::player::PlayerView;
@@ -129,6 +130,7 @@ pub struct Workspace {
     pub pull: Option<Pull>,
     /// Открытый кадр карусели.
     pub slide: usize,
+    pub hand: Hand,
     pub notice: Option<String>,
     /// Почему окно не закрылось: видно на любом экране, в отличие от notice.
     pub close_warning: Option<String>,
@@ -284,6 +286,7 @@ impl Workspace {
             track_bounds: Rc::default(),
             pull: None,
             slide: 0,
+            hand: Hand::default(),
             notice: None,
             close_warning: None,
             voice: None,
@@ -550,6 +553,7 @@ impl Workspace {
         self.deleting = None;
         self.copied = None;
         self.is_caption_open = false;
+        self.hand.let_go();
         self.place = place;
         self.tab = Tab::Work;
         self.menu = None;
@@ -598,6 +602,11 @@ impl Workspace {
             return;
         }
         self.notice = None;
+        // Агент взял бы кадр без последней правки.
+        if self.is_assembling() {
+            self.notice = Some("Кадр ещё собирается. Отправьте через секунду".into());
+            return cx.notify();
+        }
         self.save_field(cx);
         self.close_caption(cx);
         self.keep_release(cx);
@@ -1010,6 +1019,7 @@ impl Workspace {
         if let Place::Chat(id) = self.place {
             let _ = hub(cx).store.open_version(id, n);
         }
+        self.hand.let_go();
         self.menu = None;
         self.is_caption_open = false;
         cx.notify();
@@ -1035,7 +1045,8 @@ impl Workspace {
         if self.is_recording() {
             return self.cancel_voice(cx);
         }
-        if self.menu.take().is_none() && (self.field.take().is_some() || self.close_caption(cx)) {
+        if self.menu.take().is_none() && self.hand_dismiss(window, cx) {
+        } else if self.field.take().is_some() || self.close_caption(cx) {
             self.composer.update(cx, |input, cx| input.focus(window, cx));
         }
         cx.notify();
@@ -1356,6 +1367,7 @@ impl Render for Workspace {
             .id("workspace")
             .key_context("Workspace")
             .track_focus(&self.focus)
+            .map(|page| self.hand_keys(page, cx))
             .size_full()
             .flex()
             .flex_col()

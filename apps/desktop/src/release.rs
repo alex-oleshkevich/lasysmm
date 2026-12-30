@@ -267,6 +267,9 @@ impl Workspace {
     }
 
     pub fn open_release(&mut self, cx: &mut Context<Self>) {
+        if self.is_assembling() {
+            return self.wait_for_frame(cx);
+        }
         let Place::Chat(id) = self.place else { return };
         let tomorrow = Local::now().date_naive().checked_add_days(Days::new(1)).unwrap_or_default();
         let at = dates::moment(&tomorrow.to_string(), "19:00");
@@ -281,6 +284,9 @@ impl Workspace {
     }
 
     pub fn approve(&mut self, cx: &mut Context<Self>) {
+        if self.is_assembling() {
+            return self.wait_for_frame(cx);
+        }
         self.notice = None;
         if !self.keep_release(cx) {
             return;
@@ -841,6 +847,11 @@ impl Workspace {
         })
     }
 
+    fn wait_for_frame(&mut self, cx: &mut Context<Self>) {
+        self.notice = Some("Кадр ещё собирается. Нажмите ещё раз через секунду".into());
+        cx.notify();
+    }
+
     /// Из плашки «Пора выложить» уходит версия из расписания, а не та, что на экране.
     fn save_due(&mut self, cx: &mut Context<Self>) {
         let Some(chat) = self.chat() else { return };
@@ -856,6 +867,9 @@ impl Workspace {
 
     /// Весь пост или один кадр. У карусели спрашиваем имя первого кадра, остальные ложатся рядом по номерам.
     pub fn save_files(&mut self, n: u32, from: Download, cx: &mut Context<Self>) {
+        if self.is_assembling() {
+            return self.wait_for_frame(cx);
+        }
         let Some(chat) = self.chat() else { return };
         let Some(version) = self.versions.iter().find(|version| version.n == n) else { return };
         let scene = version.scene.clone();

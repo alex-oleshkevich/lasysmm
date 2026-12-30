@@ -22,7 +22,7 @@ use crate::model::{
 use crate::release::Server;
 use crate::settings::{ImageKind, Settings};
 use crate::store::{Store, write_whole};
-use crate::{about, dates, library, media, prompt, reel, render, search, skills, texts};
+use crate::{about, dates, hand, library, media, prompt, render, search, skills, texts};
 
 const MAX_STEPS: usize = 40;
 const MAX_TITLE: usize = 40;
@@ -416,7 +416,7 @@ pub fn choose_idea(store: &Store, chat_id: i64, message: usize, index: usize) ->
         }
         chat.caption = idea.caption;
         chat.comment = idea.comment;
-        chat.messages.push(Message::Version { n, note });
+        chat.messages.push(Message::Version { n, note, by_hand: false });
         chat.messages.push(Message::Agent {
             text: "Готово. Нажмите на то, что поменять.".into()
         });
@@ -456,7 +456,7 @@ pub fn reorder(store: &Store, chat_id: i64, from: usize, to: usize) -> Result<()
         for mark in &mut chat.draft.marks {
             mark.slide = mark.slide.map(moved);
         }
-        chat.messages.push(Message::Version { n, note });
+        chat.messages.push(Message::Version { n, note, by_hand: false });
     })
 }
 
@@ -947,7 +947,13 @@ impl Work {
                     }
                     said
                 }
-                Message::Version { n, note } => format!("Собрал версию {n}: {note}."),
+                Message::Version { n, by_hand: true, .. } => {
+                    history.push(json!({ "role": "user", "content": format!(
+                        "Я сам поправил кадр руками, это версия {n}. Мои правки не отменяй без просьбы."
+                    ) }));
+                    continue;
+                }
+                Message::Version { n, note, .. } => format!("Собрал версию {n}: {note}."),
                 Message::Proposal { section, text, accepted } => {
                     let answer = match accepted {
                         Some(true) => "человек принял",
@@ -1510,19 +1516,8 @@ impl Work {
     }
 
     async fn render(&self, scene: Scene, dir: std::path::PathBuf) -> Result<Scene> {
-        if let Some(problem) = scene.misfit() {
-            bail!("{problem}");
-        }
-        let store = self.store.clone();
-        let client_id = store.chat(self.chat_id)?.client_id;
-        if scene.is_video() {
-            return reel::build(scene, dir, move |name| store.file(client_id, name)).await;
-        }
-        spawn_blocking(move || {
-            render::build(&scene, &dir, &|name| store.file(client_id, name))?;
-            Ok(scene)
-        })
-        .await?
+        let client_id = self.store.chat(self.chat_id)?.client_id;
+        hand::build(self.store.clone(), client_id, scene, dir).await
     }
 
     async fn listen(&self, asked: Listen) -> Result<Done, Failed> {
@@ -1686,7 +1681,7 @@ impl Work {
         let seen = *media::lock(&self.seen);
         let is_kept =
             self.store.edit_chat(self.chat_id, |chat| set_texts(chat, seen, asked.caption, asked.comment))?;
-        self.show(Message::Version { n, note: asked.note });
+        self.show(Message::Version { n, note: asked.note, by_hand: false });
         let kept =
             if is_kept { " Его правка текста осталась на месте." } else { "" };
         Ok(Done::Text(format!("Версия {n} собрана, человек её видит.{kept}")))

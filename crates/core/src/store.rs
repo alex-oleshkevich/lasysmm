@@ -531,6 +531,35 @@ impl Store {
         Ok(n)
     }
 
+    /// Новая сборка на месте версии. `false` — на месте нового файла лежит чужой, нужна другая версия.
+    pub fn replace_version(&self, chat_id: i64, n: u32, scene: Scene, build: &Path) -> Result<bool> {
+        let old = self.version(chat_id, n)?;
+        let dir = self.version_dir(chat_id, n);
+        if !is_real_dir(&dir) || old.key.is_empty() {
+            return Ok(false);
+        }
+        let files: Vec<String> =
+            fs::read_dir(build)?.filter_map(|entry| entry.ok()?.file_name().into_string().ok()).collect();
+        let is_taken = |name: &String| !old.files.contains(name) && dir.join(name).symlink_metadata().is_ok();
+        if files.iter().any(is_taken) {
+            return Ok(false);
+        }
+        let mut version = Version { scene, files, ..old.clone() };
+        sign(&self.chat(chat_id)?.post_key, &mut version, build)?;
+        for name in version.files.iter().map(String::as_str).chain([VERSION, OWN]) {
+            fs::rename(build.join(name), dir.join(name))?;
+        }
+        let gone =
+            old.files.iter().filter(|name| !version.files.contains(name) && can_make(&old.scene, name));
+        for name in gone {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        let _ = fs::remove_dir(build);
+        self.save_version(chat_id, &version)?;
+        self.touch();
+        Ok(true)
+    }
+
     pub fn open_version(&self, chat_id: i64, n: u32) -> Result<()> {
         self.keep_texts(chat_id)?;
         let version = self.version(chat_id, n)?;
