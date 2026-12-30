@@ -1,6 +1,6 @@
 # Music supervision and scoring direction
 
-Treat music as a production decision, not decoration. A strong music plan explains what the audience should feel, where music should enter and leave, and how the final mix will protect speech.
+Treat music as a production decision, not decoration. A strong music plan explains what the audience should feel, and how the final mix will protect speech.
 
 ## First pass: define the music job
 
@@ -9,9 +9,7 @@ Treat music as a production decision, not decoration. A strong music plan explai
 
 ## Spotting: decide where music belongs
 
-- Spot silence deliberately. If music starts at frame 1 by default, the film may lose contrast.
 - Score subtext rather than literal action when the scene already says the surface emotion.
-- Put music exits on story changes, not only on scene cuts.
 - In explainers, use fewer harmonic surprises under dense narration; motion can come from rhythm, pulse, and arrangement.
 - In trailers and game trailers, define escalation in acts: identity, threat/problem, acceleration, peak, button.
 
@@ -62,7 +60,7 @@ Why it works: it scores the ethical stance, not just the sadness.
 | Symptom | Likely cause | Repair |
 |---|---|---|
 | Feels cheesy | Over-explicit emotion, generic harmony, too many trailer devices | Reduce arrangement, change harmony, score subtext, use silence. |
-| Fights VO | Busy lead, vocal layer, same frequency range as speech | Remove vocals/lead, lower density, duck around keywords, rewrite prompt for narration space. |
+| Fights VO | Busy lead, vocal layer, same frequency range as speech | Remove vocals/lead, lower density, rewrite prompt for narration space. |
 | Misses edit | No spotting map, wrong tempo, no sync points | Add timecoded hits and structure; request bar-aligned sections. |
 | Sounds like a famous track | Temp-love or soundalike prompt | Translate to neutral attributes; change melody, instrumentation, rhythm, and references. |
 | Loop clicks or drifts | Non-bar loop, reverb tail mismatch, tempo instability | Ask for loopable bed with clean bar boundary. |

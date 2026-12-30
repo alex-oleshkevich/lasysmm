@@ -1,5 +1,4 @@
 # Image Editing
-**one edit per iteration** — never try to change everything at once. When making multiple variants, branch **1–2 hops from your approved master** instead of chaining 7–8 sequential edits (long chains soften detail).
 ## Object Removal
 ```text
 Remove [OBJECT] from this image.
@@ -64,8 +63,3 @@ Add [MATERIAL] texture to [SURFACE].
 Properties: [matte / glossy / satin], [rough / smooth].
 Keep geometry, shadows, and surrounding scene identical.
 ```
-## Conversational Refinement
-After an initial edit, make single small nudges:
-- `"Make the lighting slightly warmer. Change nothing else."`
-- `"Increase contrast in the shadows only. Keep framing and colors unchanged."`
-- `"Soften background bokeh slightly while keeping the subject razor-sharp."`

@@ -7,18 +7,18 @@ the hook. It gives the user proven openings instead of a blank frame.
 
 1. **The hook is the gate, not an ornament.** If
    the hook fails, nothing else in the video matters.
-2. **Hooks have three layers.** Visual, verbal, and on-screen text work
+3. **Hooks have three layers.** Visual, verbal, and on-screen text work
    together in the first 1 to 2 seconds. A clever verbal line on a flat
    opening frame is half a hook.
-3. **Specific beats clever.** Concrete nouns, odd numbers, and named
+4. **Specific beats clever.** Concrete nouns, odd numbers, and named
    stakes beat vague intrigue. "I spent $400 on coffee gear" lands. "You
    won't believe what happened" doesn't.
-4. **Match the promise to the payoff.** A hook that oversells what the
+5. **Match the promise to the payoff.** A hook that oversells what the
    video delivers gets the click and tanks the satisfaction.
-5. **Pattern-matching, not prediction.** Hooks raise the odds. They don't
+6. **Pattern-matching, not prediction.** Hooks raise the odds. They don't
    guarantee anything. Say what tends to work and why, never that a video
    will go viral.
-6. **If you can't write the hook, the idea is probably weak.** Treat hook
+7. **If you can't write the hook, the idea is probably weak.** Treat hook
    writing as idea validation, not final polish. An idea that resists a
    clean opening line usually has a deeper problem.
 

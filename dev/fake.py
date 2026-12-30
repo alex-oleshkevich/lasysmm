@@ -185,11 +185,11 @@ def answer(messages):
     if "карусель" in words:
         if not results:
             return "Вспоминаю, что держит внимание в карусели.", [("open_skill", {"name": "carousel-writer"})]
-        if "carousel-writer/slide-craft" not in text_of(results[0]):
+        if not text_of(results[0]).startswith("# Carousel Writer"):
             return "Скилл не открылся: " + text_of(results[0]), []
         if len(results) == 1:
             return "Смотрю, как писать кадры.", [("open_skill", {"name": "carousel-writer/slide-craft"})]
-        if "Не вышло" in text_of(results[1]):
+        if not text_of(results[1]).startswith("# Slide Craft"):
             return "Файл скилла не открылся: " + text_of(results[1]), []
         if len(results) == 2:
             heads = ["Хлеб живёт четыре дня", "Держите в ткани", "Не в плёнке", "Режьте перед едой", "Зачерствел? В гренки"]
@@ -202,7 +202,7 @@ def answer(messages):
                     for i, head in enumerate(heads)]}})]
         return "Пять кадров, на каждом один совет.", []
     if "сторис" in words:
-        if results and "ig-story" not in text_of(results[0]) or len(results) > 1 and "Не вышло" in text_of(results[1]):
+        if results and "ig-story" not in text_of(results[0]) or len(results) > 1 and not text_of(results[1]).startswith("# ig-story"):
             return "Скилл не открылся: " + text_of(results[-1]), []
         if len(results) < 2:
             return "Ищу приёмы для сторис.", [("open_skill", {"name": ("stories", "ig-story")[len(results)]})]

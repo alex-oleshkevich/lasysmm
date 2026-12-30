@@ -7,10 +7,6 @@ Describe what you WANT, not what you don't want. Models render presence more rel
 - Yes: `"clean background"` · No: `"no clutter"`
 - Yes: `"solo portrait"` · No: `"no other people"`
 *(Valid exceptions: explicit exclusions like `"no logos, no watermarks, no extra text"` and direct removals like `"remove the mug"`.)*
-## Edit, Don't Re-roll
-Image 80% right? Request one targeted change instead of starting over:
-- `"Change lighting to golden-hour sunset. Keep everything else identical. Change nothing else."`
-When making multiple variants, branch **1–2 hops from a sharp approved master** rather than chaining 7–8 edits in a row.
 ## Natural Language
 - Bad: `"Cool car, neon, city, night, 8k"`
 - Good: `"A cinematic wide shot of a futuristic sports car speeding through a rainy Tokyo street at night. Neon signs reflect off wet pavement and metallic chassis."`

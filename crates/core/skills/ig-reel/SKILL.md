@@ -10,8 +10,7 @@ thing.
 A Reel is decided in the first two seconds and kept by the next five.
 
 ```
-0:00 - 0:02   HOOK        the claim. Spoken line and on-screen line, written
-                          separately. Motion in the first frame, not a static face.
+0:00 - 0:02   HOOK        the claim. Motion in the first frame, not a static face.
 0:02 - 0:07   THE STAKE   why this matters to the person watching. One line.
 0:07 - ...    THE BODY    one idea per beat, and the frame changes every beat.
 LAST 3s       THE PAYOFF  deliver what the hook promised, then the single ask.
@@ -32,9 +31,9 @@ rehearse.
 a hook past 3 seconds, any beat over 4 seconds, a run of beats with nothing
 concrete in them, no loop.
 
-## On-screen text is a separate script
+## On-screen text
 
-Write it separately, every time. It is read before it is heard.
+It is read before it is heard.
 
 - **Six words or fewer per card.** It is being read at arm's length by someone
   who is not listening yet.
