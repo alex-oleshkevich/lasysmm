@@ -16,6 +16,7 @@ use crate::agent::{Agents, is_told_to_forget, plain};
 use crate::llm::{Llm, LlmError, Reply};
 use crate::model::{Chat, Learned, Message};
 use crate::settings::{Settings, address};
+use crate::spend::Meter;
 use crate::store::Store;
 use crate::{about, search};
 
@@ -349,15 +350,22 @@ struct Failed {
     is_free: bool,
 }
 
-async fn ask(settings: &Settings, system: &str, said: String, tool: Value) -> Result<Option<Value>, Failed> {
+async fn ask(
+    settings: &Settings,
+    meter: &Meter,
+    system: &str,
+    said: String,
+    tool: Value,
+) -> Result<Option<Value>, Failed> {
     let refused = |error| Failed { is_free: is_unpaid(&error), error };
-    let llm = Llm::of(settings.agent.as_ref()).map_err(refused)?;
+    let llm = Llm::of(settings.agent.as_ref(), meter).map_err(refused)?;
     let messages =
         [json!({ "role": "system", "content": system }), json!({ "role": "user", "content": said })];
     // Без повторов: пока ждали бы, память могли выключить. Следующий разбор попробует снова.
-    let response = llm.start(&messages, &[tool], 1).await.map_err(refused)?;
+    let (response, charge) = llm.start(&messages, &[tool], 1).await.map_err(refused)?;
     // Ответ уже пошёл: дальше любая ошибка может быть оплачена.
-    let reply = Reply::read(response, |_| {}).await.map_err(|error| Failed { error, is_free: false })?;
+    let reply =
+        Reply::read(response, charge, |_| {}).await.map_err(|error| Failed { error, is_free: false })?;
     Ok(reply.calls.first().and_then(|call| serde_json::from_str(&call.arguments).ok()))
 }
 
@@ -548,19 +556,21 @@ impl Agents {
             removed.join("\n"),
             said.join("\n\n")
         );
-        let noted: Noted = match ask(settings, OBSERVE, input, tool("noted", &["client", "everyone"])).await {
-            Ok(reply) => reply.and_then(|reply| serde_json::from_value(reply).ok()).unwrap_or_default(),
-            Err(Failed { error, is_free }) => {
-                if is_free {
-                    store.edit_chat(id, |chat| chat.noted = chat.noting.min(chat.noted))?;
+        let meter = Meter::chat(store, id);
+        let noted: Noted =
+            match ask(settings, &meter, OBSERVE, input, tool("noted", &["client", "everyone"])).await {
+                Ok(reply) => reply.and_then(|reply| serde_json::from_value(reply).ok()).unwrap_or_default(),
+                Err(Failed { error, is_free }) => {
+                    if is_free {
+                        store.edit_chat(id, |chat| chat.noted = chat.noting.min(chat.noted))?;
+                    }
+                    // Без связи и денег остальные чаты добирать незачем.
+                    if matches!(error, LlmError::Offline | LlmError::Money | LlmError::Key) {
+                        watch.caught.store(CATCH_UP, Ordering::SeqCst);
+                    }
+                    return Err(error.into());
                 }
-                // Без связи и денег остальные чаты добирать незачем.
-                if matches!(error, LlmError::Offline | LlmError::Money | LlmError::Key) {
-                    watch.caught.store(CATCH_UP, Ordering::SeqCst);
-                }
-                return Err(error.into());
-            }
-        };
+            };
         if noted.client.is_empty() && noted.everyone.is_empty() {
             return Ok(());
         }
@@ -601,7 +611,12 @@ impl Agents {
         (state.is_fresh, state.compressed_at) = (false, now());
         store.save_memory(&scope.key(), &state)?;
         let input = old.join("\n");
-        let reply = ask(settings, COMPRESS, input, tool("shortened", &["lines"])).await;
+        let client_id = match scope {
+            Scope::Client(id) => Some(id),
+            Scope::Everyone => None,
+        };
+        let meter = Meter::client(store, client_id);
+        let reply = ask(settings, &meter, COMPRESS, input, tool("shortened", &["lines"])).await;
         let Some(reply) = reply.map_err(|failed| failed.error)? else { return Ok(()) };
         let Ok(reply) = serde_json::from_value::<Shortened>(reply) else { return Ok(()) };
         // Повтор чужой строки сжатию не достаётся: иначе она станет своей и однажды пропадёт.
