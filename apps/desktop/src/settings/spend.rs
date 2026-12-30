@@ -128,7 +128,7 @@ impl SettingsView {
         }
         if report.total.unknown > 0 {
             let left = spend::requests(report.total.unknown);
-            note.push(format!("{left} без цены, они в сумму не вошли"));
+            note.push(format!("Не в сумме: {left} без цены"));
         }
         if report.total.count == 0 {
             note.push(if is_now {
