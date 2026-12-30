@@ -13,6 +13,8 @@ const PAUSE_FRAMES: usize = 23;
 const GAP_FRAMES: usize = 5;
 /// Короткое «да» сюда входит, щелчок клавиши нет.
 const SPEECH_FRAMES: usize = 4;
+/// При остановке хватает меньшего: щелчок задевает не больше двух кадров.
+const LAST_FRAMES: usize = 3;
 
 #[derive(Default)]
 struct Heard {
@@ -82,16 +84,15 @@ impl Recorder {
             bail!("Микрофон отключился. Подключите его и скажите ещё раз");
         }
         let heard = std::mem::take(&mut *self.heard.lock().unwrap_or_else(PoisonError::into_inner));
+        // Без взятых фраз шум мерить не по чему: порог низкий, чтобы не потерять тихий голос.
+        let noise = if heard.taken > 0 { heard.noise } else { Some(0.0) };
+        if longest_burst(&loud(&heard.samples, self.rate, noise)) >= LAST_FRAMES {
+            return Ok(Some(wav(&heard.samples, self.rate)));
+        }
         if heard.taken > 0 {
-            // В остатке хватает и половины всплеска: последнее слово дороже копеечного запроса.
-            let is_said = longest_burst(&loud(&heard.samples, self.rate, heard.noise)) >= SPEECH_FRAMES / 2;
-            return Ok(is_said.then(|| wav(&heard.samples, self.rate)));
+            return Ok(None);
         }
-        let is_short = heard.samples.len() < self.rate as usize / 3;
-        if is_short || heard.samples.iter().all(|sample| sample.abs() < 0.01) {
-            bail!("Ничего не слышно. Проверьте микрофон и скажите ещё раз");
-        }
-        Ok(Some(wav(&heard.samples, self.rate)))
+        bail!("Ничего не слышно. Проверьте микрофон и скажите ещё раз");
     }
 }
 
