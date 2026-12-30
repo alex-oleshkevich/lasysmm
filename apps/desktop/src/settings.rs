@@ -10,7 +10,7 @@ use lasysmm_core::release::{Server, key_name, waits_on_server};
 use lasysmm_core::settings::{ImageKind, Model, Search, Service, Settings, Theme, openrouter, service_url};
 use lasysmm_core::{RUNTIME, keys};
 
-use crate::app::CloseSettings;
+use crate::app::{CloseSettings, titlebar};
 use crate::hub::{edit_settings, hub};
 use crate::theme::{self, colors};
 use crate::ui;
@@ -32,6 +32,7 @@ pub fn open(cx: &mut App) {
     }
     let bounds = Bounds::centered(None, size(px(620.0), px(780.0)), cx);
     let options = WindowOptions {
+        titlebar: Some(titlebar(48.0)),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(560.0), px(480.0))),
         app_id: Some("lasysmm".into()),

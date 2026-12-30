@@ -7,7 +7,7 @@ use std::time::Duration;
 use gpui::{
     AnimationExt, AnyElement, App, Axis, Bounds, Context, Div, DragMoveEvent, Entity, ExternalPaths,
     FocusHandle, FontWeight, Hsla, MouseButton, Pixels, ScrollHandle, SpringAnimation, SpringConfig,
-    Subscription, Task, Window, actions, div, prelude::*, px,
+    Subscription, Task, TitlebarOptions, Window, actions, div, point, prelude::*, px,
 };
 use gpui_component::input::{InputEvent, RopeExt, TextareaState};
 use gpui_component::resizable::{HandleEdge, resize_handle};
@@ -35,6 +35,12 @@ use crate::ui;
 actions!(lasysmm, [OpenSettings, NewChat, SendAll, Escape, TogglePlay, CloseSettings, Quit]);
 
 pub const BAR: f32 = 52.0;
+
+/// Кнопки окна Mac высотой 14 px: по середине панели, слева тот же отступ, что сверху.
+pub fn titlebar(height: f32) -> TitlebarOptions {
+    let inset = px((height - 14.0) / 2.0);
+    TitlebarOptions { traffic_light_position: Some(point(inset, inset)), ..TitleBar::title_bar_options() }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -1042,7 +1048,7 @@ impl Workspace {
                 tab.child(dot.rounded_full().bg(c.bad))
             }));
         // Слева от вкладок; на Mac там ещё кнопки окна.
-        let taken = if cfg!(target_os = "macos") { 220.0 } else { 140.0 };
+        let taken = if cfg!(target_os = "macos") { 232.0 } else { 140.0 };
         let room = (f32::from(window.viewport_size().width) / 2.0 - taken).max(120.0);
         let back = |cx: &mut Context<Self>| {
             ui::icon_button("back", "chevron-left", "Назад", cx)
@@ -1082,6 +1088,7 @@ impl Workspace {
             .child(
                 TitleBar::new()
                     .h(px(BAR))
+                    .when(cfg!(target_os = "macos"), |bar| bar.pl(px(92.0)))
                     .bg(c.bar)
                     .border_color(c.line)
                     .text_size(px(13.0))
