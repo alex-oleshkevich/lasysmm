@@ -465,7 +465,8 @@ impl Store {
                 n += 1;
             }
             let dir = post.join(format!("v{n}"));
-            let mut version = Version { n, ..version };
+            let files = fs::read_dir(build)?.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
+            let mut version = Version { n, files: files.collect(), ..version };
             sign(&key, &mut version, build)?;
             fs::rename(build, &dir)?;
             db.execute(
@@ -818,6 +819,7 @@ impl Store {
                 continue;
             }
             let post = self.claim_post_dir(chat_id)?;
+            version.files = old_build(&version, &old);
             sign(&self.chat(chat_id)?.post_key, &mut version, &old)?;
             self.save_version(chat_id, &version)?;
             fs::rename(old, post.join(name))?;
@@ -1001,10 +1003,16 @@ fn version_mark(post_key: &str, version: &Version) -> String {
     format!("{post_key}/{}/{}", version.n, version.key)
 }
 
-/// Метка и список файлов готовой сборки.
+/// Раньше список сборки не вели, а рядом с ней могли лежать файлы человека.
+fn old_build(version: &Version, dir: &Path) -> Vec<String> {
+    let mut files = version.scene.files();
+    files.extend((1..=version.scene.slides.len()).map(|i| format!("s{i}.jpg")));
+    files.extend(["layers.json", "cover.jpg", "wave.json"].map(String::from));
+    files.extend((1..).map(|i| format!("t{i:03}.jpg")).take_while(|name| dir.join(name).is_file()));
+    files
+}
+
 fn sign(post_key: &str, version: &mut Version, build: &Path) -> Result<()> {
-    let files = fs::read_dir(build)?.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
-    version.files = files.filter(|name| name != OWN && name != VERSION).collect();
     version.key = new_id(i64::from(version.n));
     write_whole(&build.join(OWN), version_mark(post_key, version).as_bytes())?;
     write_json(&build.join(VERSION), version)
@@ -1012,7 +1020,12 @@ fn sign(post_key: &str, version: &mut Version, build: &Path) -> Result<()> {
 
 /// На место версии могли положить свою папку, версию другого поста или ссылку.
 fn is_version(dir: &Path, post_key: &str, version: &Version) -> bool {
-    is_real_dir(dir) && key_of(dir).is_some_and(|mark| mark == version_mark(post_key, version))
+    // Архив без скрытых файлов, распакованный поверх, меняет сборку, а прежняя метка остаётся.
+    let is_same = || match read_json::<Version>(&dir.join(VERSION)) {
+        Ok(saved) => saved.is_none_or(|saved| saved.key == version.key),
+        Err(_) => false,
+    };
+    is_real_dir(dir) && key_of(dir).is_some_and(|mark| mark == version_mark(post_key, version)) && is_same()
 }
 
 /// Из папки версии уходят только файлы её сборки, а сама она, если больше в ней ничего нет.
@@ -1429,6 +1442,7 @@ mod tests {
         fs::rename(folder.join("posts/Шарф- 1-2-2"), folder.join("posts/Другой")).unwrap();
         store.edit_chat(chats[1], |chat| chat.caption = "новая".into()).unwrap();
         fs::rename(&new, &old).unwrap();
+        fs::write(old.join("эскиз.jpg"), "x").unwrap();
         fs::remove_file(folder.join("posts/Шарф- 1-2/chat.json")).unwrap();
         let saved = store.chat_dir(chats[0]).join("chat.json");
         let stale = Chat { folder: String::new(), post_key: String::new(), ..store.chat(chats[0]).unwrap() };
@@ -1488,6 +1502,12 @@ mod tests {
         assert!(!store.version_dir(chats[0], 1).exists());
         fs::remove_dir_all(&mine).unwrap();
         fs::rename(post.join("исходник"), &mine).unwrap();
+        // Её архив без скрытых файлов распаковали поверх своей.
+        let saved = fs::read(mine.join(VERSION)).unwrap();
+        fs::copy(foreign.join(VERSION), mine.join(VERSION)).unwrap();
+        assert!(!store.version_dir(chats[0], 1).exists());
+        fs::write(mine.join(VERSION), saved).unwrap();
+        assert!(store.version_dir(chats[0], 1).exists());
 
         let build = store.new_build(chats[0]);
         fs::create_dir_all(&build).unwrap();
@@ -1508,7 +1528,9 @@ mod tests {
         fs::rename(&aside, &posts).unwrap();
         store.delete_chat(chats[0]).unwrap();
         assert!(away.join("v1/1.jpg").exists() && away.join("chat.json").exists());
-        assert!(["v1/2026.jpg", "v1/t014.jpg", "v2"].iter().all(|own| post.join(own).exists()));
+        assert!(
+            ["v1/2026.jpg", "v1/t014.jpg", "v1/эскиз.jpg", "v2"].iter().all(|own| post.join(own).exists())
+        );
         assert!(["v1/1.jpg", "v3", "chat.json"].iter().all(|made| !post.join(made).exists()));
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
