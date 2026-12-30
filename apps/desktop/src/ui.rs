@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use gpui::{Animation, AnimationElement, AnimationExt, accesskit::Role};
 use gpui::{
-    App, Div, ElementId, FontWeight, Hsla, ObjectFit, Pixels, SharedString, Stateful, Svg,
-    TimedTransformation, Transformation, div, ease_out_quint, img, prelude::*, px, svg,
+    App, Asset, Div, ElementId, FontWeight, Hsla, ImageCacheError, ImageSource, ImgResourceLoader, ObjectFit,
+    Pixels, RenderImage, SharedString, Stateful, Svg, TimedTransformation, Transformation, Window, div,
+    ease_out_quint, img, prelude::*, px, svg,
 };
 use lasysmm_core::model::Client;
 use lasysmm_core::store::Store;
@@ -193,9 +195,28 @@ pub fn avatar(client: &Client, store: &Store, size: f32) -> Div {
     })
 }
 
+struct Picture;
+
+impl Asset for Picture {
+    type Source = (PathBuf, Option<(SystemTime, u64)>);
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+
+    fn load((path, _): Self::Source, cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+        ImgResourceLoader::load(path.into(), cx)
+    }
+}
+
+/// GPUI помнит картинку по одному пути. На место удалённого поста ложится новый, и превью показало бы прежний кадр.
+pub fn file(path: PathBuf) -> ImageSource {
+    ImageSource::from(move |window: &mut Window, cx: &mut App| {
+        let state = path.metadata().and_then(|info| Ok((info.modified()?, info.len()))).ok();
+        window.use_asset::<Picture>(&(path.clone(), state), cx)
+    })
+}
+
 pub fn photo(path: PathBuf) -> gpui::Img {
     // Раскладка держит высоту не меньше «ширина / пропорции». Размеры здесь всегда заданы, пропорции не нужны.
-    img(path).object_fit(ObjectFit::Cover).aspect_ratio(1000.0)
+    img(file(path)).object_fit(ObjectFit::Cover).aspect_ratio(1000.0)
 }
 
 /// Миниатюра первого кадра версии.

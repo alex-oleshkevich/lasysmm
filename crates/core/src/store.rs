@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use crate::model::{Chat, ChatKind, Client, Draft, Fix, Format, Layer, Message, Scene, Status, Version};
-use crate::reel::{MAX_MS, THUMBS_PER_SECOND};
+use crate::reel::{THUMBS_PER_SECOND, max_ms};
 use crate::release::new_id;
 use crate::render::MAX_SLIDES;
 
@@ -861,7 +861,7 @@ impl Store {
             .filter(|chat| chat.file_type().is_ok_and(|kind| kind.is_dir()));
         for entry in chats.flat_map(|chat| fs::read_dir(chat.path()).into_iter().flatten().flatten()) {
             if is_draft(&entry) && entry.file_name().to_string_lossy().starts_with(NEW) {
-                let _ = fs::remove_dir_all(entry.path());
+                clear_draft(&entry.path());
             }
         }
     }
@@ -996,6 +996,29 @@ fn is_draft(entry: &fs::DirEntry) -> bool {
     rest.is_some_and(|(a, b)| is_number(a) && is_number(b)) && is_real_dir(&entry.path())
 }
 
+/// Человек мог положить своё и сюда: уходят только имена, которые даёт приложение.
+fn clear_draft(dir: &Path) {
+    if dir.extension().is_some_and(|ext| ext == "part") {
+        let _ = fs::remove_dir_all(dir);
+        return;
+    }
+    let is_made = |name: &str| {
+        let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        let is_frame = name.strip_suffix(".jpg").is_some_and(|stem| {
+            let stem = stem.strip_prefix(['s', 't']).unwrap_or(stem);
+            stem.split_once('-').map_or_else(|| number(stem), |(set, n)| number(set) && number(n))
+        });
+        is_frame || ["layers.json", "video.mp4", "cover.jpg", "wave.json", VERSION, OWN].contains(&name)
+    };
+    let entries = is_real_dir(dir).then(|| fs::read_dir(dir).ok()).flatten();
+    for entry in entries.into_iter().flatten().flatten() {
+        if entry.file_name().to_str().is_some_and(is_made) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let _ = fs::remove_dir(dir);
+}
+
 fn own_post(client: &Path, name: &str, key: &str) -> Option<PathBuf> {
     let posts = client.join(POSTS);
     let post = posts.join(name);
@@ -1059,7 +1082,7 @@ fn old_build(version: &Version, dir: &Path) -> Vec<String> {
 /// Список файлов приходит и из присланной папки: лишнее имя в нём не повод удалить файл человека.
 fn can_make(scene: &Scene, name: &str) -> bool {
     let slides = scene.slides.len().min(if scene.format == Format::Carousel { MAX_SLIDES } else { 1 });
-    let frames = scene.duration_ms().min(MAX_MS) * THUMBS_PER_SECOND / 1000 + 2;
+    let frames = scene.duration_ms().min(max_ms(scene.format)) * THUMBS_PER_SECOND / 1000 + 2;
     let number = |prefix: &str| -> Option<usize> {
         let digits = name.strip_prefix(prefix)?.strip_suffix(".jpg")?;
         digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse().ok())?
@@ -1108,7 +1131,7 @@ fn clear_own(dir: &Path) {
     let entries = is_real_dir(dir).then(|| fs::read_dir(dir).ok()).flatten();
     for entry in entries.into_iter().flatten().flatten() {
         if entry.file_name() == REFERENCES || is_draft(&entry) {
-            let _ = fs::remove_dir_all(entry.path());
+            clear_draft(&entry.path());
         }
     }
     let _ = fs::remove_file(dir.join(CHAT));
@@ -1595,7 +1618,11 @@ mod tests {
         fs::create_dir_all(old.with_file_name("v1-копия")).unwrap();
         fs::write(old.with_file_name("v1-копия").join("1.jpg"), "x").unwrap();
         fs::write(old.with_file_name("new-logo.jpg"), "x").unwrap();
-        fs::create_dir(old.with_file_name("ideas-1-1")).unwrap();
+        for (dir, name) in [("ideas-1-1", "s1.jpg"), ("references", "17-1.jpg"), ("references", "бриф.pdf")]
+        {
+            fs::create_dir_all(old.with_file_name(dir)).unwrap();
+            fs::write(old.with_file_name(dir).join(name), "x").unwrap();
+        }
         assert_eq!(store.version_dir(chats[0], 1), mine);
         store.move_versions(chats[0]).unwrap();
         assert_eq!(store.version_dir(chats[0], 1), mine);
@@ -1626,8 +1653,10 @@ mod tests {
             fs::read_dir(chats_dir).unwrap().flatten().find(|entry| entry.path().join("v1/1.jpg").exists());
         assert!(left.is_some_and(|left| {
             left.path() != old.parent().unwrap()
-                && ["v1-копия/1.jpg", "new-logo.jpg"].iter().all(|own| left.path().join(own).exists())
-                && !left.path().join("ideas-1-1").exists()
+                && ["v1-копия/1.jpg", "new-logo.jpg", "references/бриф.pdf"]
+                    .iter()
+                    .all(|own| left.path().join(own).exists())
+                && ["ideas-1-1", "references/17-1.jpg"].iter().all(|made| !left.path().join(made).exists())
         }));
         assert!(away.join("v1/1.jpg").exists() && away.join("chat.json").exists());
         assert!(
