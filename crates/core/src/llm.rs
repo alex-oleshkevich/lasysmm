@@ -54,9 +54,9 @@ impl LlmError {
         matches!(self, Self::NoModel | Self::Key | Self::Money | Self::Keychain(_))
     }
 
-    /// Сервис отказал сразу или связи не было: денег он точно не взял.
-    pub fn is_free(&self) -> bool {
-        matches!(self, Self::Refused(_) | Self::Key | Self::Money | Self::Rate | Self::Offline)
+    /// Заказ не приняли: денег он точно не стоил, и тот же самый можно отправить позже.
+    pub fn is_unsent(&self) -> bool {
+        matches!(self, Self::Key | Self::Money | Self::Rate | Self::Offline)
     }
 
     fn is_passing(&self) -> bool {
@@ -312,7 +312,9 @@ impl Llm {
                 }
             }
         })
-        .await?;
+        .await
+        // Работа уже началась и могла быть оплачена, что бы ни говорила ошибка.
+        .map_err(|error| if error.is_unsent() { LlmError::Network } else { error })?;
         if sound.is_empty() || is_broken { Err(LlmError::Unreadable) } else { Ok(sound) }
     }
 }
