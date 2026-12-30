@@ -6,7 +6,7 @@ use lasysmm_core::RUNTIME;
 use lasysmm_core::llm::{Llm, LlmError};
 use lasysmm_core::voice::Recorder;
 
-use crate::app::{Place, Tab, Workspace};
+use crate::app::{Place, Workspace};
 use crate::chat::clock;
 use crate::hub::hub;
 use crate::theme::colors;
@@ -21,30 +21,27 @@ pub struct Target {
     key: (i64, i64),
 }
 
+/// Запись, которая идёт или разбирается. Она одна.
 pub enum Voice {
-    Recording {
-        recorder: Recorder,
-        since: Instant,
-        at: Target,
-    },
-    Reading {
-        at: Target,
-    },
-    Failed {
-        /// Запись остаётся, чтобы не диктовать заново.
-        wav: Option<Vec<u8>>,
-        text: String,
-        needs_settings: bool,
-        at: Target,
-    },
+    Recording { recorder: Recorder, since: Instant, at: Target },
+    Reading { at: Target },
 }
 
 impl Voice {
     fn at(&self) -> Target {
         match self {
-            Self::Recording { at, .. } | Self::Reading { at } | Self::Failed { at, .. } => *at,
+            Self::Recording { at, .. } | Self::Reading { at } => *at,
         }
     }
+}
+
+/// Что не вышло. У каждого черновика своё: новая запись в другом чате его не сотрёт.
+pub struct Trouble {
+    /// Запись остаётся, чтобы не диктовать заново.
+    wav: Option<Vec<u8>>,
+    text: String,
+    needs_settings: bool,
+    at: Target,
 }
 
 impl Workspace {
@@ -59,7 +56,11 @@ impl Workspace {
 
     /// Пока голос не стал текстом, сообщение не уходит.
     pub fn is_dictating(&self) -> bool {
-        matches!(self.voice_here(), Some(Voice::Recording { .. } | Voice::Reading { .. }))
+        self.voice_here().is_some()
+    }
+
+    pub fn is_reading(&self) -> bool {
+        matches!(self.voice, Some(Voice::Reading { .. }))
     }
 
     pub fn is_recording(&self) -> bool {
@@ -68,36 +69,55 @@ impl Workspace {
 
     pub fn dictate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.notice = None;
+        // Фокус ставим по нажатию: ответ модели придёт позже и отнял бы его у другого поля.
+        self.composer.update(cx, |input, cx| input.focus(window, cx));
         match self.voice {
             Some(Voice::Recording { .. }) => return self.finish_voice(window, cx),
             Some(Voice::Reading { .. }) => {
                 self.notice = Some("Прежняя запись ещё разбирается".into());
                 return cx.notify();
             }
-            _ => {}
+            None => {}
         }
         let at = self.target();
-        let failed = |text: String, needs_settings| Voice::Failed { wav: None, text, needs_settings, at };
-        self.voice = Some(if hub(cx).settings.voice.is_none() {
-            failed("Не выбрана модель для голоса".into(), true)
-        } else {
-            match Recorder::start() {
-                Ok(recorder) => Voice::Recording { recorder, since: Instant::now(), at },
-                Err(error) => failed(error.to_string(), false),
+        // Прошлый отказ без записи больше не нужен, а с записью ждёт «Повторить».
+        if self.troubles.get(&at.key).is_some_and(|old| old.wav.is_none()) {
+            self.troubles.remove(&at.key);
+        }
+        if hub(cx).settings.voice.is_none() {
+            return self.fail_voice(None, "Не выбрана модель для голоса".into(), true, at, cx);
+        }
+        match Recorder::start() {
+            Ok(recorder) => {
+                self.voice = Some(Voice::Recording { recorder, since: Instant::now(), at });
+                cx.notify();
             }
-        });
+            Err(error) => self.fail_voice(None, error.to_string(), false, at, cx),
+        }
+    }
+
+    fn fail_voice(
+        &mut self,
+        wav: Option<Vec<u8>>,
+        text: String,
+        needs_settings: bool,
+        at: Target,
+        cx: &mut Context<Self>,
+    ) {
+        // Запись, оставшуюся от прошлого раза, отказ без записи не стирает.
+        let wav = wav.or_else(|| self.troubles.remove(&at.key).and_then(|old| old.wav));
+        self.troubles.insert(at.key, Trouble { wav, text, needs_settings, at });
         cx.notify();
     }
 
-    /// Ушли из черновика или запись дошла до предела: она заканчивается сама.
+    /// Поле, в которое диктуют, ушло с экрана, или запись больше не растёт: она заканчивается сама.
     pub fn watch_voice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Voice::Recording { recorder, at, .. }) = &self.voice else { return };
         // Нового клиента бросили вместе с набранным: платить за запись незачем.
         if at.fresh == 0 && at.attempt != self.attempt {
             return self.cancel_voice(cx);
         }
-        let is_away = at.key != self.draft_key() || self.tab != Tab::Work || self.place == Place::Library;
-        if is_away || recorder.is_full() {
+        if !self.composer_shown.get() || at.key != self.draft_key() || recorder.is_over() {
             self.finish_voice(window, cx);
         }
     }
@@ -106,10 +126,7 @@ impl Workspace {
         let Some(Voice::Recording { recorder, at, .. }) = self.voice.take() else { return };
         match recorder.finish() {
             Ok(wav) => self.read_voice(wav, at, window, cx),
-            Err(error) => {
-                let text = error.to_string();
-                self.voice = Some(Voice::Failed { wav: None, text, needs_settings: false, at });
-            }
+            Err(error) => self.fail_voice(None, error.to_string(), false, at, cx),
         }
         cx.notify();
     }
@@ -133,8 +150,7 @@ impl Workspace {
                     Ok((Ok(said), _)) => view.put_said(&said, at, window, cx),
                     Ok((Err(error), wav)) => {
                         let needs_settings = error.needs_settings();
-                        let text = error.to_string();
-                        view.voice = Some(Voice::Failed { wav: Some(wav), text, needs_settings, at });
+                        view.fail_voice(Some(wav), error.to_string(), needs_settings, at, cx);
                     }
                     Err(_) => view.notice = Some("Запись не разобралась: скажите ещё раз".into()),
                 }
@@ -147,9 +163,7 @@ impl Workspace {
 
     fn put_said(&mut self, said: &str, at: Target, window: &mut Window, cx: &mut Context<Self>) {
         if said.is_empty() {
-            let text = LlmError::Unheard.to_string();
-            self.voice = Some(Voice::Failed { wav: None, text, needs_settings: false, at });
-            return;
+            return self.fail_voice(None, LlmError::Unheard.to_string(), false, at, cx);
         }
         // Нового клиента, которому диктовали, уже бросили.
         if at.fresh == 0 && at.attempt != self.attempt {
@@ -167,23 +181,26 @@ impl Workspace {
             input.set_value(text, window, cx);
             let end = input.text().offset_to_position(input.text().len());
             input.set_cursor_position(end, window, cx);
-            input.focus(window, cx);
         });
         self.keep_text(cx);
     }
 
     pub fn cancel_voice(&mut self, cx: &mut Context<Self>) {
         // Отправленный запрос уже не отменить, и его текст оплачен.
-        if !matches!(self.voice, Some(Voice::Reading { .. })) {
+        if self.is_recording() {
             self.voice = None;
             cx.notify();
         }
     }
 
     fn retry_voice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.voice.take() {
-            Some(Voice::Failed { wav: Some(wav), at, .. }) => self.read_voice(wav, at, window, cx),
-            other => self.voice = other,
+        if self.voice.is_some() {
+            self.notice = Some("Прежняя запись ещё разбирается".into());
+            return cx.notify();
+        }
+        match self.troubles.remove(&self.draft_key()) {
+            Some(Trouble { wav: Some(wav), at, .. }) => self.read_voice(wav, at, window, cx),
+            _ => cx.notify(),
         }
     }
 
@@ -220,9 +237,10 @@ impl Workspace {
     }
 
     pub fn voice_trouble(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let Some(Voice::Failed { wav, text, needs_settings, .. }) = self.voice_here() else { return None };
+        let trouble = self.troubles.get(&self.draft_key())?;
         let c = colors(cx);
-        let (text, has_wav, needs_settings) = (text.clone(), wav.is_some(), *needs_settings);
+        let (text, has_wav, needs_settings) =
+            (trouble.text.clone(), trouble.wav.is_some(), trouble.needs_settings);
         let card = div()
             .p(px(10.0))
             .rounded(px(12.0))
@@ -244,10 +262,12 @@ impl Workspace {
                         .on_click(cx.listener(|view, _, window, cx| view.retry_voice(window, cx))),
                 )
             })
-            .child(
-                ui::icon_button("voice-dismiss", "close", "Убрать", cx)
-                    .on_click(cx.listener(|view, _, _, cx| view.cancel_voice(cx))),
-            );
+            .child(ui::icon_button("voice-dismiss", "close", "Убрать", cx).on_click(cx.listener(
+                |view, _, _, cx| {
+                    view.troubles.remove(&view.draft_key());
+                    cx.notify();
+                },
+            )));
         Some(card.into_any_element())
     }
 }

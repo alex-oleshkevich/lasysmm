@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -31,7 +31,7 @@ use crate::settings::{SettingsView, Welcomed};
 use crate::theme::{self, colors};
 use crate::timeline::{Pull, Track};
 use crate::ui;
-use crate::voice::Voice;
+use crate::voice::{Trouble, Voice};
 
 actions!(lasysmm, [OpenSettings, NewChat, SendAll, Escape, TogglePlay, CloseSettings, Quit]);
 
@@ -122,6 +122,9 @@ pub struct Workspace {
     pub slide: usize,
     pub notice: Option<String>,
     pub voice: Option<Voice>,
+    pub troubles: HashMap<(i64, i64), Trouble>,
+    /// Есть ли на экране поле сообщения: его ставит сама отрисовка поля.
+    pub composer_shown: Cell<bool>,
     pub copied: Option<&'static str>,
     pub about_edit: Option<AboutEdit>,
     /// Клиент, заведённый под брошенный файл ещё до первого сообщения.
@@ -266,6 +269,8 @@ impl Workspace {
             slide: 0,
             notice: None,
             voice: None,
+            troubles: HashMap::new(),
+            composer_shown: Cell::new(false),
             copied: None,
             about_edit: None,
             adopted: None,
@@ -474,11 +479,19 @@ impl Workspace {
 
     /// Правка не записалась — окно остаётся. Второй раз подряд закрывается и без неё: диск мог не вернуться.
     fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.keep_all(cx) || std::mem::replace(&mut self.is_closing, true) {
+        let is_kept = self.keep_all(cx);
+        // Оплаченный текст пропал бы вместе с программой.
+        if is_kept && !self.is_reading() {
             return true;
         }
-        self.notice =
-            Some("Текст поста не сохранился. Закройте окно ещё раз, чтобы выйти без последней правки".into());
+        if std::mem::replace(&mut self.is_closing, true) {
+            return true;
+        }
+        self.notice = Some(if is_kept {
+            "Запись ещё разбирается. Закройте окно ещё раз, чтобы выйти без её текста".into()
+        } else {
+            "Текст поста не сохранился. Закройте окно ещё раз, чтобы выйти без последней правки".into()
+        });
         cx.notify();
         false
     }
@@ -1287,8 +1300,9 @@ impl Render for Workspace {
         if std::mem::replace(&mut self.hint, hint) != hint {
             self.composer.update(cx, |input, cx| input.set_placeholder(hint, window, cx));
         }
-        self.watch_voice(window, cx);
+        self.composer_shown.set(false);
         let body = self.body(window, cx);
+        self.watch_voice(window, cx);
         div()
             .id("workspace")
             .key_context("Workspace")

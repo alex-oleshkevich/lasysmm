@@ -5,9 +5,10 @@ set -eu
 cd "$(dirname "$0")/.."
 app=dist/lasysmm.app
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+# Второй довод: права, они нужны только тому, кто слушает микрофон.
 sign() {
     if [ -n "${SIGN_AS:-}" ]; then
-        codesign --force --options runtime --timestamp --entitlements dev/entitlements.plist --sign "$SIGN_AS" "$1"
+        codesign --force --options runtime --timestamp ${2:+--entitlements "$2"} --sign "$SIGN_AS" "$1"
     else
         codesign --force --sign - "$1"
     fi
@@ -39,10 +40,11 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>NSMicrophoneUsageDescription</key><string>Чтобы надиктовать сообщение.</string>
 </dict></plist>
 PLIST
-for binary in ffmpeg ffprobe lasysmm; do
+for binary in ffmpeg ffprobe; do
     sign "$app/Contents/MacOS/$binary"
 done
-sign "$app"
+sign "$app/Contents/MacOS/lasysmm" dev/entitlements.plist
+sign "$app" dev/entitlements.plist
 codesign --verify --deep --strict "$app"
 hdiutil create -volname lasysmm -srcfolder "$app" -format UDZO dist/lasysmm.dmg
 if [ -n "${SIGN_AS:-}" ]; then

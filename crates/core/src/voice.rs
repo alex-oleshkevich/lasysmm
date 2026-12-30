@@ -1,8 +1,9 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, SampleFormat, SizedSample};
+use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample};
 
 /// Речи для распознавания хватает, и пять минут занимают меньше 10 МБ.
 const RATE: u32 = 16_000;
@@ -13,6 +14,7 @@ pub struct Recorder {
     stream: cpal::Stream,
     heard: Arc<Mutex<Vec<f32>>>,
     rate: u32,
+    is_gone: Arc<AtomicBool>,
 }
 
 impl Recorder {
@@ -21,20 +23,24 @@ impl Recorder {
         let supported = device.default_input_config().context("Микрофон не открылся")?;
         let (format, config) = (supported.sample_format(), supported.config());
         let heard = Arc::new(Mutex::new(Vec::new()));
+        let is_gone = Arc::new(AtomicBool::new(false));
         let stream = match format {
-            SampleFormat::F32 => listen::<f32>(&device, config, heard.clone()),
-            SampleFormat::I16 => listen::<i16>(&device, config, heard.clone()),
-            SampleFormat::I32 => listen::<i32>(&device, config, heard.clone()),
-            SampleFormat::U16 => listen::<u16>(&device, config, heard.clone()),
-            SampleFormat::U8 => listen::<u8>(&device, config, heard.clone()),
+            SampleFormat::F32 => listen::<f32>(&device, config, heard.clone(), is_gone.clone()),
+            SampleFormat::I16 => listen::<i16>(&device, config, heard.clone(), is_gone.clone()),
+            SampleFormat::I32 => listen::<i32>(&device, config, heard.clone(), is_gone.clone()),
+            SampleFormat::U16 => listen::<u16>(&device, config, heard.clone(), is_gone.clone()),
+            SampleFormat::U8 => listen::<u8>(&device, config, heard.clone(), is_gone.clone()),
             _ => bail!("Микрофон пишет в незнакомом формате"),
         }?;
         stream.play().context("Микрофон не открылся")?;
-        Ok(Self { stream, heard, rate: config.sample_rate })
+        Ok(Self { stream, heard, rate: config.sample_rate, is_gone })
     }
 
-    /// Дальше предела запись не растёт, её пора заканчивать.
-    pub fn is_full(&self) -> bool {
+    /// Дальше предела запись не растёт, а без микрофона не растёт вовсе: пора заканчивать.
+    pub fn is_over(&self) -> bool {
+        if self.is_gone.load(Ordering::Relaxed) {
+            return true;
+        }
         let heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
         heard.len() >= self.rate as usize * LIMIT_SECONDS
     }
@@ -42,6 +48,10 @@ impl Recorder {
     /// WAV для модели. Тишину не отдаёт: за неё пришлось бы платить.
     pub fn finish(self) -> Result<Vec<u8>> {
         drop(self.stream);
+        // Обрывок разбирать нельзя: человек заплатил бы за половину фразы и не заметил.
+        if self.is_gone.load(Ordering::Relaxed) {
+            bail!("Микрофон отключился. Подключите его и скажите ещё раз");
+        }
         let heard = std::mem::take(&mut *self.heard.lock().unwrap_or_else(PoisonError::into_inner));
         let is_short = heard.len() < self.rate as usize / 3;
         if is_short || heard.iter().all(|sample| sample.abs() < 0.01) {
@@ -55,6 +65,7 @@ fn listen<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     heard: Arc<Mutex<Vec<f32>>>,
+    is_gone: Arc<AtomicBool>,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample,
@@ -71,7 +82,13 @@ where
                 frame.iter().map(|sample| sample.to_sample::<f32>()).sum::<f32>() / frame.len() as f32
             }));
         },
-        |error| tracing::warn!(%error, "микрофон"),
+        move |error| {
+            // Остальные сбои записи не обрывают.
+            if matches!(error.kind(), ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated) {
+                is_gone.store(true, Ordering::Relaxed);
+            }
+            tracing::warn!(%error, "микрофон");
+        },
         None,
     );
     stream.context("Микрофон не открылся")

@@ -566,6 +566,7 @@ impl Workspace {
     }
 
     pub fn composer(&self, height: f32, cx: &mut Context<Self>) -> AnyElement {
+        self.composer_shown.set(true);
         let c = colors(cx);
         let draft = self.draft();
         let has_marks = !draft.marks.is_empty();
