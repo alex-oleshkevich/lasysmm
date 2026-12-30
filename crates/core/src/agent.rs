@@ -1706,7 +1706,7 @@ impl Work {
         }
         let llm = Llm::of(self.settings.image_model(asked.kind)).map_err(|error| match error {
             LlmError::NoModel => Failed::Tool(anyhow!(
-                "модель для картинок не выбрана: скажи человеку, что её можно выбрать в настройках, и обойдись его снимками"
+                "модель для картинок не выбрана: скажи человеку, что её можно выбрать в настройках, и обойдись его снимками, образец вместо картинки не бери"
             )),
             error => Failed::Llm(error),
         })?;
