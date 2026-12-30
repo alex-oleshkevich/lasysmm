@@ -1570,9 +1570,9 @@ impl Work {
 
     /// Деньги уже потрачены: файл не потеряется, даже если приложение сейчас закроют.
     /// Тот же заказ после обрыва второй раз не оплачиваем.
-    fn made_before(&self, kind: &str, order: &str) -> Result<Option<String>> {
+    fn made_before(&self, kind: &str, is_same: impl Fn(&str) -> bool) -> Result<Option<String>> {
         let chat = self.store.chat(self.chat_id)?;
-        let name = find_made(&chat.made, kind, order);
+        let name = find_made(&chat.made, kind, is_same);
         Ok(name.filter(|name| self.store.file(chat.client_id, name).is_ok_and(|path| path.is_file())))
     }
 
@@ -1807,7 +1807,7 @@ impl Work {
         let prompt = format!("{}. Instrumental, steady {} BPM from the first beat.", asked.prompt, asked.bpm);
         let client_id = self.client_id()?;
         let order = format!(", bpm {}: {}", asked.bpm, asked.prompt);
-        let ready = self.made_before("музыка", &order)?;
+        let ready = self.made_before("музыка", |made| made == order)?;
         let is_ready = ready.is_some();
         let name = match ready {
             Some(name) => name,
@@ -1956,30 +1956,30 @@ impl Work {
             error => Failed::Llm(error),
         })?;
         let client_id = self.store.chat(self.chat_id)?.client_id;
-        let paths = asked
-            .references
-            .iter()
-            .take(4)
-            .map(|name| self.store.file(client_id, name))
-            .collect::<Result<Vec<_>>>()?;
+        let paths: Result<Vec<_>> =
+            asked.references.iter().take(4).map(|name| self.store.file(client_id, name)).collect();
         let references = spawn_blocking(move || {
-            paths.iter().map(|path| render::small_jpeg(path, 1536)).collect::<Result<Vec<_>>>()
+            paths?.iter().map(|path| render::small_jpeg(path, 1536)).collect::<Result<Vec<_>>>()
         })
         .await
-        .map_err(anyhow::Error::from)??;
+        .map_err(anyhow::Error::from)?;
         let aspect = if matches!(asked.format, Format::Story | Format::Reel) { "9:16" } else { "4:5" };
         let about = format!(": {} {:?}", asked.prompt, asked.references);
-        let order = format!(", {:?}, {aspect}, {}{about}", asked.kind, print_of(&references));
-        // Без вида, формата и отпечатка картинки записывала прежняя версия приложения.
-        let ready = match self.made_before("картинка", &order)? {
-            None => self.made_before("картинка", &about)?,
-            ready => ready,
-        };
+        let head = format!(", {:?}, {aspect}, ", asked.kind);
+        let print = references.as_ref().ok().map(|references| print_of(references));
+        let ready = self.made_before("картинка", |made| {
+            // Без вида, формата и отпечатка картинки записывала прежняя версия приложения.
+            // Исходник мог пропасть: за готовое всё равно второй раз не платят.
+            let rest = made.strip_prefix(&head).and_then(|made| made.strip_suffix(&about));
+            made == about || rest.is_some_and(|was| print.as_ref().is_none_or(|print| print == was))
+        })?;
         if let Some(name) = ready {
             let seen = self.pictures(client_id, std::slice::from_ref(&name)).await?;
             let ready = Done::Look(format!("Уже готово, файл «{name}»."), seen);
             return Ok(Done::Reused("Взял готовую картинку", Box::new(ready)));
         }
+        let references = references?;
+        let order = format!("{head}{}{about}", print_of(&references));
         let question =
             if asked.kind == ImageKind::Edit { texts::EDIT_QUESTION } else { texts::IMAGE_QUESTION };
         let ask = order_of(call, &llm, question, &references);
@@ -2042,12 +2042,13 @@ impl Work {
         let client_id = self.client_id()?;
         let image = asked.image.as_deref().unwrap_or("нет");
         let order = format!(", seconds {}, image {image}, prompt: {}", asked.seconds, asked.prompt);
-        let ready = self.made_before("видео", &order)?;
+        let ready = self.made_before("видео", |made| made == order)?;
         let is_ready = ready.is_some();
         let name = match ready {
             Some(name) => name,
             None => {
-                let id = match find_made(&self.store.chat(self.chat_id)?.made, ORDERED, &order) {
+                let id = match find_made(&self.store.chat(self.chat_id)?.made, ORDERED, |made| made == order)
+                {
                     Some(id) => id,
                     None => {
                         let made = self.store.chat(self.chat_id)?.made;
@@ -2111,10 +2112,10 @@ fn order_of(call: &Call, llm: &Llm, question: &str, sources: &[Vec<u8>]) -> Aske
     }
 }
 
-fn find_made(made: &[String], kind: &str, order: &str) -> Option<String> {
+fn find_made(made: &[String], kind: &str, is_same: impl Fn(&str) -> bool) -> Option<String> {
     made.iter().find_map(|made| {
         let (name, about) = made.strip_prefix(kind)?.strip_prefix(" «")?.split_once('»')?;
-        (about == order).then(|| name.to_owned())
+        is_same(about).then(|| name.to_owned())
     })
 }
 

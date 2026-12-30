@@ -1,4 +1,8 @@
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Window, div, prelude::*, px, relative};
+use std::time::Instant;
+
+use gpui::{
+    AnyElement, Context, Div, FontWeight, SharedString, Window, canvas, div, prelude::*, px, relative,
+};
 use gpui_component::input::Textarea;
 use gpui_component::text::TextView;
 use lasysmm_core::agent::Live;
@@ -141,15 +145,23 @@ impl Workspace {
 
     fn messages(&self, is_wide: bool, cx: &mut Context<Self>) -> AnyElement {
         let chat = self.chat();
-        self.painted.replace(chat.and_then(|chat| Some((chat.id, chat.asked.clone()?, None))));
         let mut items: Vec<AnyElement> = Vec::new();
         let all = chat.map(|chat| chat.messages.as_slice()).unwrap_or_default();
+        let asked = chat.and_then(|chat| Some((chat.id, chat.asked.clone()?)));
+        let question = asked.as_ref().and_then(|(_, asked)| {
+            all.iter()
+                .rposition(|message| matches!(message, Message::Agent { text } if *text == asked.question))
+        });
+        self.painted.replace(asked.filter(|_| question.is_some()).map(|(id, asked)| (id, asked, None)));
         for (i, message) in all.iter().enumerate() {
             // Подпись и комментарий правят за один раз: в чате это одна строка.
             if let [Message::Edited { .. }, Message::Edited { .. }, ..] = &all[i..] {
                 continue;
             }
-            let item = self.message(i, message, is_wide, cx);
+            let mut item = self.message(i, message, is_wide, cx);
+            if question == Some(i) {
+                item = item.map(|item| self.watched(item));
+            }
             items.extend(item.map(|item| self.fresh_line(("message", i), i >= self.seen.0, item)));
         }
         if let Some(live) = self.live(cx) {
@@ -180,6 +192,23 @@ impl Workspace {
                     .children(items),
             )
             .into_any_element()
+    }
+
+    /// Отмечает, с какого времени вопрос о заказе виден целиком: только тогда «да» относится к нему.
+    fn watched(&self, question: AnyElement) -> AnyElement {
+        let painted = self.painted.clone();
+        let watch = canvas(
+            move |row, window, _| {
+                let view = window.content_mask().bounds;
+                let is_seen =
+                    window.is_window_active() && view.top() <= row.top() && row.bottom() <= view.bottom();
+                if let Some((_, _, since)) = &mut *painted.borrow_mut() {
+                    *since = is_seen.then(|| since.unwrap_or_else(Instant::now));
+                }
+            },
+            |_, _, _, _| {},
+        );
+        div().relative().child(question).child(watch.absolute().inset_0().size_full()).into_any_element()
     }
 
     fn is_both_edited(&self, last: usize) -> bool {

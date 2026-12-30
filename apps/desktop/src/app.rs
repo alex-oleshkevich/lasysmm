@@ -135,7 +135,7 @@ pub struct Workspace {
     pub open_groups: HashSet<String>,
     pub scroll: ScrollHandle,
     /// Чат, вопрос о заказе на экране и с какого времени он виден: в базе уже может стоять новый.
-    pub painted: RefCell<Option<(i64, Asked, Option<Instant>)>>,
+    pub painted: Rc<RefCell<Option<(i64, Asked, Option<Instant>)>>>,
     pub picture: Rc<Cell<Bounds<Pixels>>>,
     pub player: Option<Entity<PlayerView>>,
     pub track: Option<Track>,
@@ -226,7 +226,7 @@ impl Workspace {
                 } else {
                     view.keep_text(cx);
                     // Другое окно могло закрыть чат: вопрос увидят, когда вернутся.
-                    if let Some((_, _, since)) = view.painted.get_mut() {
+                    if let Some((_, _, since)) = &mut *view.painted.borrow_mut() {
                         *since = None;
                     }
                 }
@@ -301,7 +301,7 @@ impl Workspace {
             open_steps: HashSet::new(),
             open_groups: HashSet::new(),
             scroll: ScrollHandle::new(),
-            painted: RefCell::default(),
+            painted: Rc::default(),
             picture: Rc::default(),
             player: None,
             track: None,
@@ -638,11 +638,6 @@ impl Workspace {
         }
     }
 
-    /// Последняя строка чата видна целиком: под ней 20 точек отступа.
-    fn sees_end(&self) -> bool {
-        self.scroll.max_offset().y + self.scroll.offset().y < px(20.0)
-    }
-
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Поля сообщения здесь не видно: сочетание клавиш отправило бы забытый черновик.
         if matches!(self.place, Place::Library | Place::ClientSettings) {
@@ -650,9 +645,11 @@ impl Workspace {
         }
         // «Да», набранное до вопроса, могло уйти, едва он появился: так быстро его не прочитать.
         let is_long = |since: Instant| since.elapsed() > Duration::from_millis(500);
-        let painted = self.painted.borrow().clone().filter(|(id, _, since)| {
-            self.place == Place::Chat(*id) && self.sees_end() && since.is_some_and(is_long)
-        });
+        let painted = self
+            .painted
+            .borrow()
+            .clone()
+            .filter(|(id, _, since)| self.place == Place::Chat(*id) && since.is_some_and(is_long));
         self.notice = None;
         // Агент взял бы кадр без последней правки.
         if !self.settle_hand(cx) {
@@ -1531,12 +1528,10 @@ impl Render for Workspace {
         self.composer_shown.set(false);
         let before = self.painted.take();
         let body = self.body(window, cx);
-        let sees_end = self.sees_end() && window.is_window_active();
-        if let Some((id, asked, since)) = self.painted.get_mut()
-            && sees_end
+        if let (Some((id, asked, since)), Some(before)) = (&mut *self.painted.borrow_mut(), before)
+            && (*id, &*asked) == (before.0, &before.1)
         {
-            let same = before.filter(|before| (before.0, &before.1) == (*id, &*asked));
-            *since = same.and_then(|before| before.2).or_else(|| Some(Instant::now()));
+            *since = before.2;
         }
         self.watch_voice(window, cx);
         div()
