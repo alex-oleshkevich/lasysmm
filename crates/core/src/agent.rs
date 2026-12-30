@@ -1409,6 +1409,14 @@ impl Work {
                 } else {
                     self.edit_about(SECTION, |about| Ok(about::remember(about, SECTION, &text)))?;
                 }
+                // Просьбу уже выполнили: разбор разговора не вернёт запись, которую человек потом сотрёт.
+                self.store.edit_chat(self.chat_id, |chat| {
+                    let asked = chat.messages.iter().rev().find_map(|message| match message {
+                        Message::User { text, .. } => Some(text.clone()),
+                        _ => None,
+                    });
+                    chat.auto.extend(asked);
+                })?;
                 Ok(Done::Text("Запомнил.".into()))
             }
             name => Err(anyhow!("инструмента {name} нет").into()),

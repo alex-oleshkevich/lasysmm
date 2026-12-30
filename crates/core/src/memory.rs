@@ -461,6 +461,14 @@ impl Agents {
         Hold { agents: self.clone(), field }
     }
 
+    /// Зовётся при включении: сказанное при выключенной памяти не разбирается и потом.
+    pub fn skip_said(&self) -> Result<()> {
+        for chat in self.store().chats()? {
+            self.store().edit_chat(chat.id, |chat| chat.noted = chat.messages.len())?;
+        }
+        Ok(())
+    }
+
     /// Окно зовёт это раз в несколько секунд. Одновременно идёт не больше одного запроса.
     pub fn notice(self: &Arc<Self>, settings: &Settings) {
         let watch = self.watch();
@@ -597,15 +605,12 @@ impl Agents {
         let others: HashSet<String> =
             text.lines().filter(|line| !old.iter().any(|old| old == line)).map(bare).collect();
         let mut seen = HashSet::new();
-        let new: Vec<String> = reply
-            .lines
-            .iter()
-            .filter_map(|line| clean(line))
-            .filter(|line| {
-                let line = bare(line);
-                !state.gone.contains(&line) && !others.contains(&line) && seen.insert(line)
-            })
-            .collect();
+        let mut new: Vec<String> = reply.lines.iter().filter_map(|line| clean(line)).collect();
+        // Одна фраза по кругу — сломанный ответ: по нему память не заменяется.
+        if !new.iter().all(|line| seen.insert(bare(line))) {
+            return Ok(());
+        }
+        new.retain(|line| !state.gone.contains(&bare(line)) && !others.contains(&bare(line)));
         let after = new.iter().map(|line| line.chars().count()).sum::<usize>();
         if new.is_empty() || after >= before || after > BUDGET {
             return Ok(());

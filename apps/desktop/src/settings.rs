@@ -796,6 +796,12 @@ impl SettingsView {
         let choice = |value: bool, label: &'static str, cx: &mut Context<Self>| {
             ui::segment(label, label, forgets == value, cx).h(px(30.0)).on_click(cx.listener(
                 move |_, _, _, cx| {
+                    if forgets
+                        && !value
+                        && let Err(error) = hub(cx).agents.skip_said()
+                    {
+                        tracing::warn!(error = format!("{error:#}"), "чаты не отметились");
+                    }
                     edit_settings(cx, |settings| settings.forgets = value);
                     hub(cx).agents.watch().turn(value);
                     cx.notify();
