@@ -133,7 +133,7 @@ pub struct Workspace {
     pub open_groups: HashSet<String>,
     pub scroll: ScrollHandle,
     /// Чат, вопрос о заказе на экране и с какого времени он виден: в базе уже может стоять новый.
-    pub painted: RefCell<Option<(i64, Asked, Instant)>>,
+    pub painted: RefCell<Option<(i64, Asked, Option<Instant>)>>,
     pub picture: Rc<Cell<Bounds<Pixels>>>,
     pub player: Option<Entity<PlayerView>>,
     pub track: Option<Track>,
@@ -645,12 +645,10 @@ impl Workspace {
             self.close_models(window, cx);
         }
         // «Да», набранное до вопроса, могло уйти, едва он появился: так быстро его не прочитать.
-        let is_read = |since: &Instant| self.sees_end() && since.elapsed() > Duration::from_millis(500);
-        let painted = self
-            .painted
-            .borrow()
-            .clone()
-            .filter(|(id, _, since)| self.place == Place::Chat(*id) && is_read(since));
+        let is_long = |since: Instant| since.elapsed() > Duration::from_millis(500);
+        let painted = self.painted.borrow().clone().filter(|(id, _, since)| {
+            self.place == Place::Chat(*id) && self.sees_end() && since.is_some_and(is_long)
+        });
         self.notice = None;
         // Агент взял бы кадр без последней правки.
         if !self.settle_hand(cx) {
@@ -1435,11 +1433,11 @@ impl Render for Workspace {
         let before = self.painted.take();
         let body = self.body(window, cx);
         let sees_end = self.sees_end();
-        if let (Some((id, asked, since)), Some(before)) = (self.painted.get_mut(), before)
-            && (*id, &*asked) == (before.0, &before.1)
+        if let Some((id, asked, since)) = self.painted.get_mut()
             && sees_end
         {
-            *since = before.2;
+            let same = before.filter(|before| (before.0, &before.1) == (*id, &*asked));
+            *since = same.and_then(|before| before.2).or_else(|| Some(Instant::now()));
         }
         self.watch_voice(window, cx);
         div()
