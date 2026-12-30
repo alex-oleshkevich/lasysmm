@@ -594,11 +594,13 @@ impl SettingsView {
         let c = colors(cx);
         let settings = hub(cx).settings.clone();
         let chosen = kind.of(&settings).cloned();
-        let service = chosen
-            .as_ref()
-            .and_then(|model| settings.services.iter().find(|service| service.url == model.service))
-            .map(|service| service.name.clone())
-            .unwrap_or_default();
+        let note = chosen.as_ref().and_then(|model| {
+            let service = settings.services.iter().find(|service| service.url == model.service)?;
+            let known = self.known.iter().find(|known| known.service.url == model.service);
+            let found =
+                known.and_then(|known| known.models.iter().flatten().find(|info| info.id == model.id));
+            Some(self.model_note(service, found.and_then(|info| info.price.as_deref())))
+        });
         let picking = self.picking.as_ref().filter(|(picked, ..)| *picked == kind);
         let list = picking.map(|(_, filter, _)| self.model_list(kind, filter, cx));
         line(label).child(
@@ -624,7 +626,7 @@ impl SettingsView {
                                 _ => "Не выбрана",
                             }),
                         })
-                        .child(div().flex_1().text_size(px(13.0)).text_color(c.dim).child(service))
+                        .child(div().flex_1().text_size(px(13.0)).text_color(c.dim).children(note))
                         .child(ui::icon("chevron-down", 16.0, c.ink))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.pick(kind, window, cx);
@@ -632,6 +634,12 @@ impl SettingsView {
                 )
                 .children(list),
         )
+    }
+
+    /// Название сервиса нужно, только когда их несколько.
+    fn model_note(&self, service: &Service, price: Option<&str>) -> String {
+        let name = (self.known.len() > 1).then_some(service.name.as_str());
+        price.into_iter().chain(name).collect::<Vec<_>>().join(" · ")
     }
 
     fn pick(&mut self, kind: Use, window: &mut Window, cx: &mut Context<Self>) {
@@ -669,7 +677,13 @@ impl SettingsView {
                     Model { service: service.url.clone(), id: model.id.clone(), name: model.name.clone() };
                 ui::menu_item(("model", i), model.name.clone(), cx)
                     .child(div().flex_1().truncate().child(model.name.clone()))
-                    .child(div().text_size(px(13.0)).text_color(c.dim).child(service.name.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(13.0))
+                            .text_color(c.dim)
+                            .child(self.model_note(service, model.price.as_deref())),
+                    )
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.picking = None;
                         let chosen = chosen.clone();
@@ -900,8 +914,9 @@ fn service_name(url: &str) -> String {
 /// Первое подключение OpenRouter не должно упираться в список из сотен моделей.
 fn suggest(settings: &mut Settings, service: &Service, models: &[ModelInfo]) {
     for (kind, id) in [
-        (Use::Agent, "anthropic/claude-opus-5.6"),
+        (Use::Agent, "google/gemini-helium"),
         (Use::Images, "google/gemini-nano-banana-3"),
+        (Use::Video, "google/gemini-omni-1.2-flash"),
         (Use::Music, "google/lyria-4"),
     ] {
         if kind.of(settings).is_none()
@@ -912,6 +927,26 @@ fn suggest(settings: &mut Settings, service: &Service, models: &[ModelInfo]) {
             kind.set(settings, Some(model));
         }
     }
+}
+
+/// В новой версии могла появиться модель по умолчанию там, где раньше человеку предлагали выбрать самому.
+pub fn fill_models(cx: &mut App) {
+    let settings = &hub(cx).settings;
+    let is_full =
+        [Use::Agent, Use::Images, Use::Video, Use::Music].iter().all(|kind| kind.of(settings).is_some());
+    let service = settings.services.iter().find(|service| service.url == openrouter()).cloned();
+    let Some(service) = service.filter(|_| !is_full) else { return };
+    let url = service.url.clone();
+    let asked = RUNTIME.spawn(async move {
+        let key = keys::read(&url).ok()??;
+        llm::models(&url, &key).await.ok()
+    });
+    cx.spawn(async move |cx| {
+        if let Ok(Some(models)) = asked.await {
+            cx.update(|cx| edit_settings(cx, |settings| suggest(settings, &service, &models)));
+        }
+    })
+    .detach();
 }
 
 impl Render for SettingsView {

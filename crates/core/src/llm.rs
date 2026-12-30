@@ -91,6 +91,7 @@ pub struct ModelInfo {
     pub makes_audio: bool,
     pub makes_video: bool,
     pub takes_images: bool,
+    pub price: Option<String>,
 }
 
 pub(crate) fn http() -> Client {
@@ -322,6 +323,8 @@ pub async fn models(base: &str, key: &str) -> Result<Vec<ModelInfo>, LlmError> {
         id: String,
         name: Option<String>,
         architecture: Option<Architecture>,
+        #[serde(default)]
+        pricing: Value,
     }
     #[derive(Deserialize)]
     struct Architecture {
@@ -346,6 +349,11 @@ pub async fn models(base: &str, key: &str) -> Result<Vec<ModelInfo>, LlmError> {
         get("key").await?;
     }
     let answer: Answer = read_json(get("models?output_modalities=all").await?, MAX_TEXT_BYTES).await?;
+    let videos = if base == crate::settings::openrouter() {
+        video_prices(get("videos/models").await).await
+    } else {
+        BTreeMap::new()
+    };
     Ok(answer
         .data
         .into_iter()
@@ -360,11 +368,74 @@ pub async fn models(base: &str, key: &str) -> Result<Vec<ModelInfo>, LlmError> {
                 makes_audio: has("audio"),
                 makes_video: has("video"),
                 takes_images: takes.is_empty() || takes.iter().any(|taken| taken == "image"),
+                price: if has("video") && !makes.is_empty() {
+                    videos.get(&item.id).cloned()
+                } else {
+                    price(&item.pricing)
+                },
                 name: item.name.unwrap_or_else(|| item.id.clone()),
                 id: item.id,
             }
         })
         .collect())
+}
+
+/// Цена секунды лежит в отдельном списке. Без него модели остаются без цены, а не пропадают.
+async fn video_prices(answer: Result<Response, LlmError>) -> BTreeMap<String, String> {
+    let list = async { read_json::<Value>(answer?, MAX_TEXT_BYTES).await }.await.unwrap_or_default();
+    list["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|model| Some((model["id"].as_str()?.to_owned(), second_price(&model["pricing_skus"])?)))
+        .collect()
+}
+
+fn second_price(skus: &Value) -> Option<String> {
+    let of_second = |(name, value): (&String, &Value)| {
+        let in_dollars = ["duration_seconds", "video_output_seconds"];
+        let in_cents = ["cents_per_video_output_second", "cents_per_second_output"];
+        let starts = |names: [&str; 2]| names.iter().any(|start| name.starts_with(start));
+        let value = number(value)?;
+        if starts(in_dollars) { Some(value) } else { starts(in_cents).then_some(value / 100.0) }
+    };
+    let prices: Vec<f64> = skus.as_object()?.iter().filter_map(of_second).collect();
+    let low = prices.iter().copied().reduce(f64::min)?;
+    let (low, high) = (dollars(low), dollars(prices.iter().copied().fold(low, f64::max)));
+    Some(if low == high {
+        format!("${low} за секунду")
+    } else {
+        format!("${low}–{high} за секунду")
+    })
+}
+
+fn price(pricing: &Value) -> Option<String> {
+    let of = |name: &str| number(&pricing[name]);
+    let paid = |name: &str| of(name).filter(|price| *price > 0.0);
+    if let Some(request) = paid("request") {
+        return Some(format!("${} за запрос", dollars(request)));
+    }
+    if let Some(image) = paid("image_output") {
+        return Some(format!("${} за млн", dollars(image * 1e6)));
+    }
+    let (asked, answered) = (of("prompt")?, of("completion")?);
+    // Отрицательная цена у моделей, которые сами выбирают, кому передать запрос.
+    if asked < 0.0 || answered < 0.0 {
+        return None;
+    }
+    if asked == 0.0 && answered == 0.0 {
+        return Some("бесплатно".into());
+    }
+    Some(format!("${} / ${} за млн", dollars(asked * 1e6), dollars(answered * 1e6)))
+}
+
+fn number(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| value.as_str()?.parse().ok()).filter(|number| number.is_finite())
+}
+
+fn dollars(price: f64) -> String {
+    let text = if price < 0.1 { format!("{price:.3}") } else { format!("{price:.2}") };
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 #[derive(Default)]
@@ -517,6 +588,22 @@ mod tests {
             llm.video(&id).await
         };
         tokio::join!(made, serve)
+    }
+
+    #[test]
+    fn prices_of_different_kinds_read_the_same_way() {
+        let text = json!({ "prompt": "0.0000015", "completion": "0.0000075" });
+        assert_eq!(price(&text).unwrap(), "$1.5 / $7.5 за млн");
+        assert_eq!(
+            price(&json!({ "prompt": "0", "completion": "0", "request": "0.1" })).unwrap(),
+            "$0.1 за запрос"
+        );
+        assert_eq!(price(&json!({ "prompt": "-1", "completion": "-1" })), None);
+        assert_eq!(price(&Value::Null), None);
+        let seconds = json!({ "duration_seconds_720p": "0.069504", "input_video_seconds": "9", "duration_seconds": "0.104" });
+        assert_eq!(second_price(&seconds).unwrap(), "$0.07–0.1 за секунду");
+        assert_eq!(second_price(&json!({ "cents_per_second_output": "40" })).unwrap(), "$0.4 за секунду");
+        assert_eq!(second_price(&json!({ "video_tokens": "0.0000047" })), None);
     }
 
     #[tokio::test]
