@@ -342,7 +342,7 @@ fn check_pieces<'a>(
         .filter(|scene| scene.is_video())
         .map(|scene| scene.clips.iter().map(|clip| (place(&clip.file), start(clip))).collect())
         .collect();
-    let mut clips = sets.iter().flatten();
+    let clips = sets.iter().flatten();
     let has_choice = material > 1
         || clips
             .clone()
