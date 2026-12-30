@@ -339,9 +339,24 @@ fn can_repeat(error: &LlmError) -> bool {
     )
 }
 
+/// Отметка стоит до запроса: закрытое на полпути приложение не заплатит второй раз.
+fn take_up(chat: &mut Chat, now: i64) -> (Vec<String>, u32) {
+    let (said, upto) = heard(chat);
+    // Новые слова начинают счёт неудач заново.
+    let failed_notes = if chat.said_at > chat.noted_at { 0 } else { chat.failed_notes };
+    (chat.noting, chat.noted) = (chat.noted, upto);
+    (chat.is_released, chat.failed_notes) = (false, 0);
+    if !said.is_empty() {
+        chat.noted_at = now;
+    }
+    (said, failed_notes)
+}
+
 /// Сообщения ждут следующего разбора. Ошибку сервера могли посчитать, поэтому такие повторы редеют.
 fn put_back(chat: &mut Chat, error: &LlmError, failed_notes: u32) {
     chat.noted = chat.noting.min(chat.noted);
+    // Выпуск, подтверждённый во время запроса, паузу не обходит.
+    chat.is_released = false;
     if matches!(error, LlmError::Server(_)) {
         chat.failed_notes = failed_notes + 1;
     }
@@ -533,18 +548,9 @@ impl Agents {
             return Ok(());
         };
         let id = chat.id;
-        let was = chat.noted;
-        let (said, upto) = heard(chat);
-        // Отметка стоит до запроса: закрытое на полпути приложение не заплатит второй раз.
-        let failed_notes = store.edit_chat(id, |chat| {
-            chat.noting = was;
-            chat.noted = upto;
-            chat.is_released = false;
-            if !said.is_empty() {
-                chat.noted_at = now;
-            }
-            std::mem::take(&mut chat.failed_notes)
-        })?;
+        // Список прочитан раньше: с тех пор агент мог начать работу и сдвинуть сообщения.
+        let taken = store.edit_chat(id, |chat| is_due(chat, now, typed_at).then(|| take_up(chat, now)))?;
+        let Some((said, failed_notes)) = taken else { return Ok(()) };
         if said.is_empty() {
             return Ok(());
         }
@@ -704,14 +710,16 @@ mod tests {
 
     #[test]
     fn words_survive_a_broken_service_and_repeats_grow_rare() {
-        let mut chat = Chat { said_at: 1000, ..Chat::default() };
-        chat.messages.push(user("Фон всегда белый"));
+        let mut chat = Chat { said_at: 1000, noted: 1, ..Chat::default() };
+        chat.messages = vec![user("Уже разобрано"), user("Фон всегда белый")];
         let mut asked = Vec::new();
         for now in (1120..1000 + 2 * WEEK).step_by(10) {
             if is_due(&chat, now, 0) {
-                (chat.noted, chat.noted_at) = (heard(&chat).1, now);
-                let failed_notes = std::mem::take(&mut chat.failed_notes);
+                let (said, failed_notes) = take_up(&mut chat, now);
+                assert_eq!(said, ["Фон всегда белый"]);
+                assert!(!is_due(&chat, now + 3 * 900, 0));
                 assert!(can_repeat(&LlmError::Server(503)));
+                chat.is_released = true;
                 put_back(&mut chat, &LlmError::Server(503), failed_notes);
                 asked.push(now);
             }
@@ -721,8 +729,12 @@ mod tests {
         // Новые слова обычной паузы не удлиняют, и прежние идут вместе с ними.
         chat.messages.push(user("Пишем на вы"));
         chat.said_at = chat.noted_at + 1000;
-        assert!(is_due(&chat, chat.said_at + 120, 0));
-        assert_eq!(heard(&chat).0, ["Фон всегда белый", "Пишем на вы"]);
+        let now = chat.said_at + 120;
+        assert!(is_due(&chat, now, 0));
+        let (said, failed_notes) = take_up(&mut chat, now);
+        assert_eq!(said, ["Фон всегда белый", "Пишем на вы"]);
+        put_back(&mut chat, &LlmError::Server(500), failed_notes);
+        assert!(!is_due(&chat, now + 890, 0) && is_due(&chat, now + 900, 0));
         // Оборванный посреди ответ могли посчитать: он не повторяется.
         assert!(!can_repeat(&LlmError::Network) && !can_repeat(&LlmError::Timeout));
     }
