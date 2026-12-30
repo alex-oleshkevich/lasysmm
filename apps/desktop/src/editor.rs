@@ -14,6 +14,7 @@ use lasysmm_core::model::{Format, Layer, Mark, Scene, Status};
 use crate::app::{BAR, Menu, Workspace};
 use crate::chat::clock;
 use crate::hub::hub;
+use crate::release::Download;
 use crate::theme::colors;
 use crate::timeline::PANEL;
 use crate::ui;
@@ -327,6 +328,12 @@ impl Workspace {
         let c = colors(cx);
         let dir = self.dir(cx);
         let is_busy = self.chat().is_some_and(|chat| chat.busy);
+        let saved = match (self.chat(), self.saved) {
+            (Some(chat), Some((id, n, Download::Slide(i)))) if chat.id == id && chat.version == Some(n) => {
+                Some(i)
+            }
+            _ => None,
+        };
         let slides = (0..scene.slides.len()).map(|i| {
             let picture = dir.join(format!("s{}.jpg", i + 1));
             div()
@@ -342,6 +349,19 @@ impl Workspace {
                     view.slide = i;
                     cx.notify();
                 }))
+                .relative()
+                .when(saved == Some(i), |slide| {
+                    slide.child(
+                        div()
+                            .absolute()
+                            .top(px(6.0))
+                            .right(px(6.0))
+                            .p(px(2.0))
+                            .rounded_full()
+                            .bg(c.paper)
+                            .child(ui::icon("check", 16.0, c.ok)),
+                    )
+                })
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |view, event: &MouseDownEvent, _, cx| {
@@ -386,7 +406,7 @@ impl Workspace {
         let item = ui::menu_item("save-slide", "Скачать кадр", cx).child("Скачать кадр").on_click(
             cx.listener(move |view, _, _, cx| {
                 view.menu = None;
-                view.save_files(n, Some(i), "download", cx);
+                view.save_files(n, Download::Slide(i), cx);
                 cx.notify();
             }),
         );
@@ -403,6 +423,8 @@ impl Workspace {
 
     fn move_slide(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
         self.save_field(cx);
+        // После перестановки под тем же номером другой кадр.
+        self.saved = None;
         let Some(id) = self.chat().map(|chat| chat.id) else { return };
         match reorder(&hub(cx).store, id, from, to) {
             Ok(()) => self.slide = to,

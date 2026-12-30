@@ -25,6 +25,7 @@ use crate::editor::Field;
 use crate::hub::{Hub, edit_settings, hub};
 use crate::library::Library;
 use crate::player::PlayerView;
+use crate::release::Download;
 use crate::release::{Login, ReleaseForm};
 use crate::schedule::Schedule;
 use crate::settings::{SettingsView, Welcomed};
@@ -134,8 +135,8 @@ pub struct Workspace {
     /// Есть ли на экране поле сообщения: его ставит сама отрисовка поля.
     pub composer_shown: Cell<bool>,
     pub copied: Option<&'static str>,
-    /// Что только что скачали: чат, версия и кнопка, на которой это показать.
-    pub saved: Option<(i64, u32, &'static str)>,
+    /// Что только что скачали: чат, версия и откуда, там это и видно.
+    pub saved: Option<(i64, u32, Download)>,
     pub about_edit: Option<AboutEdit>,
     /// Клиент, заведённый под брошенный файл ещё до первого сообщения.
     pub adopted: Option<i64>,

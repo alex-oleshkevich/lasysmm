@@ -15,6 +15,14 @@ use crate::hub::hub;
 use crate::theme::colors;
 use crate::ui;
 
+/// Откуда скачивают: каждое место показывает только свой успех.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Download {
+    All,
+    Due,
+    Slide(usize),
+}
+
 pub struct ReleaseForm {
     chat_id: i64,
     caption: Entity<TextareaState>,
@@ -798,9 +806,9 @@ impl Workspace {
             1 => "Скачать картинку".to_string(),
             count => format!("Скачать все кадры: {count}"),
         };
-        let icon = if self.saved == Some((chat.id, n, "download")) { "check" } else { "download" };
+        let icon = if self.saved == Some((chat.id, n, Download::All)) { "check" } else { "download" };
         let download = ui::square_button("download", icon, label, cx)
-            .on_click(cx.listener(move |view, _, _, cx| view.save_files(n, None, "download", cx)));
+            .on_click(cx.listener(move |view, _, _, cx| view.save_files(n, Download::All, cx)));
         let corner = div().absolute().right(px(20.0)).flex().items_center().gap(px(8.0));
         // Пока пост правят, расписание ждёт, а скачать показанную версию можно.
         if chat.busy || !chat.draft.marks.is_empty() || self.field.is_some() {
@@ -843,17 +851,21 @@ impl Workspace {
             cx.notify();
             return;
         }
-        self.save_files(n, None, "due-file", cx);
+        self.save_files(n, Download::Due, cx);
     }
 
     /// Весь пост или один кадр. У карусели спрашиваем имя первого кадра, остальные ложатся рядом по номерам.
-    pub fn save_files(&mut self, n: u32, slide: Option<usize>, button: &'static str, cx: &mut Context<Self>) {
+    pub fn save_files(&mut self, n: u32, from: Download, cx: &mut Context<Self>) {
         let Some(chat) = self.chat() else { return };
         let Some(version) = self.versions.iter().find(|version| version.n == n) else { return };
         let scene = version.scene.clone();
         let (id, client) = (chat.id, chat.client_id);
         let mut names = scene.files();
         let ext = if scene.is_video() { "mp4" } else { "jpg" };
+        let slide = match from {
+            Download::Slide(i) => Some(i),
+            _ => None,
+        };
         let number = match slide {
             Some(i) => format!(" {}", i + 1),
             None if names.len() > 1 => " 1".to_string(),
@@ -879,7 +891,7 @@ impl Workspace {
                     let dir = store.version_dir(id, n);
                     let files: Vec<_> = names.iter().map(|name| dir.join(name)).collect();
                     match copy_as(&files, &path) {
-                        Ok(()) => view.show_saved((id, n, button), cx),
+                        Ok(()) => view.show_saved((id, n, from), cx),
                         Err(error) => {
                             view.notice = Some(format!("Файл не сохранился: {error}"));
                             cx.notify();
@@ -894,7 +906,7 @@ impl Workspace {
     }
 
     /// Кнопка, с которой скачали, ненадолго это показывает.
-    fn show_saved(&mut self, saved: (i64, u32, &'static str), cx: &mut Context<Self>) {
+    fn show_saved(&mut self, saved: (i64, u32, Download), cx: &mut Context<Self>) {
         self.saved = Some(saved);
         cx.notify();
         cx.spawn(async move |view, cx| {
@@ -945,7 +957,7 @@ impl Workspace {
         let is_same = is_same(chat, &kit, &self.versions);
         // Файлу важна только сама сборка: на экране может стоять другая версия.
         let has_file = self.versions.iter().any(|version| version.n == kit.version && kit.is_of(version));
-        let is_saved = self.saved == Some((id, kit.version, "due-file"));
+        let is_saved = self.saved == Some((id, kit.version, Download::Due));
         let due_label = if is_saved { "Скачано" } else { "Скачать" };
         bar.when(has_file, |bar| {
             bar.child(
