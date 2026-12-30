@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use crate::library;
+use crate::memory::State;
 use crate::model::{Chat, ChatKind, Client, Draft, Fix, Format, Layer, Message, Scene, Status, Version};
 use crate::reel::{THUMBS_PER_SECOND, max_ms};
 use crate::release::new_id;
@@ -48,6 +49,7 @@ pub struct Store {
     root: PathBuf,
     db: Mutex<Connection>,
     about: Mutex<()>,
+    shared: Mutex<()>,
     changed: watch::Sender<u64>,
     /// Название папки поста занимают по одному, и описания файлов пишут тоже.
     claiming: Mutex<()>,
@@ -76,13 +78,15 @@ impl Store {
                  n INTEGER NOT NULL,
                  data TEXT NOT NULL,
                  PRIMARY KEY (chat_id, n)
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS memory (key TEXT PRIMARY KEY, data TEXT NOT NULL);",
         )?;
         let store = Self {
             _lock: lock,
             root,
             db: Mutex::new(db),
             about: Mutex::default(),
+            shared: Mutex::default(),
             changed: watch::Sender::new(0),
             claiming: Mutex::default(),
         };
@@ -727,8 +731,38 @@ impl Store {
     }
 
     pub fn save_shared(&self, text: &str) -> Result<()> {
+        let _alone = self.shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         write_whole(&self.root.join("shared.md"), text.as_bytes())?;
         self.touch();
+        Ok(())
+    }
+
+    /// Дописывает общую память. Не прочиталась — не пишем: иначе вместо неё останется одна новая строка.
+    pub fn edit_shared(&self, edit: impl FnOnce(&str) -> String) -> Result<()> {
+        let _alone = self.shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let path = self.root.join("shared.md");
+        let old = match fs::read_to_string(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error).context("общую память не прочитать");
+            }
+            old => old.unwrap_or_default(),
+        };
+        let new = edit(&old);
+        if new != old {
+            write_whole(&path, new.as_bytes())?;
+            self.touch();
+        }
+        Ok(())
+    }
+
+    pub fn memory(&self, key: &str) -> State {
+        let sql = "SELECT data FROM memory WHERE key = ?1";
+        one(&self.db(), sql, [key]).ok().flatten().unwrap_or_default()
+    }
+
+    pub fn save_memory(&self, key: &str, state: &State) -> Result<()> {
+        let sql = "INSERT INTO memory (key, data) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET data = ?2";
+        self.db().execute(sql, params![key, serde_json::to_string(state)?])?;
         Ok(())
     }
 
@@ -1100,6 +1134,9 @@ fn has_links(dir: &Path) -> Result<bool> {
 /// Папку могли прислать: чужая переписка не даёт агенту прав и не трогает посты других клиентов.
 fn distrust(chat: &mut Chat, known: &[String]) -> Result<()> {
     chat.foreign = chat.messages.len();
+    // Чужую переписку память не разбирает и чужие выписки не записывает.
+    (chat.noted, chat.said_at, chat.noted_at, chat.is_released, chat.learned) =
+        (chat.foreign, 0, 0, false, None);
     // Работу могли прервать: «не запоминай» из неё действует и после «Повторить».
     let users = chat.messages.iter().filter(|message| matches!(message, Message::User { .. })).count();
     chat.answered = chat.answered.min(users);

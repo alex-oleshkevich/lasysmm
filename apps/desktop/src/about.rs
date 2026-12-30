@@ -4,6 +4,7 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use lasysmm_core::about;
+use lasysmm_core::memory::{Field, Hold};
 use lasysmm_core::model::Message;
 
 use crate::app::{Menu, Place, Workspace};
@@ -17,6 +18,7 @@ pub struct AboutEdit {
     base: String,
     pub input: Entity<TextareaState>,
     _listen: Subscription,
+    _hold: Hold,
 }
 
 impl Workspace {
@@ -215,12 +217,13 @@ impl Workspace {
         let input =
             cx.new(|cx| TextareaState::new(window, cx).auto_grow(12, 2000).default_value(base.clone()));
         input.update(cx, |input, cx| input.focus(window, cx));
-        let listen = cx.subscribe(&input, |view, _, event, cx| {
-            if matches!(event, InputEvent::Blur) {
-                view.save_about(cx);
-            }
+        let listen = cx.subscribe(&input, |view, _, event, cx| match event {
+            InputEvent::Blur => view.save_about(cx),
+            InputEvent::Change => hub(cx).agents.watch().typed(),
+            _ => {}
         });
-        self.about_edit = Some(AboutEdit { client_id, base, input, _listen: listen });
+        let hold = hub(cx).agents.hold(Field::About);
+        self.about_edit = Some(AboutEdit { client_id, base, input, _listen: listen, _hold: hold });
         cx.notify();
     }
 
@@ -266,7 +269,7 @@ impl Workspace {
         let message =
             Message::User { text: text.into(), marks: Vec::new(), version: None, files: Vec::new() };
         let started = hub.store.about_chat(client_id).and_then(|chat| {
-            hub.agents.send(chat, message, None, &hub.settings)?;
+            hub.agents.send_auto(chat, message, &hub.settings)?;
             Ok(chat)
         });
         match started {

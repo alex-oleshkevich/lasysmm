@@ -151,6 +151,13 @@ def answer(messages):
 
     if "записи" in words and "речь" in words:
         return "300-1900 вяжем сами\n2100-3900 меринос не колется", []
+    # Наблюдатель: в память идут фразы со словом «всегда», с «везде» — в общую.
+    if "Ты ведёшь память" in text_of(messages[0]):
+        lines = [line for line in said.split("# Слова человека\n")[-1].splitlines() if "всегда" in line.lower()]
+        return "", [("noted", {"client": [line for line in lines if "везде" not in line.lower()],
+                               "everyone": [line for line in lines if "везде" in line.lower()]})]
+    if "Сожми записи памяти" in text_of(messages[0]):
+        return "", [("shortened", {"lines": ["Коротко и без смайлов."]})]
     if system_has(messages, "Подбери темы."):
         return "", [("topics", {"topics": [
             {"title": "Последние заказы к Новому году", "reason": "успеть до 31 декабря"},
