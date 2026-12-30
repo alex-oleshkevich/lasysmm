@@ -593,18 +593,18 @@ impl Workspace {
                     ui::quiet("louder", "+", cx).on_click(cx.listener(|view, _, _, cx| view.volume(0.1, cx))),
                 );
         }
-        if self.is_assembling() {
-            bar = bar.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .px(px(8.0))
-                    .text_color(c.dim)
-                    .child(ui::spinner(14.0, cx))
-                    .child("Собираю ролик…"),
-            );
-        }
+        // Надпись стоит над панелью: кнопки под мышью не должны сдвигаться, пока ролик собирается.
+        let busy = self.is_assembling().then(|| {
+            ui::menu(cx)
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .text_size(px(13.0))
+                .text_color(c.dim)
+                .child(ui::spinner(14.0, cx))
+                .child("Собираю ролик…")
+        });
         Some(
             div()
                 .absolute()
@@ -613,7 +613,10 @@ impl Workspace {
                 .bottom(px(bottom + 46.0))
                 .px(px(8.0))
                 .flex()
-                .justify_center()
+                .flex_col()
+                .items_center()
+                .gap(px(4.0))
+                .children(busy)
                 .child(bar),
         )
     }
