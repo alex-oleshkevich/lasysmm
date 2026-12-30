@@ -103,17 +103,29 @@ pub fn line(name: &str, notes: &BTreeMap<String, String>) -> String {
     }
 }
 
-/// Описания, которые модель дописала к обычному ответу строками `[[путь: что на файле]]`. Человек их не видит.
+/// Описания вида `[[путь: что на файле]]`, которые модель дописала к обычному ответу. Человек их не видит.
 pub fn split_notes(text: &str) -> (String, Vec<(&str, &str)>) {
-    fn note(line: &str) -> Option<(&str, &str)> {
-        line.trim().strip_prefix("[[")?.strip_suffix("]]")?.split_once(": ")
-    }
     let mut notes = Vec::new();
     let mut said = Vec::new();
     for line in text.lines() {
-        match note(line) {
-            Some(found) => notes.push(found),
-            None => said.push(line),
+        let (mut kept, mut rest, before) = (String::new(), line, notes.len());
+        while let Some((start, (inside, end))) =
+            rest.split_once("[[").and_then(|(start, rest)| Some((start, rest.split_once("]]")?)))
+        {
+            kept.push_str(start);
+            match inside.split_once(": ") {
+                Some(note) => notes.push(note),
+                None => kept.push_str(&format!("[[{inside}]]")),
+            }
+            rest = end;
+        }
+        if notes.len() == before {
+            said.push(line.to_owned());
+            continue;
+        }
+        kept.push_str(rest);
+        if !kept.trim().is_empty() {
+            said.push(kept.trim_end().to_owned());
         }
     }
     (said.join("\n").trim().to_owned(), notes)
@@ -154,6 +166,10 @@ mod tests {
             split_notes("На фото шарф.\n\n[[files/1.jpg: синий шарф: крупно]]\n[[не заметка]]");
         assert_eq!(said, "На фото шарф.\n\n[[не заметка]]");
         assert_eq!(notes, [("files/1.jpg", "синий шарф: крупно")]);
+
+        let (said, notes) = split_notes("Готово. [[files/1.mp4: узор]] [[files/2.jpg: шарф]]\nЧто дальше?");
+        assert_eq!(said, "Готово.\nЧто дальше?");
+        assert_eq!(notes, [("files/1.mp4", "узор"), ("files/2.jpg", "шарф")]);
     }
 
     #[test]
