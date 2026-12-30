@@ -311,8 +311,17 @@ pub fn swap_section(store: &Store, chat_id: i64, nth: usize) -> Result<()> {
             if kept.is_some() && now == *other {
                 return about.to_owned();
             }
-            *kept = Some(now);
-            about::set_section(about, section, other)
+            let new = about::set_section(about, section, other);
+            // Обмен оборвался, а раздел потом поправили руками: третий текст встаёт отдельной строкой.
+            let third = kept.replace(now.clone()).filter(|text| *text != now);
+            let section = section.clone();
+            chat.messages.extend(third.map(|other| Message::Rewritten {
+                section,
+                other,
+                is_returned: true,
+                kept: None,
+            }));
+            new
         })
     })?;
     store.edit_chat(chat_id, |chat| {
@@ -2005,6 +2014,18 @@ mod tests {
         assert_eq!(read(), "Прежнее.");
         swap_section(&store, chat, 0).unwrap();
         assert_eq!(read(), "Новое, и моя правка.");
+
+        // После обрыва раздел поправили руками: текстов уже три.
+        fs::create_dir_all(store.client_dir(client).join("about.md.part/x")).unwrap();
+        assert!(swap_section(&store, chat, 0).is_err());
+        fs::remove_dir_all(store.client_dir(client).join("about.md.part")).unwrap();
+        write("Третье.");
+        swap_section(&store, chat, 0).unwrap();
+        assert_eq!(read(), "Прежнее.");
+        swap_section(&store, chat, 1).unwrap();
+        assert_eq!(read(), "Новое, и моя правка.");
+        swap_section(&store, chat, 0).unwrap();
+        assert_eq!(read(), "Третье.");
         fs::remove_dir_all(root).unwrap();
     }
 }
