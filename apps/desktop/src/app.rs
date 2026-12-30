@@ -7,7 +7,7 @@ use std::time::Duration;
 use gpui::{
     AnimationExt, AnyElement, App, Axis, Bounds, Context, Div, DragMoveEvent, Entity, ExternalPaths,
     FocusHandle, FontWeight, Hsla, MouseButton, Pixels, ScrollHandle, SpringAnimation, SpringConfig,
-    Subscription, Task, Window, actions, div, prelude::*, px,
+    Subscription, Task, TitlebarOptions, Window, actions, div, point, prelude::*, px,
 };
 use gpui_component::input::{InputEvent, RopeExt, TextareaState};
 use gpui_component::resizable::{HandleEdge, resize_handle};
@@ -25,6 +25,7 @@ use crate::editor::Field;
 use crate::hub::{Hub, edit_settings, hub};
 use crate::library::Library;
 use crate::player::PlayerView;
+use crate::release::Download;
 use crate::release::{Login, ReleaseForm};
 use crate::schedule::Schedule;
 use crate::settings::{SettingsView, Welcomed};
@@ -36,6 +37,12 @@ use crate::voice::{Target, Trouble, Voice};
 actions!(lasysmm, [OpenSettings, NewChat, SendAll, Escape, TogglePlay, CloseSettings, Quit]);
 
 pub const BAR: f32 = 52.0;
+
+/// Кнопки окна Mac высотой 14 px: по середине панели, слева тот же отступ, что сверху.
+pub fn titlebar(height: f32) -> TitlebarOptions {
+    let inset = px((height - 14.0) / 2.0);
+    TitlebarOptions { traffic_light_position: Some(point(inset, inset)), ..TitleBar::title_bar_options() }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -69,6 +76,8 @@ pub enum Doomed {
 pub enum Menu {
     Clients,
     Versions,
+    /// Меню кадра карусели: версия, номер кадра и место клика.
+    Slide(u32, usize, gpui::Point<gpui::Pixels>),
     Day,
     Time,
 }
@@ -133,6 +142,8 @@ pub struct Workspace {
     /// Есть ли на экране поле сообщения: его ставит сама отрисовка поля.
     pub composer_shown: Cell<bool>,
     pub copied: Option<&'static str>,
+    /// Что только что скачали: чат, версия и откуда, там это и видно.
+    pub saved: Option<(i64, u32, Download)>,
     pub about_edit: Option<AboutEdit>,
     /// Клиент, заведённый под брошенный файл ещё до первого сообщения.
     pub adopted: Option<i64>,
@@ -283,6 +294,7 @@ impl Workspace {
             unsaved: HashMap::new(),
             composer_shown: Cell::new(false),
             copied: None,
+            saved: None,
             about_edit: None,
             adopted: None,
             attempt: 0,
@@ -1104,7 +1116,7 @@ impl Workspace {
                 tab.child(dot.rounded_full().bg(c.bad))
             }));
         // Слева от вкладок; на Mac там ещё кнопки окна.
-        let taken = if cfg!(target_os = "macos") { 220.0 } else { 140.0 };
+        let taken = if cfg!(target_os = "macos") { 232.0 } else { 140.0 };
         let room = (f32::from(window.viewport_size().width) / 2.0 - taken).max(120.0);
         let back = |cx: &mut Context<Self>| {
             ui::icon_button("back", "chevron-left", "Назад", cx)
@@ -1144,6 +1156,7 @@ impl Workspace {
             .child(
                 TitleBar::new()
                     .h(px(BAR))
+                    .when(cfg!(target_os = "macos"), |bar| bar.pl(px(92.0)))
                     .bg(c.bar)
                     .border_color(c.line)
                     .text_size(px(13.0))

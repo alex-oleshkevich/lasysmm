@@ -223,7 +223,7 @@ def answer(messages):
                     {"image": stills[0], "shade": 0.2, "texts": [title("Минус 20 до вечера", color="#ffffff", size=0.1, y=0.2)]}]}})]
         return "Готово.", []
     if "опрос" in words:
-        return "Опрос через сервер Инстаграма не поставить. Нажмите «Сохранить файл» и добавьте его с телефона.", []
+        return "Опрос через сервер Инстаграма не поставить. Нажмите «Скачать» и добавьте его с телефона.", []
     if "субтитр" in words and current(said):
         scene = current(said)
         if not results:

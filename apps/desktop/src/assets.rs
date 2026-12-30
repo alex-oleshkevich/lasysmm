@@ -27,6 +27,7 @@ icons!(
     "close",
     "comment",
     "dots",
+    "download",
     "file",
     "grid",
     "heart",
