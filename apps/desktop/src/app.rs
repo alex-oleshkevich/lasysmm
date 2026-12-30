@@ -117,6 +117,9 @@ impl Render for Edge {
     }
 }
 
+/// Чат, вопрос о заказе на экране и с какого времени он виден.
+type Painted = (i64, Asked, Option<Instant>);
+
 pub struct Workspace {
     pub tab: Tab,
     pub place: Place,
@@ -134,8 +137,8 @@ pub struct Workspace {
     pub open_steps: HashSet<usize>,
     pub open_groups: HashSet<String>,
     pub scroll: ScrollHandle,
-    /// Чат, вопрос о заказе на экране и с какого времени он виден: в базе уже может стоять новый.
-    pub painted: Rc<RefCell<Option<(i64, Asked, Option<Instant>)>>>,
+    /// В базе уже может стоять новый вопрос.
+    pub painted: Rc<RefCell<Option<Painted>>>,
     pub picture: Rc<Cell<Bounds<Pixels>>>,
     pub player: Option<Entity<PlayerView>>,
     pub track: Option<Track>,
