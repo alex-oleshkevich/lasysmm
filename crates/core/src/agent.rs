@@ -15,6 +15,7 @@ use tokio::time::sleep;
 
 use crate::RUNTIME;
 use crate::llm::{Call, Llm, LlmError, Reply, audio_part, image_part};
+use crate::memory::{SECTION, Watch};
 use crate::model::{
     Chat, ChatKind, Client, Clip, Fix, Format, Idea, Line, Mark, Message, Part, Reference, Scene, Status,
     Topic, Version,
@@ -114,6 +115,7 @@ pub struct Agents {
     running: Mutex<HashMap<i64, Running>>,
     runs: Mutex<u64>,
     preparing: Mutex<HashSet<i64>>,
+    watch: Watch,
     /// Имя клиента и что поменялось в документе о нём.
     on_update: fn(&str, &str),
 }
@@ -125,8 +127,23 @@ impl Agents {
             running: Mutex::default(),
             runs: Mutex::default(),
             preparing: Mutex::default(),
+            watch: Watch::default(),
             on_update,
         })
+    }
+
+    pub fn watch(&self) -> &Watch {
+        &self.watch
+    }
+
+    pub(crate) fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    /// То же, что `send`, но слова написало приложение: в память они не идут.
+    pub fn send_auto(self: &Arc<Self>, chat_id: i64, message: Message, settings: &Settings) -> Result<()> {
+        self.store.edit_chat(chat_id, |chat| chat.auto.push(message.clone()))?;
+        self.send(chat_id, message, settings)
     }
 
     fn running(&self) -> MutexGuard<'_, HashMap<i64, Running>> {
@@ -147,6 +164,7 @@ impl Agents {
                 let mut letters = title.chars();
                 chat.title = letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
             }
+            chat.stamp();
             chat.messages.push(message);
         })?;
         self.start(chat_id, settings)
@@ -679,6 +697,11 @@ impl Work {
         let shown = std::mem::take(&mut *self.shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
         let is_answer = matches!(outcome, Outcome::Answer(_));
         let done = self.store.edit_chat(self.chat_id, |chat| {
+            // Сколько переставляемых после ответа сообщений память уже прошла: по каждой из двух границ.
+            let (bounds, mut passed) = ([chat.noted, chat.noting], [0, 0]);
+            if chat.said_at != 0 {
+                chat.said_at = Local::now().timestamp();
+            }
             chat.busy = false;
             let mut late: Vec<Message> = Vec::new();
             if is_answer {
@@ -687,16 +710,24 @@ impl Work {
                 let (read, mut seen) = (self.read.load(Ordering::Relaxed), 0);
                 let answered = from_person(chat).take(read);
                 chat.answered = answered.filter(|message| matches!(message, Message::User { .. })).count();
+                let mut at = 0;
                 (late, chat.messages) = std::mem::take(&mut chat.messages).into_iter().partition(|message| {
                     let is_own = is_from_person(message);
                     seen += usize::from(is_own);
-                    is_own && seen > read
+                    let is_late = is_own && seen > read;
+                    for (passed, bound) in passed.iter_mut().zip(bounds) {
+                        *passed += usize::from(is_late && at < bound);
+                    }
+                    at += 1;
+                    is_late
                 });
             }
             // На одну правку текста агент сам не отвечает: это платный запрос.
             let has_late = late.iter().any(|message| matches!(message, Message::User { .. }));
             // «Да», написанное до вопроса, не должно встать после него и сойти за согласие.
+            let mut late_at = None;
             if matches!(&outcome, Outcome::Answer(text) if text == texts::VIDEO_QUESTION) {
+                late_at = Some(chat.messages.len());
                 chat.messages.append(&mut late);
             }
             push_steps(chat, live.map(|live| live.lines).unwrap_or_default());
@@ -720,7 +751,14 @@ impl Work {
                         });
                 }
             }
+            let late_at = late_at.unwrap_or(chat.messages.len());
             chat.messages.extend(late);
+            // Пропущенное памятью переехало дальше: граница переезжает за ним.
+            for (bound, passed) in [&mut chat.noted, &mut chat.noting].into_iter().zip(passed) {
+                if passed > 0 {
+                    *bound = late_at + passed;
+                }
+            }
             (chat.kind, has_late)
         });
         self.agents.tell_updated(self.chat_id, &updated.unwrap_or_default());
@@ -1368,7 +1406,7 @@ impl Work {
                 Ok(Done::Text("Записал.".into()))
             }
             "remember" => {
-                let Remember { text, for_all, section } = arguments(call)?;
+                let Remember { text, for_all } = arguments(call)?;
                 if self.is_refused(is_told_to_forget)? {
                     return Err(anyhow!("человек просил не запоминать: никуда это не пиши").into());
                 }
@@ -1392,14 +1430,24 @@ impl Work {
                         .into());
                     }
                     self.check_addresses(&text)?;
-                    let shared = self.store.shared();
                     let rule = text.trim().trim_start_matches("- ");
-                    self.store.save_shared(format!("{}\n- {rule}\n", shared.trim_end()).trim_start())?;
+                    self.store.edit_shared(|shared| {
+                        format!("{}\n- {rule}\n", shared.trim_end()).trim_start().to_owned()
+                    })?;
                 } else {
-                    let section = section.filter(|name| !name.trim().is_empty());
-                    let section = section.as_deref().unwrap_or("Как говорит");
-                    self.edit_section(section, |about| about::remember(about, section, &text))?;
+                    self.edit_about(SECTION, |about| Ok(about::remember(about, SECTION, &text)))?;
                 }
+                // Просьбу уже выполнили: разбор разговора не вернёт запись, которую человек потом сотрёт.
+                // Просит то сообщение, что модель видела: дописанное после него разбирается как обычно.
+                let (read, _) = *media::lock(&self.seen);
+                self.store.edit_chat(self.chat_id, |chat| {
+                    let asked = from_person(chat)
+                        .take(read)
+                        .filter(|message| matches!(message, Message::User { .. }))
+                        .last()
+                        .cloned();
+                    chat.auto.extend(asked);
+                })?;
                 Ok(Done::Text("Запомнил.".into()))
             }
             name => Err(anyhow!("инструмента {name} нет").into()),
@@ -1571,6 +1619,13 @@ impl Work {
 
     fn write_about(&self, asked: WriteAbout) -> Result<Done, Failed> {
         self.check_may_write()?;
+        // Память дописывают remember и наблюдатель, а переписывает about только по просьбе забыть.
+        let is_memory = asked.section.trim().to_lowercase() == SECTION.to_lowercase();
+        let asks =
+            ["забудь", "забыть", "удали", "убери", "сотри", "вычеркни", "не помни", "исправь", "поправь"];
+        if is_memory && !self.asked_for(&asks)? {
+            return Err(anyhow!("раздел «{SECTION}» не переписывай: чтобы запомнить, есть remember").into());
+        }
         let is_changed = self
             .edit_section(&asked.section, |about| about::set_section(about, &asked.section, &asked.text))?;
         Ok(Done::Text(if is_changed { "Записал." } else { "Там уже так и написано." }.into()))
@@ -2145,7 +2200,6 @@ struct Remember {
     text: String,
     #[serde(default)]
     for_all: bool,
-    section: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2179,13 +2233,13 @@ struct AskedBuild {
 }
 
 /// Каждое слово с пробелом впереди, поэтому «всем» не находится в «совсем».
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let words = text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty());
     words.fold(String::new(), |all, word| all + " " + word)
 }
 
 /// «Не запоминай» и «запоминать не надо», но не «не забудь записать» и не «не помню».
-fn is_told_to_forget(said: &str) -> bool {
+pub(crate) fn is_told_to_forget(said: &str) -> bool {
     is_told_not_to_write(said) || is_refused(said, &["помнить", "учит", "учес"], &["учитыв"])
 }
 

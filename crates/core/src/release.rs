@@ -178,6 +178,7 @@ impl Releases {
                     chat.kit = Some(kit);
                     chat.sent = None;
                     chat.status = Status::Scheduled;
+                    chat.is_released = true;
                     chat.release_error = None;
                     chat.trouble = is_due(chat).then(due);
                 }
