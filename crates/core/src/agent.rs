@@ -2847,7 +2847,9 @@ mod tests {
         // Новый порядок кадров вопроса не заслоняет.
         media::lock(&service).orders.clear();
         is(turn(&agents, Some("ещё"), &[wants(&[("make_image", "n")])]).await, texts::IMAGE_QUESTION, "");
-        let moved = Message::Version { n: 2, note: "другой порядок кадров".into() };
+        let moved = Message::Version {
+            n: 2, note: "другой порядок кадров".into(), by_hand: false
+        };
         agents.store.edit_chat(chat, |chat| chat.messages.push(moved)).unwrap();
         is(turn(&agents, Some("да"), &[]).await, "Понял.", "n");
         media::lock(&service).orders.clear();

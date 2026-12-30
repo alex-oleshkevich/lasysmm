@@ -358,6 +358,7 @@ impl Workspace {
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hub = hub(cx).clone();
+        self.catalog.known.retain(|known| hub.settings.services.contains(&known.service));
         self.clients = hub.store.clients().unwrap_or_default();
         let before = std::mem::replace(&mut self.chats, hub.store.chats().unwrap_or_default());
         if self.tab == Tab::Schedule {
@@ -639,6 +640,9 @@ impl Workspace {
         // Поля сообщения здесь не видно: сочетание клавиш отправило бы забытый черновик.
         if matches!(self.place, Place::Library | Place::ClientSettings) {
             return;
+        }
+        if matches!(self.menu, Some(Menu::Models(_))) {
+            self.close_models(window, cx);
         }
         // «Да», набранное до вопроса, могло уйти, едва он появился: так быстро его не прочитать.
         let is_read = |since: &Instant| self.sees_end() && since.elapsed() > Duration::from_millis(500);

@@ -41,7 +41,7 @@ impl Use {
 /// Списки моделей для меню: прежние видны, пока идут новые.
 pub struct Catalog {
     filter: Entity<InputState>,
-    known: Vec<Known>,
+    pub known: Vec<Known>,
     asking: Vec<String>,
 }
 
