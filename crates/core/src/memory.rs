@@ -356,9 +356,7 @@ fn take_up(chat: &mut Chat, now: i64) -> (Vec<String>, u32) {
 /// Сообщения ждут следующего разбора. Ошибку сервера могли посчитать, поэтому такие повторы редеют.
 fn put_back(chat: &mut Chat, error: &LlmError, failed_notes: u32) {
     chat.noted = chat.noting.min(chat.noted);
-    if matches!(error, LlmError::Server(_)) {
-        chat.failed_notes = failed_notes + 1;
-    }
+    chat.failed_notes = failed_notes + u32::from(matches!(error, LlmError::Server(_)));
 }
 
 fn tool(name: &str, lists: &[&str]) -> Value {
@@ -725,6 +723,10 @@ mod tests {
         }
         assert!(asked[1] - asked[0] >= 900);
         assert!((5..=10).contains(&asked.len()), "{asked:?}");
+        // Отказ другого рода между ними счёт не обнуляет.
+        let failed = chat.failed_notes;
+        put_back(&mut chat, &LlmError::Rate, failed);
+        assert_eq!(chat.failed_notes, failed);
         // Новые слова обычной паузы не удлиняют, и прежние идут вместе с ними.
         chat.messages.push(user("Пишем на вы"));
         chat.said_at = chat.noted_at + 1000;
