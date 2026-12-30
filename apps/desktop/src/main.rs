@@ -67,7 +67,7 @@ fn start(cx: &mut App) -> Result<()> {
     let choice = settings.theme;
     let releases = Releases::new(store.clone());
     cx.set_global(Hub {
-        agents: Agents::new(store.clone()),
+        agents: Agents::new(store.clone(), release::notify_updated),
         planner: Planner::new(store.clone(), releases.clone()),
         releases,
         store,

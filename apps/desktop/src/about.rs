@@ -156,27 +156,27 @@ impl Workspace {
     pub fn save_about(&mut self, cx: &mut Context<Self>) {
         let Some(edit) = self.about_edit.take() else { return };
         cx.notify();
-        let mut text = edit.input.read(cx).value().to_string();
+        let text = edit.input.read(cx).value().to_string();
         if text == edit.base {
             return;
         }
         let store = hub(cx).store.clone();
-        let now = store.about(edit.client_id);
-        let saved = (|| -> anyhow::Result<()> {
-            if now != edit.base && now != text {
-                if let Some(merged) = about::merge(&edit.base, &text, &now) {
-                    text = merged;
-                } else {
-                    let name =
-                        format!("about-другая-правка-{}.md", chrono::Local::now().format("%Y-%m-%d-%H%M%S"));
-                    std::fs::write(store.client_dir(edit.client_id).join(&name), &now)?;
-                    self.notice = Some(format!(
-                        "Документ правили в двух местах. Ваш текст сохранён, другой — в {name}"
-                    ));
-                }
+        let mut notice = None;
+        let saved = store.edit_about(edit.client_id, |now| {
+            if now == edit.base || now == text {
+                return Ok(text.clone());
             }
-            store.save_about(edit.client_id, &text)
-        })();
+            if let Some(merged) = about::merge(&edit.base, &text, now) {
+                return Ok(merged);
+            }
+            let name = format!("about-другая-правка-{}.md", chrono::Local::now().format("%Y-%m-%d-%H%M%S"));
+            std::fs::write(store.client_dir(edit.client_id).join(&name), now)?;
+            notice = Some(format!("Документ правили в двух местах. Ваш текст сохранён, другой — в {name}"));
+            Ok(text.clone())
+        });
+        if notice.is_some() {
+            self.notice = notice;
+        }
         if let Err(error) = saved {
             self.notice = Some(format!("Документ не сохранился: {error}"));
             self.about_edit = Some(edit);
