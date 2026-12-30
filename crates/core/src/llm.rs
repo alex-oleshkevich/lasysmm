@@ -54,6 +54,11 @@ impl LlmError {
         matches!(self, Self::NoModel | Self::Key | Self::Money | Self::Keychain(_))
     }
 
+    /// Заказ не приняли: денег он точно не стоил, и «Повторить» может отправить тот же самый.
+    pub fn is_unsent(&self) -> bool {
+        matches!(self, Self::Rate | Self::Offline)
+    }
+
     fn is_passing(&self) -> bool {
         matches!(self, Self::Rate | Self::Offline | Self::Network | Self::Timeout | Self::Server(500..))
     }
@@ -114,6 +119,10 @@ impl Llm {
             .map_err(|error| LlmError::Keychain(error.to_string()))?
             .ok_or(LlmError::Key)?;
         Ok(Self { http: http(), base: model.service.clone(), key, model: model.id.clone() })
+    }
+
+    pub fn name(&self) -> String {
+        format!("{} {}", self.base, self.model)
     }
 
     /// Платный запрос повторяется сам, только если отказ точно ничего не стоил.
@@ -307,7 +316,9 @@ impl Llm {
                 }
             }
         })
-        .await?;
+        .await
+        // Работа уже началась и могла быть оплачена, что бы ни говорила ошибка.
+        .map_err(|error| if error.is_unsent() { LlmError::Network } else { error })?;
         if sound.is_empty() || is_broken { Err(LlmError::Unreadable) } else { Ok(sound) }
     }
 }

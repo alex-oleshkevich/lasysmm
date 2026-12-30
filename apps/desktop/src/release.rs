@@ -402,7 +402,7 @@ impl Workspace {
                 version: None,
                 files: Vec::new(),
             };
-            let _ = hub.agents.send(chat, message, &hub.settings);
+            let _ = hub.agents.send(chat, message, None, &hub.settings);
         }
         cx.notify();
     }

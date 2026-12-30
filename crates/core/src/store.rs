@@ -1082,6 +1082,7 @@ fn distrust(chat: &mut Chat, known: &[String]) -> Result<()> {
     // Работу могли прервать: «не запоминай» из неё действует и после «Повторить».
     let users = chat.messages.iter().filter(|message| matches!(message, Message::User { .. })).count();
     chat.answered = chat.answered.min(users);
+    chat.asked = None;
     chat.made.clear();
     chat.seen.clear();
     // Чужой выбор тратил бы деньги человека на модель, которую он не выбирал.

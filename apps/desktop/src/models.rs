@@ -88,8 +88,12 @@ impl Workspace {
         models: Result<Vec<ModelInfo>, String>,
         cx: &mut Context<Self>,
     ) {
+        let is_removed = !hub(cx).settings.services.contains(&service);
         let catalog = &mut self.catalog;
         catalog.asking.retain(|url| *url != service.url);
+        if is_removed {
+            return cx.notify();
+        }
         let is_known = catalog.known.iter().any(|known| known.service == service && known.models.is_ok());
         if models.is_ok() || !is_known {
             catalog.known.retain(|known| known.service.url != service.url);
@@ -98,7 +102,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn close_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         self.composer.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();

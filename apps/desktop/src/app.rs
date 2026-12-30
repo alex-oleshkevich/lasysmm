@@ -1,8 +1,8 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnimationExt, AnyElement, App, Axis, Bounds, Context, Div, DragMoveEvent, Entity, ExternalPaths,
@@ -16,7 +16,7 @@ use lasysmm_core::agent::{
     add_client, answer_proposal, choose_idea, folder_for, hand_over, open_folder, swap_section,
 };
 use lasysmm_core::library::{kind, make_poster};
-use lasysmm_core::model::{Chat, ChatKind, Client, Draft, Mark, Message, Version};
+use lasysmm_core::model::{Asked, Chat, ChatKind, Client, Draft, Mark, Message, Version};
 use lasysmm_core::store::Store;
 use lasysmm_core::{media, render, search};
 
@@ -131,6 +131,8 @@ pub struct Workspace {
     pub open_steps: HashSet<usize>,
     pub open_groups: HashSet<String>,
     pub scroll: ScrollHandle,
+    /// Чат, вопрос о заказе на экране и с какого времени он виден: в базе уже может стоять новый.
+    pub painted: RefCell<Option<(i64, Asked, Instant)>>,
     pub picture: Rc<Cell<Bounds<Pixels>>>,
     pub player: Option<Entity<PlayerView>>,
     pub track: Option<Track>,
@@ -290,6 +292,7 @@ impl Workspace {
             open_steps: HashSet::new(),
             open_groups: HashSet::new(),
             scroll: ScrollHandle::new(),
+            painted: RefCell::default(),
             picture: Rc::default(),
             player: None,
             track: None,
@@ -616,11 +619,23 @@ impl Workspace {
         }
     }
 
+    /// Последняя строка чата видна целиком: под ней 20 точек отступа.
+    fn sees_end(&self) -> bool {
+        self.scroll.max_offset().y + self.scroll.offset().y < px(20.0)
+    }
+
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Поля сообщения здесь не видно: сочетание клавиш отправило бы забытый черновик.
         if matches!(self.place, Place::Library | Place::ClientSettings) {
             return;
         }
+        // «Да», набранное до вопроса, могло уйти, едва он появился: так быстро его не прочитать.
+        let is_read = |since: &Instant| self.sees_end() && since.elapsed() > Duration::from_millis(500);
+        let painted = self
+            .painted
+            .borrow()
+            .clone()
+            .filter(|(id, _, since)| self.place == Place::Chat(*id) && is_read(since));
         self.notice = None;
         self.save_field(cx);
         self.close_caption(cx);
@@ -668,11 +683,7 @@ impl Workspace {
                 version,
                 files: draft.files,
             };
-            hub.agents.send(id, message, &hub.settings)?;
-            hub.store.edit_chat(id, |chat| {
-                let Draft { parked, models, .. } = std::mem::take(&mut chat.draft);
-                chat.draft = Draft { parked, models, ..Draft::default() };
-            })?;
+            hub.agents.send(id, message, painted.as_ref().map(|(_, asked, _)| asked), &hub.settings)?;
             self.adopted = None;
             self.folder = None;
             Ok(id)
@@ -773,7 +784,7 @@ impl Workspace {
             }
             let text = format!("Берём приём «{trick}»");
             let said = Message::User { text, marks: Vec::new(), version: None, files: Vec::new() };
-            if let Err(error) = hub.agents.send(id, said, &hub.settings) {
+            if let Err(error) = hub.agents.send(id, said, None, &hub.settings) {
                 self.notice = Some(error.to_string());
             }
         }
@@ -1075,6 +1086,9 @@ impl Workspace {
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.menu, Some(Menu::Models(_))) {
+            return self.close_models(window, cx);
+        }
         if self.is_recording() {
             return self.cancel_voice(cx);
         }
@@ -1385,7 +1399,15 @@ impl Render for Workspace {
             self.composer.update(cx, |input, cx| input.set_placeholder(hint, window, cx));
         }
         self.composer_shown.set(false);
+        let before = self.painted.take();
         let body = self.body(window, cx);
+        let sees_end = self.sees_end();
+        if let (Some((id, asked, since)), Some(before)) = (self.painted.get_mut(), before)
+            && (*id, &*asked) == (before.0, &before.1)
+            && sees_end
+        {
+            *since = before.2;
+        }
         self.watch_voice(window, cx);
         div()
             .id("workspace")

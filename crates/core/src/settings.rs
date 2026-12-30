@@ -16,6 +16,9 @@ pub struct Settings {
     pub images: Option<Model>,
     /// Вида здесь нет — рисует общая модель для картинок.
     pub images_by: BTreeMap<ImageKind, Model>,
+    /// Модель картинок выбрана в чате и фото не принимает.
+    #[serde(skip)]
+    pub is_images_blind: bool,
     pub video: Option<Model>,
     pub music: Option<Model>,
     /// Разбирает надиктованное.
@@ -120,7 +123,10 @@ pub fn openrouter() -> String {
 }
 
 impl Settings {
-    pub fn image_model(&self, kind: ImageKind) -> Option<&Model> {
+    pub fn image_model(&self, kind: ImageKind, has_photos: bool) -> Option<&Model> {
+        if self.is_images_blind && (has_photos || kind == ImageKind::Edit) {
+            return self.images_by.get(&ImageKind::Edit);
+        }
         self.images_by.get(&kind).or(self.images.as_ref())
     }
 
@@ -134,7 +140,8 @@ impl Settings {
         settings.video = own(&chosen.video).or(settings.video);
         settings.music = own(&chosen.music).or(settings.music);
         if let Some(images) = own(&chosen.images) {
-            let edit = own(&chosen.edit).or_else(|| self.image_model(ImageKind::Edit).cloned());
+            settings.is_images_blind = chosen.edit.is_none();
+            let edit = own(&chosen.edit).or_else(|| self.image_model(ImageKind::Edit, true).cloned());
             settings.images = Some(images);
             settings.images_by = edit.map(|model| (ImageKind::Edit, model)).into_iter().collect();
         }
@@ -195,8 +202,8 @@ mod tests {
         settings.images_by.insert(ImageKind::Edit, model("editor"));
         let saved = serde_json::to_vec(&settings).unwrap();
         let settings: Settings = serde_json::from_slice(&saved).unwrap();
-        assert_eq!(settings.image_model(ImageKind::Edit).unwrap().id, "editor");
-        assert_eq!(settings.image_model(ImageKind::Art).unwrap().id, "common");
+        assert_eq!(settings.image_model(ImageKind::Edit, false).unwrap().id, "editor");
+        assert_eq!(settings.image_model(ImageKind::Art, false).unwrap().id, "common");
     }
 
     #[test]
@@ -219,10 +226,13 @@ mod tests {
             Models { images: model("here", "new"), video: model("gone", "dear"), ..Models::default() };
         let mixed = settings.with(&chosen);
         assert_eq!((&mixed.agent, &mixed.video), (&settings.agent, &settings.video));
-        assert_eq!(mixed.image_model(ImageKind::Poster).unwrap().id, "new");
-        assert_eq!(mixed.image_model(ImageKind::Edit).unwrap().id, "editor");
+        assert_eq!(mixed.image_model(ImageKind::Poster, false).unwrap().id, "new");
+        assert_eq!(mixed.image_model(ImageKind::Poster, true).unwrap().id, "editor");
+        assert_eq!(mixed.image_model(ImageKind::Edit, true).unwrap().id, "editor");
+        let bare = Settings { images: None, images_by: BTreeMap::new(), ..settings.clone() };
+        assert_eq!(bare.with(&chosen).image_model(ImageKind::Photo, true), None);
         chosen.edit = chosen.images.clone();
-        assert_eq!(settings.with(&chosen).image_model(ImageKind::Edit).unwrap().id, "new");
+        assert_eq!(settings.with(&chosen).image_model(ImageKind::Edit, true).unwrap().id, "new");
     }
 
     #[test]
