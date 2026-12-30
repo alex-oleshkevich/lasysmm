@@ -5,6 +5,7 @@ use gpui::{
     AnyElement, App, Context, Div, Entity, FontWeight, Subscription, Window, deferred, div, prelude::*, px,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::tooltip::Tooltip;
 use lasysmm_core::RUNTIME;
 use lasysmm_core::dates;
 use lasysmm_core::model::{Account, Chat, CommentStatus, Kit, Message, Part, Status, Version};
@@ -672,22 +673,25 @@ impl Workspace {
         };
         let client = chat.client_id;
         let can_change = chat.kit.is_none() && chat.sent.is_none();
+        let username = format!("@{}", account.username);
+        // Имя само и есть кнопка: слово «Сменить» закрывало бы его или сдвигало соседнюю кнопку.
+        let name = if can_change {
+            ui::quiet("change-account", username, cx)
+                .px(px(6.0))
+                .ml(px(-6.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .tooltip(|window, cx| Tooltip::new("Сменить аккаунт").build(window, cx))
+                .on_click(cx.listener(move |view, _, _, cx| view.change_account(client, cx)))
+                .into_any_element()
+        } else {
+            div().child(ui::text(username)).into_any_element()
+        };
         let name = div()
-            .group("account")
-            .relative()
             .flex()
             .items_center()
             .gap(px(8.0))
             .children(self.client.as_ref().map(|client| ui::avatar(client, &hub(cx).store, 24.0)))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(ui::text(format!("@{}", account.username))))
-            .when(can_change, |name| {
-                name.child(
-                    ui::quiet("change-account", "Сменить", cx)
-                        .invisible()
-                        .group_hover("account", |style| style.visible())
-                        .on_click(cx.listener(move |view, _, _, cx| view.change_account(client, cx))),
-                )
-            });
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(name));
         let row = row.child(name);
         if hub(cx).releases.is_sending(chat.id) {
             let id = chat.id;

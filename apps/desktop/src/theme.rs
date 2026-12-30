@@ -117,6 +117,9 @@ pub fn apply(choice: settings::Theme, system: WindowAppearance, cx: &mut App) {
     theme.caret = palette.ink;
     theme.title_bar = palette.bar;
     theme.title_bar_border = palette.line;
-    theme.selection = if is_dark { rgb(0x3d5a78) } else { rgb(0xbcd6f0) }.into();
+    let selection = if is_dark { rgb(0x3d5a78) } else { rgb(0xbcd6f0) }.into();
+    theme.selection = selection;
+    // Текст агента рисует gpui-base, а у неё своя копия цветов.
+    gpui_base::Theme::global_mut(cx).tokens.colors.selection = selection;
     cx.refresh_windows();
 }
