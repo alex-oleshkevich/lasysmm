@@ -1635,9 +1635,13 @@ impl Work {
         if agreed.is_none() {
             return Ok(None);
         }
+        let said = users(&self.store.chat(self.chat_id)?).count();
         let made = order.await;
         if made.as_ref().is_err_and(LlmError::is_unsent) {
-            self.store.edit_chat(self.chat_id, |chat| chat.asked = agreed)?;
+            self.store.edit_chat(self.chat_id, |chat| {
+                // Дописанное за время ожидания могло отменить заказ.
+                chat.asked = agreed.filter(|_| users(chat).count() == said);
+            })?;
         }
         Ok(Some(made))
     }
@@ -2001,22 +2005,25 @@ impl Work {
         .await
         .map_err(anyhow::Error::from)?;
         let aspect = if matches!(asked.format, Format::Story | Format::Reel) { "9:16" } else { "4:5" };
-        let about = format!(": {} {:?}", asked.prompt, asked.references);
-        let head = format!(", {:?}, {aspect}, ", asked.kind);
-        let print = references.as_ref().ok().map(|references| print_of(references));
-        let ready = self.made_before("картинка", |made| {
-            // Без вида, формата и отпечатка картинки записывала прежняя версия приложения.
-            // Исходник мог пропасть: за готовое всё равно второй раз не платят.
-            let rest = made.strip_prefix(&head).and_then(|made| made.strip_suffix(&about));
-            made == about || rest.is_some_and(|was| print.as_ref().is_none_or(|print| print == was))
-        })?;
+        let about = format!("{} {:?}", asked.prompt, asked.references);
+        let head = format!(", {aspect}, ");
+        let print = match &references {
+            Ok(references) => Some(print_of(references)),
+            // Исходник пропал: каким он был, помнит согласованный заказ.
+            Err(_) => {
+                let agreed = self.store.chat(self.chat_id)?.asked;
+                agreed.filter(|agreed| agreed.arguments == call.arguments).map(|agreed| agreed.sources)
+            }
+        };
+        let ready =
+            self.made_before("картинка", |made| is_drawn(made, &head, print.as_deref(), &about))?;
         if let Some(name) = ready {
             let seen = self.pictures(client_id, std::slice::from_ref(&name)).await?;
             let ready = Done::Look(format!("Уже готово, файл «{name}»."), seen);
             return Ok(Done::Reused("Взял готовую картинку", Box::new(ready)));
         }
         let references = references?;
-        let order = format!("{head}{}{about}", print_of(&references));
+        let order = format!("{head}{}: {about}", print_of(&references));
         let question =
             if asked.kind == ImageKind::Edit { texts::EDIT_QUESTION } else { texts::IMAGE_QUESTION };
         let ask = order_of(call, &llm, question, &references);
@@ -2165,10 +2172,21 @@ fn has_open_order(chat: &Chat) -> bool {
 }
 
 fn find_made(made: &[String], kind: &str, is_same: impl Fn(&str) -> bool) -> Option<String> {
-    made.iter().find_map(|made| {
+    // Похожих может быть два, когда исходник пропал: нужен последний оплаченный.
+    made.iter().rev().find_map(|made| {
         let (name, about) = made.strip_prefix(kind)?.strip_prefix(" «")?.split_once('»')?;
         is_same(about).then(|| name.to_owned())
     })
+}
+
+/// Исходник мог пропасть, тогда `print` нет: за готовое всё равно второй раз не платят.
+/// Вид картинки сервису не уходит, поэтому заказа он не меняет.
+fn is_drawn(made: &str, head: &str, print: Option<&str>, about: &str) -> bool {
+    let Some((was, made)) = made.strip_prefix(head).and_then(|made| made.split_once(": ")) else {
+        // Без формата и отпечатка картинки записывала прежняя версия приложения.
+        return made.strip_prefix(": ") == Some(about);
+    };
+    made == about && print.is_none_or(|print| print == was)
 }
 
 /// Отказ ничего не стоил, а в его тексте обычно сказано, что поправить.
@@ -2807,6 +2825,24 @@ mod tests {
         (last, media::lock(service).orders.join(" "))
     }
 
+    #[test]
+    fn a_ready_picture_is_taken_only_for_the_same_order() {
+        let head = ", 4:5, ";
+        let made = ", 4:5, print: зима: красный шарф [\"files/а.jpg\"]";
+        let same = "зима: красный шарф [\"files/а.jpg\"]";
+        assert!(is_drawn(made, head, Some("print"), same));
+        assert!(!is_drawn(made, head, Some("другой"), same));
+        assert!(!is_drawn(made, ", 9:16, ", Some("print"), same));
+        // Исходника уже нет: своя правка находится, похожая чужая — нет.
+        assert!(is_drawn(made, head, None, same));
+        assert!(!is_drawn(made, head, None, "красный шарф [\"files/а.jpg\"]"));
+        assert!(is_drawn(&format!(": {same}"), head, None, same));
+        // Правили два разных снимка под одним именем: берём последнюю правку.
+        let two = ["а", "б"].map(|name| format!("картинка «{name}», 4:5, {name}: {same}"));
+        let found = find_made(&two, "картинка", |made| is_drawn(made, head, None, same));
+        assert_eq!(found.as_deref(), Some("б"));
+    }
+
     #[tokio::test]
     async fn nothing_paid_is_ordered_without_a_yes_to_that_very_order() {
         let root = std::env::temp_dir().join(format!("lasysmm-paid-{}", std::process::id()));
@@ -2892,7 +2928,11 @@ mod tests {
         // Вопрос открыт, приложение перезапустили: «да» действует, готовое второй раз не заказано.
         drop(agents);
         agents = open();
-        is(turn(&agents, Some("да"), &[wants(&[("make_image", "a")])]).await, "Понял.", "a c");
+        // Тот же заказ модель назвала другим видом картинки: он уже готов.
+        let mut poster = wants(&[("make_image", "a")]);
+        let arguments = json!({ "kind": "poster", "prompt": "a", "name": "к" }).to_string();
+        poster["tool_calls"][0]["function"]["arguments"] = arguments.into();
+        is(turn(&agents, Some("да"), &[wants(&[("make_image", "a")]), poster]).await, "Понял.", "a c");
         assert_eq!(counted(&agents), 2);
 
         // Ответ потерялся, деньги могли уйти: повтор спрашивает снова.
@@ -2923,6 +2963,23 @@ mod tests {
             is(turn(&agents, Some("да"), &[]).await, "ошибка", "e e e e");
             is(ask(&agents, settings, None, &[]).await, text, ordered);
         }
+
+        // Пока сервис просил подождать, человек передумал: «Повторить» прежнего заказа не отправит.
+        media::lock(&service).orders.clear();
+        is(turn(&agents, Some("ещё"), &[wants(&[("make_image", "r")])]).await, texts::IMAGE_QUESTION, "");
+        media::lock(&service).troubles = busy();
+        media::lock(&service).is_held = true;
+        let shown = agents.store.chat(chat).unwrap().asked;
+        for text in ["да", "нет, не надо"] {
+            let said = Message::User { text: text.into(), marks: vec![], version: None, files: vec![] };
+            agents.send(chat, said, shown.as_ref(), &settings).unwrap();
+            while media::lock(&service).orders.is_empty() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+        media::lock(&service).is_held = false;
+        is(turn_end(&agents, chat, &service).await, "ошибка", "r r r r");
+        is(turn(&agents, None, &[]).await, "Понял.", "r r r r");
 
         media::lock(&service).orders.clear();
         // Пока заказ ждёт ответа, просьба не запоминать ещё действует.
