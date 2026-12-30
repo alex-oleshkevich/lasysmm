@@ -10,11 +10,13 @@ use lasysmm_core::media::{Frame, Player};
 pub struct PlayerView {
     player: Player,
     picture: Option<Arc<RenderImage>>,
+    /// На экране ещё кадр прежнего ролика.
+    is_borrowed: bool,
     is_ticking: bool,
 }
 
 impl PlayerView {
-    /// `before` держится на экране до первого кадра нового ролика.
+    /// `before` держится на экране до первого кадра нового ролика. Нет ни одного — убирается.
     pub fn open(
         path: &Path,
         before: Option<Arc<RenderImage>>,
@@ -23,7 +25,8 @@ impl PlayerView {
     ) -> Result<Entity<Self>> {
         let player = Player::open(path, 960)?;
         Ok(cx.new(|cx| {
-            let mut view = Self { player, picture: before, is_ticking: false };
+            let is_borrowed = before.is_some();
+            let mut view = Self { player, picture: before, is_borrowed, is_ticking: false };
             view.start_ticking(window, cx);
             view
         }))
@@ -75,9 +78,11 @@ impl PlayerView {
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let was_playing = self.player.is_playing();
         let (frame, goes_on) = self.player.tick();
-        if let Some(picture) = frame.and_then(picture) {
+        let picture = frame.and_then(picture);
+        if picture.is_some() || (self.is_borrowed && !goes_on) {
+            self.is_borrowed = false;
             // Старый кадр остаётся в видеопамяти, пока его не отдать явно.
-            if let Some(old) = self.picture.replace(picture) {
+            if let Some(old) = std::mem::replace(&mut self.picture, picture) {
                 cx.drop_image(old, Some(window));
             }
             cx.notify();
