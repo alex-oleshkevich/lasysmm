@@ -338,6 +338,9 @@ pub enum Message {
     Version {
         n: u32,
         note: String,
+        /// Поправил человек, а не агент.
+        #[serde(default)]
+        by_hand: bool,
     },
     /// Агент переписал заполненный раздел. `other` — второй текст: прежний или, после возврата, новый.
     Rewritten {
@@ -426,6 +429,12 @@ pub struct Version {
     pub key: String,
     /// Удаляют только эти файлы: рядом человек мог положить свои.
     pub files: Vec<String>,
+    /// Размер и отпечаток каждого файла из `files`: переписанный человеком не удаляют.
+    #[serde(default)]
+    pub stamps: Vec<(u64, u64)>,
+    /// Утверждали в расписание: правки руками её не убирают.
+    #[serde(default)]
+    pub is_approved: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -459,6 +468,21 @@ impl Scene {
     }
 
     /// Что уходит в Инстаграм, по порядку.
+    /// Повторный `id` внутри кадра правил бы два текста сразу.
+    pub fn part_ids(&mut self) {
+        for slide in &mut self.slides {
+            for at in 1..slide.texts.len() {
+                let (before, rest) = slide.texts.split_at_mut(at);
+                let id = rest[0].id.clone();
+                let mut n = 1;
+                while before.iter().any(|text| text.id == rest[0].id) {
+                    n += 1;
+                    rest[0].id = format!("{id}-{n}");
+                }
+            }
+        }
+    }
+
     pub fn files(&self) -> Vec<String> {
         if self.is_video() {
             return vec!["video.mp4".into()];

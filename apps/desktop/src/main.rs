@@ -4,6 +4,7 @@ mod assets;
 mod chat;
 mod client_settings;
 mod editor;
+mod hand;
 mod hub;
 mod library;
 mod motion;
@@ -87,6 +88,25 @@ fn start(cx: &mut App) -> Result<()> {
         KeyBinding::new("escape", app::Escape, None),
         KeyBinding::new(chord!("w"), app::CloseSettings, None),
         KeyBinding::new("space", app::TogglePlay, Some("Workspace && !Input")),
+    ]);
+    let on_frame = Some("Workspace && !Input");
+    cx.bind_keys([
+        KeyBinding::new("left", hand::Left, on_frame),
+        KeyBinding::new("right", hand::Right, on_frame),
+        KeyBinding::new("up", hand::Up, on_frame),
+        KeyBinding::new("down", hand::Down, on_frame),
+        KeyBinding::new("shift-left", hand::FarLeft, on_frame),
+        KeyBinding::new("shift-right", hand::FarRight, on_frame),
+        KeyBinding::new("shift-up", hand::FarUp, on_frame),
+        KeyBinding::new("shift-down", hand::FarDown, on_frame),
+        KeyBinding::new("delete", hand::Remove, on_frame),
+        KeyBinding::new("backspace", hand::Remove, on_frame),
+        KeyBinding::new(chord!("d"), hand::Double, on_frame),
+        KeyBinding::new(chord!("z"), hand::Undo, on_frame),
+        KeyBinding::new(chord!("shift-z"), hand::Redo, on_frame),
+        KeyBinding::new("t", hand::NewText, on_frame),
+        KeyBinding::new("m", hand::MarkIt, on_frame),
+        KeyBinding::new("enter", hand::Write, on_frame),
     ]);
     if cfg!(target_os = "macos") {
         cx.bind_keys([KeyBinding::new("cmd-q", app::Quit, None)]);

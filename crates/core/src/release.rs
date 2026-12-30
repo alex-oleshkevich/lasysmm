@@ -164,6 +164,9 @@ impl Releases {
         }
         self.sending().insert(chat_id, None);
         self.canceled().remove(&chat_id);
+        if let Ok(Some(n)) = self.store.chat(chat_id).map(|chat| chat.version) {
+            let _ = self.store.keep_forever(chat_id, n);
+        }
         let releases = self.clone();
         self.store.touch();
         let task = RUNTIME.spawn(async move {

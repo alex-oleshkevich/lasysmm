@@ -291,6 +291,7 @@ impl Workspace {
             Message::References { items, chosen } => {
                 self.references(i, items, *chosen, is_wide, cx).into_any_element()
             }
+            Message::Version { n, note, by_hand: true } => self.hand_line(*n, note, cx).into_any_element(),
             Message::Version { .. } => return None,
             Message::Proposal { section, text, accepted } => {
                 self.proposal(i, section, text, *accepted, cx).into_any_element()
@@ -364,6 +365,22 @@ impl Workspace {
                     .into_any_element()
             }
         })
+    }
+
+    /// Правка руками: что поправлено и как вернуть прежнее.
+    fn hand_line(&self, n: u32, note: &str, cx: &mut Context<Self>) -> Div {
+        let c = colors(cx);
+        let current = self.chat().and_then(|chat| chat.version);
+        let before = self.versions.iter().find(|version| version.n == n).and_then(|version| version.parent);
+        let mut letters = note.chars();
+        let note: String = letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
+        div().flex().items_center().justify_between().text_color(c.dim).child(note).children(
+            before.filter(|_| current == Some(n)).map(|before| {
+                ui::quiet(("back", n as usize), "Вернуть", cx)
+                    .text_color(c.ink)
+                    .on_click(cx.listener(move |view, _, _, cx| view.set_version(before, cx)))
+            }),
+        )
     }
 
     fn proposal(
