@@ -13,6 +13,8 @@ pub struct Client {
     pub handle: String,
     /// Аккаунт, куда выходят посты.
     pub account: Option<Account>,
+    /// Пишет только человек: агент и страницы из сети этот текст не меняют.
+    pub instructions: String,
     pub topics: Vec<Topic>,
     pub topics_day: Option<chrono::NaiveDate>,
     pub rejected_topics: Vec<String>,
