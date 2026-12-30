@@ -108,6 +108,7 @@ impl Workspace {
         let width = (room_w - LEFT - RIGHT).max(100.0);
         let x = move |ms: u64| ms as f32 / total as f32 * width;
         let at = self.player.as_ref().map_or(0, |player| player.read(cx).position_ms());
+        let at = self.on_tracks(at);
         let bounds = self.track_bounds.clone();
 
         let step = [1, 2, 5, 10, 15].into_iter().find(|s| x(s * 1000) >= 70.0).unwrap_or(30);
@@ -371,8 +372,7 @@ impl Workspace {
         let mut to = self.snapped(pull.from.max(pull.to));
         // Пока ролик собирается, дорожки уже новые, а метка ставится на прежний.
         if let (Some(scene), Some(built)) = (self.reel_scene(), self.scene()) {
-            let back = |ms| cut::moment(&scene.clips, &built.clips, ms);
-            (from, to) = (back(from), back(to));
+            (from, to) = cut::span(&scene.clips, &built.clips, from, to);
         }
         if to <= from {
             return;
@@ -384,15 +384,27 @@ impl Workspace {
         self.open_field(mark, None, window, cx);
     }
 
+    /// Где место собранного ролика стоит на дорожках.
+    fn on_tracks(&self, ms: u64) -> u64 {
+        match (self.scene(), self.reel_scene()) {
+            (Some(built), Some(scene)) => cut::moment(&built.clips, &scene.clips, ms),
+            _ => ms,
+        }
+    }
+
     fn seek_to(&mut self, x: f32, window: &mut Window, cx: &mut Context<Self>) {
-        let ms = self.ms_at(x);
+        let mut ms = self.ms_at(x);
+        if let (Some(scene), Some(built)) = (self.reel_scene(), self.scene()) {
+            ms = cut::moment(&scene.clips, &built.clips, ms);
+        }
         if let Some(player) = self.player.clone() {
             player.update(cx, |player, cx| player.seek(ms, window, cx));
         }
     }
 
     fn ms_at(&self, x: f32) -> u64 {
-        let total = self.track.as_ref().map_or(0, |track| track.scene.duration_ms());
+        // Мышь стоит над нарисованными дорожками, а они могут быть новее сборки.
+        let total = self.reel_scene().map_or(0, |scene| scene.duration_ms());
         let width = f32::from(self.track_bounds.get().size.width).max(1.0);
         ((x / width).clamp(0.0, 1.0) * total as f32) as u64
     }
@@ -401,9 +413,9 @@ impl Workspace {
     fn snapped(&self, x: f32) -> u64 {
         let ms = self.ms_at(x);
         let near = self.ms_at(SNAP);
-        let Some(track) = &self.track else { return ms };
-        let edges = track.scene.subtitles.iter().flat_map(|line| [line.from_ms, line.to_ms]);
-        cuts(&track.scene)
+        let Some(scene) = self.reel_scene() else { return ms };
+        let edges = scene.subtitles.iter().flat_map(|line| [line.from_ms, line.to_ms]);
+        cuts(&scene)
             .into_iter()
             .chain(edges)
             .chain([0])

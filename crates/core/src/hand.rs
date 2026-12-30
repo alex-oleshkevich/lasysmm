@@ -111,8 +111,14 @@ pub fn commit(
         // Метки на времени едут вместе с кусками.
         if before.scene.clips != after.clips {
             for mark in &mut chat.draft.marks {
-                let moved = |ms| cut::moment(&before.scene.clips, &after.clips, ms);
-                (mark.at_ms, mark.to_ms) = (mark.at_ms.map(moved), mark.to_ms.map(moved));
+                let (old, new) = (&before.scene.clips, &after.clips);
+                match (mark.at_ms, mark.to_ms) {
+                    (Some(at), Some(to)) => {
+                        let (at, to) = cut::span(old, new, at, to);
+                        (mark.at_ms, mark.to_ms) = (Some(at), Some(to));
+                    }
+                    _ => mark.at_ms = mark.at_ms.map(|ms| cut::moment(old, new, ms)),
+                }
             }
         }
         if is_replaced {
