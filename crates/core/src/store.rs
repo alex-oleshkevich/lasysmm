@@ -279,7 +279,7 @@ impl Store {
         if !folder.is_dir() {
             bail!("это не папка");
         }
-        if folder.ancestors().any(|dir| key_of(dir).is_some()) {
+        if folder.ancestors().any(is_post) {
             bail!("это папка одного поста: выберите папку клиента, в которой лежит posts");
         }
         refuse_links(folder)?;
@@ -580,7 +580,7 @@ impl Store {
         if !dir.is_dir() {
             bail!("папки клиента нет на месте: {}", dir.display());
         }
-        if key_of(&dir).is_some() {
+        if is_post(&dir) {
             bail!("на месте папки клиента лежит папка одного поста: {}", dir.display());
         }
         refuse_links(&dir)?;
@@ -683,7 +683,7 @@ impl Store {
             let real = path.canonicalize().ok().filter(|real| real.is_file())?;
             let root = dir.canonicalize().ok()?;
             let mut dirs = real.ancestors().skip(1).take_while(|dir| dir.starts_with(&root));
-            let is_hidden = dirs.any(|dir| key_of(dir).is_some());
+            let is_hidden = dirs.any(is_post);
             (!is_hidden && is_open(real.strip_prefix(root).ok()?)).then_some(path)
         };
         // Модель часто теряет папку files, а раньше имена были без неё.
@@ -726,7 +726,7 @@ impl Store {
         let mut files = Vec::new();
         let mut dirs = std::collections::VecDeque::from([root.clone()]);
         while let Some(dir) = dirs.pop_front() {
-            if key_of(&dir).is_some() {
+            if is_post(&dir) {
                 continue;
             }
             for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -937,6 +937,12 @@ fn key_of(dir: &Path) -> Option<String> {
     let path = dir.join(OWN);
     path.symlink_metadata().ok().filter(|info| info.is_file() && info.len() < 100)?;
     fs::read_to_string(path).ok().filter(|key| !key.is_empty())
+}
+
+/// Архиватор мог выбросить скрытую метку: переписку в такой папке всё равно не показываем.
+fn is_post(dir: &Path) -> bool {
+    key_of(dir).is_some()
+        || matches!(read_json::<Chat>(&dir.join(CHAT)), Ok(Some(chat)) if !chat.post_key.is_empty())
 }
 
 fn own_post(client: &Path, name: &str, key: &str) -> Option<PathBuf> {
@@ -1448,8 +1454,15 @@ mod tests {
         // Переписку не видно и тогда, когда папку поста убрали глубже.
         fs::create_dir(posts.join("Архив")).unwrap();
         fs::rename(posts.join("Шарф- 1-2"), posts.join("Архив/X")).unwrap();
-        assert!(store.file(id, "posts/Архив/X/chat.json").is_err());
-        assert_eq!(store.files(id).len(), 2);
+        for has_mark in [true, false] {
+            if !has_mark {
+                fs::rename(posts.join("Архив/X").join(OWN), folder.join(".метка")).unwrap();
+            }
+            assert!(store.file(id, "posts/Архив/X/chat.json").is_err());
+            assert!(store.file(id, "posts/Архив/X/v1/1.jpg").is_err());
+            assert_eq!(store.files(id).len(), 2);
+        }
+        fs::rename(folder.join(".метка"), posts.join("Архив/X").join(OWN)).unwrap();
         fs::rename(posts.join("Архив/X"), posts.join("Шарф- 1-2")).unwrap();
 
         let [second, post] = ["Шарф- 1-2", "Другой"].map(|name| posts.join(name));
