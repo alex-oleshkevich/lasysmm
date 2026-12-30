@@ -102,7 +102,9 @@ pub fn recut(scene: &Scene, clips: Vec<Clip>, kept: &[Option<usize>]) -> Scene {
             is_joined
         });
         let (from_ms, to_ms) = parts.into_iter().max_by_key(|(from, to)| to - from)?;
-        Some(Subtitle { from_ms, to_ms, text: line.text.clone() })
+        // Хвостик, заехавший на соседний кусок, без своего куска не остаётся пустой полоской.
+        let is_scrap = to_ms - from_ms < MIN_MS.min(line.to_ms.saturating_sub(line.from_ms));
+        (!is_scrap).then(|| Subtitle { from_ms, to_ms, text: line.text.clone() })
     });
     let mut subtitles: Vec<Subtitle> = subtitles.collect();
     subtitles.sort_by_key(|line| line.from_ms);
@@ -156,5 +158,8 @@ mod tests {
         let twins = Scene { clips: vec![clip("a"), clip("a")], ..scene.clone() };
         let second = recut(&twins, vec![clip("a")], &[Some(1)]);
         assert_eq!(second.subtitles, [line(1_000, 2_000, "вторая")]);
+        // Фраза чуть заехала на второй кусок: без первого от неё не остаётся обрывок.
+        let over = Scene { subtitles: vec![line(0, 4_100, "первая")], ..scene.clone() };
+        assert!(recut(&over, vec![clip("b")], &[Some(1)]).subtitles.is_empty());
     }
 }
