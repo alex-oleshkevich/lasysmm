@@ -995,7 +995,12 @@ impl Workspace {
             let _ = match asked.await {
                 Ok(Ok(Some(paths))) => view.update_in(cx, |view, window, cx| view.attach(paths, window, cx)),
                 Ok(Err(error)) => view.update(cx, |view, cx| {
-                    let otherwise = "Окно выбора файлов не открылось. Перетащите файлы мышью в это окно";
+                    let client = view.client.as_ref().filter(|_| view.place != Place::NewClient);
+                    let otherwise = if client.is_some_and(|client| !client.folder.is_dir()) {
+                        "Окно выбора файлов не открылось, и папки клиента нет на месте. Верните её, потом перетащите файлы мышью в это окно"
+                    } else {
+                        "Окно выбора файлов не открылось. Перетащите файлы мышью в это окно"
+                    };
                     view.no_dialog(&error, otherwise, cx);
                 }),
                 _ => Ok(()),
