@@ -591,10 +591,10 @@ impl Workspace {
         hides
     }
 
-    pub fn swap_section(&mut self, message: usize, cx: &mut Context<Self>) {
+    pub fn swap_section(&mut self, nth: usize, cx: &mut Context<Self>) {
         let Place::Chat(id) = self.place else { return };
         self.save_about(cx);
-        if let Err(error) = swap_section(&hub(cx).store, id, message) {
+        if let Err(error) = swap_section(&hub(cx).store, id, nth) {
             self.notice = Some(format!("Документ не сохранился: {error}"));
         }
         cx.notify();

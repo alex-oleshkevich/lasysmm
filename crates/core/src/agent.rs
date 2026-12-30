@@ -293,12 +293,17 @@ pub fn answer_proposal(store: &Store, chat_id: i64, message: usize, is_accepted:
     })
 }
 
+fn rewritten(chat: &mut Chat, nth: usize) -> Option<&mut Message> {
+    chat.messages.iter_mut().filter(|message| matches!(message, Message::Rewritten { .. })).nth(nth)
+}
+
 /// Прежний и новый текст раздела меняются местами, поэтому не теряется ни один.
-pub fn swap_section(store: &Store, chat_id: i64, message: usize) -> Result<()> {
+/// `nth` — номер среди таких же строк: место в чате сдвигается, когда агент убирает старую карточку.
+pub fn swap_section(store: &Store, chat_id: i64, nth: usize) -> Result<()> {
     store.edit_about(store.chat(chat_id)?.client_id, |about| {
         // Пока документ не записан, в чате лежат оба текста: обрыв на любом шаге не потеряет ни один.
         store.edit_chat(chat_id, |chat| {
-            let Some(Message::Rewritten { section, other, kept, .. }) = chat.messages.get_mut(message) else {
+            let Some(Message::Rewritten { section, other, kept, .. }) = rewritten(chat, nth) else {
                 return about.to_owned();
             };
             let now = about::section(about, section).unwrap_or_default();
@@ -311,7 +316,7 @@ pub fn swap_section(store: &Store, chat_id: i64, message: usize) -> Result<()> {
         })
     })?;
     store.edit_chat(chat_id, |chat| {
-        if let Some(Message::Rewritten { other, is_returned, kept, .. }) = chat.messages.get_mut(message)
+        if let Some(Message::Rewritten { other, is_returned, kept, .. }) = rewritten(chat, nth)
             && let Some(text) = kept.take()
         {
             *other = text;
@@ -1977,7 +1982,7 @@ mod tests {
             is_returned: false,
             kept: None,
         };
-        store.edit_chat(chat, |chat| chat.messages.push(card)).unwrap();
+        store.edit_chat(chat, |chat| chat.messages.extend([Message::Release, card])).unwrap();
         write("Новое, и моя правка.");
         swap_section(&store, chat, 0).unwrap();
         assert_eq!(read(), "Прежнее.");
@@ -1990,7 +1995,7 @@ mod tests {
         assert_eq!(read(), "Новое, и моя правка.");
         let messages = store.chat(chat).unwrap().messages;
         assert!(
-            matches!(&messages[0], Message::Rewritten { other, is_returned: false, .. } if other == "Прежнее.")
+            matches!(&messages[1], Message::Rewritten { other, is_returned: false, .. } if other == "Прежнее.")
         );
 
         // Документ записан, а приложение закрылось раньше, чем это попало в чат.
