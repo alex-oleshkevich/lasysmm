@@ -216,7 +216,7 @@ impl Workspace {
                 .bg(c.ink)
                 .text_color(c.paper)
                 .text_size(px(12.0))
-                .child(text)
+                .child(ui::text(text))
         });
         let pulled = self.pull.filter(|pull| pull.is_range()).and_then(|pull| {
             let i = ROWS.iter().position(|(id, ..)| Some(*id) == pull.row)?;
@@ -242,7 +242,7 @@ impl Workspace {
                         .items_center()
                         .text_size(px(13.0))
                         .text_color(c.dim)
-                        .child(*label)
+                        .child(ui::text(*label))
                 }))
                 .child(
                     div()
@@ -262,6 +262,8 @@ impl Workspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                                // Протяжка по дорожке ставит отрезок, а не выделяет текст.
+                                cx.stop_propagation();
                                 view.start_pull(event, window, cx);
                             }),
                         )

@@ -13,6 +13,9 @@ extra words. `docs/mockups` is approved: a screen matches its mockup, and a new 
 - An element is there because a person acts on it now. Explanations, statuses that never change and decoration go away.
 - One filled button per view, `ui::primary`. The rest is `ui::outlined` or `ui::quiet`.
 - Take parts from `apps/desktop/src/ui.rs` and colours from `theme::colors`. A new part goes there when a second screen needs it.
+- Every text goes through `ui::text`: a string put straight into `child` cannot be selected with the mouse. Two equal texts from one line of
+  code need parents with different ids. Centre it with flex, not `text_center`, or the highlight misses the letters.
+  Columns side by side each end with `contain_text_selection`, or a selection in one takes lines of the other.
 - The post looks exactly as in Instagram: header, buttons, caption, «ещё». Our own marks lie over it and are not part of it.
 - While the agent works, the chat says what it has done and what it is doing now, in short lines about the matter.
 - Trouble says what happened and has one button that repairs it.

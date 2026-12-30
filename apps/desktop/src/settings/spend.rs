@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use chrono::{Datelike, Local, Months, NaiveDate, TimeZone};
-use gpui::{AnyElement, Context, Div, FontWeight, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, FontWeight, SharedString, div, prelude::*, px};
 use lasysmm_core::spend::{self, Line, Owner, Report, Sum};
 
 use super::{SettingsView, service_name};
@@ -95,7 +95,7 @@ impl SettingsView {
     pub(super) fn spend_page(&self, cx: &mut Context<Self>) -> Div {
         let c = colors(cx);
         if self.spend.is_broken {
-            return div().text_color(c.dim).child("Расходы не прочитались.");
+            return div().text_color(c.dim).child(ui::text("Расходы не прочитались."));
         }
         let report = &self.spend.report;
         let month = self.spend.month;
@@ -116,7 +116,12 @@ impl SettingsView {
                 arrow.on_click(cx.listener(|view, _, _, cx| view.turn_month(true, cx)))
             }))
             .child(
-                div().min_w(px(122.0)).flex().justify_center().font_weight(FontWeight::SEMIBOLD).child(title),
+                div()
+                    .min_w(px(122.0))
+                    .flex()
+                    .justify_center()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(ui::text(title)),
             )
             .child(next.when(!is_now, |arrow| {
                 arrow.on_click(cx.listener(|view, _, _, cx| view.turn_month(false, cx)))
@@ -128,7 +133,7 @@ impl SettingsView {
         }
         if report.total.unknown > 0 {
             let left = spend::requests(report.total.unknown);
-            note.push(format!("{left} без цены, они в сумму не вошли"));
+            note.push(format!("Не в сумме: {left} без цены"));
         }
         if report.total.count == 0 {
             note.push(if is_now {
@@ -144,9 +149,14 @@ impl SettingsView {
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(c.dim)
-                .child(name)
+                .child(ui::text(name))
         };
-        let lines: Vec<Div> = report.lines.iter().map(|line| self.spend_line(line, cx)).collect();
+        let lines: Vec<_> = report
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| self.spend_line(line, cx).id(("spend-line", i)))
+            .collect();
         let owners: Vec<AnyElement> =
             report.owners.iter().enumerate().flat_map(|(i, owner)| self.spend_owner(i, owner, cx)).collect();
         div()
@@ -159,9 +169,9 @@ impl SettingsView {
                     .text_size(px(40.0))
                     .line_height(px(48.0))
                     .font_weight(FontWeight::BOLD)
-                    .child(total),
+                    .child(ui::text(total)),
             )
-            .child(div().text_size(px(13.0)).text_color(c.dim).child(note.join(" · ")))
+            .child(div().text_size(px(13.0)).text_color(c.dim).child(ui::text(note.join(" · "))))
             .when(!lines.is_empty(), |page| page.child(part("На что")).children(lines))
             .when(!owners.is_empty(), |page| page.child(part("По клиентам")).children(owners))
     }
@@ -171,8 +181,10 @@ impl SettingsView {
         let by = if line.model.is_empty() { service } else { format!("{} · {service}", line.model) };
         let c = colors(cx);
         row(cx)
-            .child(div().flex_none().child(line.kind.title()))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(c.dim).child(by))
+            .child(div().flex_none().child(ui::text(line.kind.title())))
+            .child(
+                div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(c.dim).child(ui::text(by)),
+            )
             .child(amount(&line.sum, cx))
     }
 
@@ -190,8 +202,8 @@ impl SettingsView {
             .hover(|style| style.bg(c.stage))
             .child(ui::icon(chevron, 16.0, c.ink))
             .children(avatar)
-            .child(div().min_w_0().truncate().child(owner.name.clone()))
-            .child(div().flex_1().text_size(px(13.0)).text_color(c.dim).children(count))
+            .child(div().min_w_0().truncate().child(ui::text(owner.name.clone())))
+            .child(div().flex_1().text_size(px(13.0)).text_color(c.dim).children(count.map(ui::text)))
             .child(amount(&owner.sum, cx))
             .on_click(cx.listener(move |view, _, _, cx| {
                 if !view.spend.open.remove(&id) {
@@ -206,10 +218,11 @@ impl SettingsView {
         let is_full = self.spend.full.contains(&id);
         let shown = if is_full { owner.chats.len() } else { SHOWN };
         let chat = || div().flex_none().h(px(30.0)).pl(px(50.0)).flex().items_center().gap(px(12.0));
-        rows.extend(owner.chats.iter().take(shown).map(|(title, sum)| {
+        rows.extend(owner.chats.iter().take(shown).enumerate().map(|(n, (title, sum))| {
             chat()
+                .id(SharedString::from(format!("spend-chat-{i}-{n}")))
                 .text_size(px(13.0))
-                .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                .child(div().flex_1().min_w_0().truncate().child(ui::text(title.clone())))
                 .child(amount(sum, cx))
                 .into_any_element()
         }));
@@ -221,7 +234,7 @@ impl SettingsView {
                     .cursor_pointer()
                     .text_size(px(13.0))
                     .text_color(c.dim)
-                    .child(rest)
+                    .child(ui::text(rest))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.spend.full.insert(id);
                         cx.notify();
@@ -250,5 +263,5 @@ fn amount(sum: &Sum, cx: &mut Context<SettingsView>) -> Div {
     let is_unknown = sum.count == sum.unknown;
     let text =
         if is_unknown { format!("{} без цены", spend::requests(sum.unknown)) } else { sum.money() };
-    div().flex_none().when(is_unknown, |amount| amount.text_color(c.dim)).child(text)
+    div().flex_none().when(is_unknown, |amount| amount.text_color(c.dim)).child(ui::text(text))
 }

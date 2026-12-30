@@ -548,7 +548,7 @@ impl Workspace {
                 .child(ui::quiet("sub-smaller", "−", cx).on_click(cx.listener(|view, _, _, cx| {
                     view.style(|style| style.size = (style.size - 0.005).max(0.03), cx);
                 })))
-                .child(format!("{size:.0}"))
+                .child(ui::text(format!("{size:.0}")))
                 .child(ui::quiet("sub-bigger", "+", cx).on_click(cx.listener(|view, _, _, cx| {
                     view.style(|style| style.size = (style.size + 0.005).min(0.15), cx);
                 })))
@@ -588,12 +588,12 @@ impl Workspace {
         }
         if let (Some(Part::Music), Some(music)) = (picked, &scene.music) {
             bar = bar
-                .child(div().pl(px(8.0)).child("Громкость"))
+                .child(div().pl(px(8.0)).child(ui::text("Громкость")))
                 .child(
                     ui::quiet("quieter", "−", cx)
                         .on_click(cx.listener(|view, _, _, cx| view.volume(-0.1, cx))),
                 )
-                .child(format!("{:.0}%", music.volume * 100.0))
+                .child(ui::text(format!("{:.0}%", music.volume * 100.0)))
                 .child(
                     ui::quiet("louder", "+", cx).on_click(cx.listener(|view, _, _, cx| view.volume(0.1, cx))),
                 );
@@ -608,7 +608,7 @@ impl Workspace {
                 .text_size(px(13.0))
                 .text_color(c.dim)
                 .child(ui::spinner(14.0, cx))
-                .child("Собираю ролик…")
+                .child(ui::text("Собираю ролик…"))
         });
         Some(
             div()

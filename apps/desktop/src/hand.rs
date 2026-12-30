@@ -513,13 +513,13 @@ impl Workspace {
             .w(px(452.0))
             .p(px(12.0))
             .gap(px(10.0))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(if is_clip {
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(ui::text(if is_clip {
                 "Видео и фото из библиотеки"
             } else {
                 "Фото из библиотеки"
-            }))
+            })))
             .when(is_empty, |panel| {
-                panel.child(div().text_color(c.dim).child("В библиотеке клиента пока пусто"))
+                panel.child(div().text_color(c.dim).child(ui::text("В библиотеке клиента пока пусто")))
             })
             .child(photos)
             .on_mouse_down_out(cx.listener(|view, _, _, cx| {
@@ -1174,14 +1174,14 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .gap(px(10.0))
-                .child(label)
+                .child(ui::text(label))
                 .child(div().w(px(110.0)).child(Slider::new(state).accessibility_label(label)))
                 .child(
                     div()
                         .w(px(44.0))
                         .whitespace_nowrap()
                         .text_color(c.dim)
-                        .child(format!("{:.0}%", value * 100.0)),
+                        .child(ui::text(format!("{:.0}%", value * 100.0))),
                 )
         };
         let bar = ui::menu(cx)
@@ -1319,7 +1319,7 @@ impl Workspace {
                 ui::menu_item(name, name, cx)
                     .font_family(name)
                     .when(font == name, |item| item.bg(c.stage))
-                    .child(name)
+                    .child(ui::text(name))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.hand.is_picking_font = false;
                         view.change_text(|text| text.font = name.into(), cx);
@@ -1382,7 +1382,7 @@ impl Workspace {
                             view.change_text(|text| text.size = (size / 1.1).max(0.015), cx)
                         },
                     )))
-                    .child(format!("{:.0}", size * 1080.0))
+                    .child(ui::text(format!("{:.0}", size * 1080.0)))
                     .child(ui::quiet("bigger", "+", cx).px(px(6.0)).on_click(cx.listener(
                         move |view, _, _, cx| view.change_text(|text| text.size = (size * 1.1).min(0.4), cx),
                     ))),
@@ -1412,8 +1412,7 @@ impl Workspace {
                     .px(px(6.0))
                     .on_click(cx.listener(|view, _, _, cx| view.remove_picked(cx))),
             )
-            .children(fonts)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .children(fonts);
         deferred(div().absolute().top(px(top)).left(px((width - panel_w) / 2.0)).child(panel))
             .with_priority(2)
             .into_any_element()
