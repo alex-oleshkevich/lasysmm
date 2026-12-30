@@ -11,6 +11,7 @@ use crate::llm::{Call, Llm};
 use crate::model::{Kit, Status};
 use crate::release::{Releases, Server, local};
 use crate::settings::Settings;
+use crate::spend::Meter;
 use crate::store::Store;
 use crate::{dates, prompt};
 
@@ -43,7 +44,7 @@ impl Planner {
     }
 
     pub async fn ask(&self, settings: &Settings, client: Option<i64>, words: &str) -> Result<Reply> {
-        let llm = Llm::of(settings.agent.as_ref())?;
+        let llm = Llm::of(settings.agent.as_ref(), &Meter::client(&self.store, client))?;
         let mut talk = self.said.lock().await;
         if talk.0 != client {
             *talk = (client, Vec::new());
