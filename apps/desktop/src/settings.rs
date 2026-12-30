@@ -147,14 +147,15 @@ pub async fn ask_models(url: String) -> Result<Vec<ModelInfo>, String> {
 }
 
 /// Название сервиса нужно, только когда их несколько.
-fn model_note(known: &[Known], service: &Service, price: Option<&str>) -> String {
-    let name = (known.len() > 1).then_some(service.name.as_str());
+fn model_note(services: usize, service: &Service, price: Option<&str>) -> String {
+    let name = (services > 1).then_some(service.name.as_str());
     price.into_iter().chain(name).collect::<Vec<_>>().join(" · ")
 }
 
 /// Подходящие модели, в названии которых есть все слова, и что написать рядом с каждой.
 pub fn found<'a>(
     known: &'a [Known],
+    services: usize,
     kind: Use,
     words: &'a str,
 ) -> impl Iterator<Item = (Model, &'a ModelInfo, String)> {
@@ -166,7 +167,7 @@ pub fn found<'a>(
     })
     .map(|(service, info)| {
         let model = Model { service: service.url.clone(), id: info.id.clone(), name: info.name.clone() };
-        (model, info, model_note(known, service, info.price.as_deref()))
+        (model, info, model_note(services, service, info.price.as_deref()))
     })
 }
 
@@ -659,7 +660,7 @@ impl SettingsView {
             let known = self.known.iter().find(|known| known.service.url == model.service);
             let found =
                 known.and_then(|known| known.models.iter().flatten().find(|info| info.id == model.id));
-            Some(model_note(&self.known, service, found.and_then(|info| info.price.as_deref())))
+            Some(model_note(settings.services.len(), service, found.and_then(|info| info.price.as_deref())))
         });
         let picking = self.picking.as_ref().filter(|(picked, ..)| *picked == kind);
         let list = picking.map(|(_, filter, _)| self.model_list(kind, filter, cx));
@@ -719,7 +720,7 @@ impl SettingsView {
     fn model_list(&self, kind: Use, filter: &Entity<InputState>, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let words = filter.read(cx).value().to_lowercase();
-        let items: Vec<AnyElement> = found(&self.known, kind, &words)
+        let items: Vec<AnyElement> = found(&self.known, hub(cx).settings.services.len(), kind, &words)
             .take(60)
             .enumerate()
             .map(|(i, (chosen, _, note))| {

@@ -42,6 +42,8 @@ impl Use {
 pub struct Catalog {
     filter: Entity<InputState>,
     pub known: Vec<Known>,
+    /// Свежие списки уже показанных сервисов ждут следующего открытия.
+    fresh: Vec<Known>,
     asking: Vec<String>,
     /// Адрес сервиса и почему его список не обновился.
     failed: Vec<(String, String)>,
@@ -51,7 +53,7 @@ impl Catalog {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Найти модель"));
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
-        Self { filter, known: Vec::new(), asking: Vec::new(), failed: Vec::new() }
+        Self { filter, known: Vec::new(), fresh: Vec::new(), asking: Vec::new(), failed: Vec::new() }
     }
 }
 
@@ -63,6 +65,12 @@ impl Workspace {
             input.set_value("", window, cx);
             input.focus(window, cx);
         });
+        for fresh in std::mem::take(&mut self.catalog.fresh) {
+            let mut known = self.catalog.known.iter_mut();
+            if let Some(known) = known.find(|known| known.service.url == fresh.service.url) {
+                known.models = fresh.models;
+            }
+        }
         self.ask_catalog(cx);
         cx.notify();
     }
@@ -100,8 +108,8 @@ impl Workspace {
         match models {
             Err(error) => catalog.failed.push((service.url, error)),
             // Строки не переезжают: под курсором оказалась бы другая платная модель.
-            models => match catalog.known.iter_mut().find(|known| known.service.url == service.url) {
-                Some(known) => known.models = models,
+            models => match catalog.known.iter().find(|known| known.service.url == service.url) {
+                Some(_) => catalog.fresh.push(Known { service, models }),
                 None => catalog.known.push(Known { service, models }),
             },
         }
@@ -226,7 +234,8 @@ impl Workspace {
             );
         }
         let before = rows.len();
-        for (model, info, note) in found(&self.catalog.known, kind, &words).take(60) {
+        for (model, info, note) in found(&self.catalog.known, settings.services.len(), kind, &words).take(60)
+        {
             let is_on = chosen.as_ref() == Some(&model);
             let takes_images = info.takes_images;
             rows.push(

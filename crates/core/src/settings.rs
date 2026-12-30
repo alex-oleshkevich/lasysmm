@@ -145,7 +145,9 @@ impl Settings {
             settings.is_images_blind = chosen.edit.is_none();
             // Та же модель могла стоять и в настройках: фото она не примет и оттуда.
             let edit = own(&chosen.edit).or_else(|| {
-                self.image_model(ImageKind::Edit, true).filter(|model| **model != images).cloned()
+                self.image_model(ImageKind::Edit, true)
+                    .filter(|model| (&model.service, &model.id) != (&images.service, &images.id))
+                    .cloned()
             });
             settings.images = Some(images);
             settings.images_by = edit.map(|model| (ImageKind::Edit, model)).into_iter().collect();
