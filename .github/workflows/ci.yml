@@ -19,7 +19,7 @@ env:
 jobs:
   check:
     # The push of the merge train is checked already.
-    if: github.head_ref != 't3/train'
+    if: github.head_ref != 't3/train' || github.event.pull_request.head.repo.full_name != github.repository
     name: ${{ matrix.name }}
     strategy:
       fail-fast: false
