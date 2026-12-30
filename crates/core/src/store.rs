@@ -27,6 +27,7 @@ pub struct Store {
     _lock: fs::File,
     root: PathBuf,
     db: Mutex<Connection>,
+    about: Mutex<()>,
     changed: watch::Sender<u64>,
 }
 
@@ -55,7 +56,13 @@ impl Store {
                  PRIMARY KEY (chat_id, n)
              );",
         )?;
-        let store = Self { _lock: lock, root, db: Mutex::new(db), changed: watch::Sender::new(0) };
+        let store = Self {
+            _lock: lock,
+            root,
+            db: Mutex::new(db),
+            about: Mutex::default(),
+            changed: watch::Sender::new(0),
+        };
         store.move_into_folders()?;
         store.mark_interrupted()?;
         store.sweep();
@@ -447,9 +454,26 @@ impl Store {
     }
 
     pub fn save_about(&self, client_id: i64, text: &str) -> Result<()> {
-        write_whole(&self.check_client_dir(client_id)?.join(ABOUT), text.as_bytes())?;
+        self.edit_about(client_id, |_| Ok(text.to_owned())).map(|_| ())
+    }
+
+    /// Пока правка идёт, другой записи в документ нет. Возвращает, изменился ли он.
+    pub fn edit_about(&self, client_id: i64, edit: impl FnOnce(&str) -> Result<String>) -> Result<bool> {
+        let _alone = self.about.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let path = self.check_client_dir(client_id)?.join(ABOUT);
+        let old = match fs::read_to_string(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error).context("about.md не прочитать");
+            }
+            old => old.unwrap_or_default(),
+        };
+        let new = edit(&old)?;
+        if new == old {
+            return Ok(false);
+        }
+        write_whole(&path, new.as_bytes())?;
         self.touch();
-        Ok(())
+        Ok(true)
     }
 
     pub fn shared(&self) -> String {
