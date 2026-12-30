@@ -213,8 +213,8 @@ impl Workspace {
         let row = |id: SharedString, name: String, note: String, is_on: bool, cx: &Context<Self>| {
             ui::menu_item(id, format!("{name}, {note}"), cx)
                 .aria_selected(is_on)
-                .child(div().flex_1().truncate().child(name))
-                .child(div().flex_none().text_size(px(13.0)).text_color(c.dim).child(note))
+                .child(div().flex_1().truncate().child(ui::text(name)))
+                .child(div().flex_none().text_size(px(13.0)).text_color(c.dim).child(ui::text(note)))
                 .child(
                     div()
                         .w(px(16.0))
@@ -248,7 +248,7 @@ impl Workspace {
                     .into_any_element(),
             );
         }
-        let say = |text: SharedString| div().flex_1().min_w_0().text_color(c.dim).child(text);
+        let say = |text: SharedString| div().flex_1().min_w_0().text_color(c.dim).child(ui::text(text));
         let line = || div().p(px(10.0)).flex().items_center().gap(px(10.0));
         let is_here = |url: &str| settings.services.iter().any(|service| service.url == url);
         let troubles: Vec<_> =

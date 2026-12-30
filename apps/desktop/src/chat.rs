@@ -1,7 +1,8 @@
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, SharedString, Window, canvas, div, prelude::*, px, relative,
+    AnyElement, Context, Div, FontWeight, SharedString, Stateful, Window, canvas, div, prelude::*, px,
+    relative,
 };
 use gpui_component::input::Textarea;
 use gpui_component::text::TextView;
@@ -55,11 +56,13 @@ impl Workspace {
                     .child(
                         div()
                             .mb(px(24.0))
-                            .text_center()
+                            // Место выделения считается от левого края, поэтому `text_center` его сдвинул бы.
+                            .flex()
+                            .justify_center()
                             .text_size(px(28.0))
                             .line_height(px(36.0))
                             .font_weight(FontWeight::BOLD)
-                            .child(title),
+                            .child(div().min_w_0().child(ui::text(title))),
                     )
                     .child(self.composer(true, cx))
                     .child(div().mt(px(18.0)).children(topics)),
@@ -82,9 +85,14 @@ impl Workspace {
             .border_color(c.line)
             .cursor_pointer()
             .group_hover("topic", |style| style.bg(c.stage))
-            .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(topic.title.clone()))
+            .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(ui::text(topic.title.clone())))
             .child(
-                div().min_w_0().truncate().text_size(px(13.0)).text_color(c.dim).child(topic.reason.clone()),
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.0))
+                    .text_color(c.dim)
+                    .child(ui::text(topic.reason.clone())),
             )
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.take_topic(taken.clone(), window, cx);
@@ -227,7 +235,7 @@ impl Workspace {
 
     fn fresh_line(&self, id: (&'static str, usize), is_new: bool, line: AnyElement) -> AnyElement {
         if !is_new {
-            return line;
+            return div().id(id).child(line).into_any_element();
         }
         ui::appear(id, 180, (0.0, 6.0), div().child(line)).into_any_element()
     }
@@ -251,18 +259,20 @@ impl Workspace {
                     .rounded(px(13.0))
                     .rounded_br(px(4.0))
                     .bg(c.bubble)
+                    .cursor_text()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
                     .children(marks.iter().enumerate().map(|(n, mark)| {
                         div()
+                            .id(("said-mark", n))
                             .flex()
                             .items_center()
                             .gap(px(8.0))
                             .child(ui::pin(n + 1))
-                            .child(div().min_w_0().child(mark.text.clone()))
+                            .child(div().min_w_0().child(ui::text(mark.text.clone())))
                     }))
-                    .when(!text.is_empty(), |bubble| bubble.child(text.clone()));
+                    .when(!text.is_empty(), |bubble| bubble.child(ui::text(text.clone())));
                 let has_words = !text.is_empty() || !marks.is_empty();
                 div()
                     .flex()
@@ -277,11 +287,11 @@ impl Workspace {
                 .flex()
                 .justify_end()
                 .text_color(c.dim)
-                .child(match part {
+                .child(ui::text(match part {
                     _ if self.is_both_edited(i) => "Подпись и первый комментарий поправлены",
                     Part::Caption => "Подпись поправлена",
                     Part::Comment => "Первый комментарий поправлен",
-                })
+                }))
                 .into_any_element(),
             Message::Agent { text } => self.words(i.to_string(), text).into_any_element(),
             Message::Steps { lines } => {
@@ -299,7 +309,7 @@ impl Workspace {
                             .gap(px(4.0))
                             .cursor_pointer()
                             .hover(|style| style.text_color(c.ink))
-                            .child("Что сделал")
+                            .child(ui::text("Что сделал"))
                             .child(ui::icon(
                                 if is_open { "chevron-down" } else { "chevron-right" },
                                 16.0,
@@ -343,7 +353,7 @@ impl Workspace {
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
-                    .child(div().min_w_0().text_color(c.dim).child(text))
+                    .child(div().min_w_0().text_color(c.dim).child(ui::text(text)))
                     .child(
                         ui::quiet(("swap", nth), label, cx)
                             .flex_none()
@@ -361,7 +371,7 @@ impl Workspace {
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
-                .child(div().min_w_0().child(text.clone()))
+                .child(div().min_w_0().cursor_text().child(ui::text(text.clone())))
                 .child(match fix {
                     Fix::Login => ui::outlined(("offer", i), "Войти", cx)
                         .on_click(cx.listener(|view, _, _, cx| view.login(false, None, cx))),
@@ -385,7 +395,7 @@ impl Workspace {
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
-                    .child(div().min_w_0().text_color(c.bad).child(text.clone()))
+                    .child(div().min_w_0().text_color(c.bad).cursor_text().child(ui::text(text.clone())))
                     .child(ui::outlined(("fix", i), label, cx).on_click(cx.listener(
                         move |view, _, _, cx| match fix {
                             Fix::Settings => crate::settings::open(cx),
@@ -406,7 +416,7 @@ impl Workspace {
         let before = self.versions.iter().find(|version| version.n == n).and_then(|version| version.parent);
         let mut letters = note.chars();
         let note: String = letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
-        div().flex().items_center().justify_between().text_color(c.dim).child(note).children(
+        div().flex().items_center().justify_between().text_color(c.dim).child(ui::text(note)).children(
             before.filter(|_| current == Some(n)).map(|before| {
                 ui::quiet(("back", n as usize), "Вернуть", cx)
                     .text_color(c.ink)
@@ -437,8 +447,8 @@ impl Workspace {
                         .h(px(34.0))
                         .on_click(cx.listener(move |view, _, _, cx| view.answer(i, false, cx))),
                 ),
-            Some(true) => div().text_color(c.dim).child("Записано в документ"),
-            Some(false) => div().text_color(c.dim).child("Осталось как было"),
+            Some(true) => div().text_color(c.dim).child(ui::text("Записано в документ")),
+            Some(false) => div().text_color(c.dim).child(ui::text("Осталось как было")),
         };
         div()
             .p(px(14.0))
@@ -448,7 +458,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Раздел «{section}»")))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(ui::text(format!("Раздел «{section}»"))))
             .child(ui::markdown(
                 SharedString::from(format!("proposal-{:?}-{i}", self.place)),
                 text.to_owned(),
@@ -527,20 +537,18 @@ impl Workspace {
                         ),
                 )
                 .children(pieces)
-                .children(
-                    length
-                        .filter(|_| !is_wide)
-                        .map(|length| div().mt(px(4.0)).text_size(px(12.0)).text_color(c.dim).child(length)),
-                )
+                .children(length.filter(|_| !is_wide).map(|length| {
+                    div().mt(px(4.0)).text_size(px(12.0)).text_color(c.dim).child(ui::text(length))
+                }))
                 .when(is_wide, |card| {
                     card.child(
                         div()
                             .mt(px(10.0))
                             .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(idea.title.clone()),
+                            .child(ui::text(idea.title.clone())),
                     )
-                    .child(div().text_color(c.dim).child(kind))
+                    .child(div().text_color(c.dim).child(ui::text(kind)))
                 })
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if !is_chosen {
@@ -580,7 +588,7 @@ impl Workspace {
                         .border_color(if is_chosen { c.ink } else { gpui::transparent_black() })
                         .hover(|style| style.opacity(0.92)),
                 )
-                .child(div().text_size(px(13.0)).text_color(c.dim).child(item.trick.clone()))
+                .child(div().text_size(px(13.0)).text_color(c.dim).child(ui::text(item.trick.clone())))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.take_reference(i, n, window, cx);
                 }))
@@ -603,7 +611,9 @@ impl Workspace {
                 start += group.len();
                 let row = match group {
                     [Line::Said(text)] => self.words(format!("{id}-{first}"), text).into_any_element(),
-                    [Line::Did { did, failed }] => action(did.clone(), *failed, cx).into_any_element(),
+                    [Line::Did { did, failed }] => {
+                        action(did.clone(), *failed, cx).id(("did", first)).into_any_element()
+                    }
                     _ => self.group(format!("{id}-{first}"), group, first, new_from, cx),
                 };
                 (first, row)
@@ -672,7 +682,13 @@ impl Workspace {
                 ),
             )
             .child(
-                div().h(px(30.0)).flex().items_center().gap(px(9.0)).child(ui::spinner(16.0, cx)).child(now),
+                div()
+                    .h(px(30.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .child(ui::spinner(16.0, cx))
+                    .child(ui::text(now).named("live-now")),
             )
             .into_any_element()
     }
@@ -736,7 +752,9 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .children(self.notice.clone().map(|notice| div().px(px(8.0)).text_color(c.bad).child(notice)))
+            .children(
+                self.notice.clone().map(|notice| div().px(px(8.0)).text_color(c.bad).child(ui::text(notice))),
+            )
             .children(self.voice_unsaved(cx))
             .children(self.voice_trouble(cx))
             .child(
@@ -791,9 +809,10 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn mark_row(&self, i: usize, mark: &Mark, cx: &mut Context<Self>) -> Div {
+    fn mark_row(&self, i: usize, mark: &Mark, cx: &mut Context<Self>) -> Stateful<Div> {
         let c = colors(cx);
         div()
+            .id(("mark-row", i))
             .h(px(38.0))
             .px(px(6.0))
             .flex()
@@ -807,10 +826,10 @@ impl Workspace {
                     .min_w_0()
                     .truncate()
                     .cursor_text()
-                    .child(mark.text.clone())
+                    .child(ui::text(mark.text.clone()))
                     .on_click(cx.listener(move |view, _, window, cx| view.reopen(i, window, cx))),
             )
-            .child(div().text_size(px(13.0)).text_color(c.dim).child(place_of(mark)))
+            .child(div().text_size(px(13.0)).text_color(c.dim).child(ui::text(place_of(mark))))
             .child(
                 ui::icon_button(("mark-remove", i), "close", "Удалить метку", cx)
                     .on_click(cx.listener(move |view, _, _, cx| view.remove_mark(i, cx))),
@@ -837,7 +856,7 @@ fn action(text: String, failed: bool, cx: &gpui::App) -> Div {
         .items_center()
         .gap(px(9.0))
         .child(ui::icon(if failed { "close" } else { "check" }, 16.0, colors(cx).dim))
-        .child(div().min_w_0().child(text))
+        .child(div().min_w_0().child(ui::text(text)))
 }
 
 /// Перечень группы: одинаковые действия со счётчиком, из многих видов названы два.

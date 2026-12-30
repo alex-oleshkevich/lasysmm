@@ -33,7 +33,13 @@ impl Workspace {
             .bg(c.paper)
             .cursor_pointer()
             .child(ui::avatar(client, &store, 28.0))
-            .child(div().flex_1().truncate().font_weight(FontWeight::SEMIBOLD).child(client.name.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(ui::text(client.name.clone())),
+            )
             .child(ui::icon("chevron-down", 16.0, c.ink))
             .on_click(cx.listener(|view, _, _, cx| {
                 view.menu = if view.menu == Some(Menu::Clients) { None } else { Some(Menu::Clients) };
@@ -53,7 +59,7 @@ impl Workspace {
                 ui::menu_item(("client", id as u64), other.name.clone(), cx)
                     .group("line")
                     .child(ui::avatar(other, &store, 24.0))
-                    .child(div().flex_1().truncate().child(other.name.clone()))
+                    .child(div().flex_1().truncate().child(ui::text(other.name.clone())))
                     .child(
                         // Галочка и корзина делят одно место: в узкой панели на имя иначе не остаётся ширины.
                         div()
@@ -89,7 +95,7 @@ impl Workspace {
                 .child(
                     ui::menu_item("new-client", "Новый клиент", cx)
                         .child(div().w(px(24.0)).flex().justify_center().child(ui::icon("plus", 18.0, c.ink)))
-                        .child("Новый клиент")
+                        .child(ui::text("Новый клиент"))
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.go(Place::NewClient, window, cx);
                         })),
@@ -97,7 +103,7 @@ impl Workspace {
                 .child(
                     ui::menu_item("open-folder", "Открыть папку", cx)
                         .child(div().w(px(24.0)).flex().justify_center().child(ui::icon("file", 18.0, c.ink)))
-                        .child("Открыть папку")
+                        .child(ui::text("Открыть папку"))
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.menu = None;
                             view.ask_folder(window, cx);
@@ -137,7 +143,7 @@ impl Workspace {
                     .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(c.dim)
-                    .child(title)
+                    .child(ui::text(title))
                     .into_any_element(),
             );
             for chat in chats {
@@ -150,7 +156,7 @@ impl Workspace {
                 lists.push(
                     row(("chat", id as u64), is_on, cx)
                         .group("line")
-                        .child(div().flex_1().truncate().child(chat.title.clone()))
+                        .child(div().flex_1().truncate().child(ui::text(chat.title.clone())))
                         .when(chat.busy && !is_on, |row| row.child(ui::spinner(14.0, cx)))
                         .when(status != Status::Scheduled, |row| row.child(self.trash(Doomed::Chat(id), cx)))
                         .on_click(cx.listener(move |view, _, window, cx| {
@@ -184,7 +190,7 @@ impl Workspace {
                 .child(
                     row("new-chat", self.place == Place::New, cx)
                         .child(ui::icon("plus", 18.0, c.ink))
-                        .child("Новый чат")
+                        .child(ui::text("Новый чат"))
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.go(Place::New, window, cx);
                         })),
@@ -204,19 +210,19 @@ impl Workspace {
                 .child(
                     row("about", self.place == Place::About, cx)
                         .child(ui::icon("file", 18.0, c.ink))
-                        .child("О клиенте")
+                        .child(ui::text("О клиенте"))
                         .on_click(cx.listener(|view, _, window, cx| view.open_about(window, cx))),
                 )
                 .child(
                     row("library", self.place == Place::Library, cx)
                         .child(ui::icon("grid", 18.0, c.ink))
-                        .child("Библиотека")
+                        .child(ui::text("Библиотека"))
                         .on_click(cx.listener(|view, _, window, cx| view.open_library(window, cx))),
                 )
                 .child(
                     row("client-settings", self.place == Place::ClientSettings, cx)
                         .child(ui::icon("settings", 18.0, c.ink))
-                        .child("Настройки клиента")
+                        .child(ui::text("Настройки клиента"))
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.go(Place::ClientSettings, window, cx);
                         })),
@@ -256,7 +262,7 @@ impl Workspace {
             .rounded(px(7.0))
             .bg(c.bad_soft)
             .text_size(px(13.0))
-            .child(div().flex_1().min_w_0().child(question))
+            .child(div().flex_1().min_w_0().child(ui::text(question)))
             .child(
                 ui::quiet("delete-yes", "Да", cx)
                     .text_color(c.bad)

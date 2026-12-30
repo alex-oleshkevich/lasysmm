@@ -1,7 +1,7 @@
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, FontWeight, MouseButton, SharedString,
-    Subscription, Window, WindowBounds, WindowDecorations, WindowHandle, WindowOptions, deferred, div,
-    prelude::*, px, size,
+    AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, FontWeight, SharedString, Subscription,
+    Window, WindowBounds, WindowDecorations, WindowHandle, WindowOptions, deferred, div, prelude::*, px,
+    size,
 };
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{Root, TitleBar};
@@ -573,17 +573,24 @@ impl SettingsView {
                 let state = match known.map(|known| &known.models) {
                     None => ui::spinner(16.0, cx).into_any_element(),
                     Some(Ok(_)) => ui::icon("check", 18.0, c.ok).into_any_element(),
-                    Some(Err(error)) => {
-                        div().text_size(px(13.0)).text_color(c.bad).child(error.clone()).into_any_element()
-                    }
+                    Some(Err(error)) => div()
+                        .text_size(px(13.0))
+                        .text_color(c.bad)
+                        .child(ui::text(error.clone()))
+                        .into_any_element(),
                 };
                 let url = service.url.clone();
                 row()
+                    .id(("service", i))
                     .group("service")
                     .border_b_1()
                     .border_color(c.line)
                     .child(
-                        div().w(px(110.0)).truncate().font_weight(FontWeight::SEMIBOLD).child(service.name),
+                        div()
+                            .w(px(110.0))
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(ui::text(service.name)),
                     )
                     .child(
                         div()
@@ -591,7 +598,7 @@ impl SettingsView {
                             .truncate()
                             .text_size(px(13.0))
                             .text_color(c.dim)
-                            .child(service.url.split("://").last().unwrap_or_default().to_owned()),
+                            .child(ui::text(service.url.split("://").last().unwrap_or_default().to_owned())),
                     )
                     .child(if self.removing.as_ref() == Some(&url) {
                         ui::quiet(("remove-yes", i), "Убрать вместе с ключом", cx)
@@ -617,7 +624,7 @@ impl SettingsView {
                 .rounded_b(px(10.0))
                 .hover(|style| style.bg(c.stage))
                 .font_weight(FontWeight::MEDIUM)
-                .child("Добавить сервис")
+                .child(ui::text("Добавить сервис"))
                 .on_click(cx.listener(|view, _, window, cx| view.start_adding(window, cx)))
                 .into_any_element(),
             Some(adding) => div()
@@ -644,7 +651,7 @@ impl SettingsView {
                             )
                             .on_click(cx.listener(|view, _, _, cx| view.add_service(cx))),
                         )
-                        .child(div().flex_1().text_color(c.bad).children(adding.error.clone())),
+                        .child(div().flex_1().text_color(c.bad).children(adding.error.clone().map(ui::text))),
                 )
                 .into_any_element(),
         };
@@ -681,13 +688,17 @@ impl SettingsView {
                         .border_color(c.border)
                         .cursor_pointer()
                         .child(match &chosen {
-                            Some(model) => div().font_weight(FontWeight::MEDIUM).child(model.name.clone()),
-                            None => div().text_color(c.dim).child(match kind {
+                            Some(model) => {
+                                div().font_weight(FontWeight::MEDIUM).child(ui::text(model.name.clone()))
+                            }
+                            None => div().text_color(c.dim).child(ui::text(match kind {
                                 Use::Kind(_) => "Как для картинок",
                                 _ => "Не выбрана",
-                            }),
+                            })),
                         })
-                        .child(div().flex_1().text_size(px(13.0)).text_color(c.dim).children(note))
+                        .child(
+                            div().flex_1().text_size(px(13.0)).text_color(c.dim).children(note.map(ui::text)),
+                        )
                         .child(ui::icon("chevron-down", 16.0, c.ink))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.pick(kind, window, cx);
@@ -725,8 +736,8 @@ impl SettingsView {
             .enumerate()
             .map(|(i, (chosen, _, note))| {
                 ui::menu_item(("model", i), chosen.name.clone(), cx)
-                    .child(div().flex_1().truncate().child(chosen.name.clone()))
-                    .child(div().flex_none().text_size(px(13.0)).text_color(c.dim).child(note))
+                    .child(div().flex_1().truncate().child(ui::text(chosen.name.clone())))
+                    .child(div().flex_none().text_size(px(13.0)).text_color(c.dim).child(ui::text(note)))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.picking = None;
                         let chosen = chosen.clone();
@@ -738,13 +749,13 @@ impl SettingsView {
             .collect();
         let is_empty = items.is_empty();
         let reset = matches!(kind, Use::Kind(_)).then(|| {
-            ui::menu_item("same", "Как для картинок", cx).child("Как для картинок").on_click(cx.listener(
-                move |view, _, _, cx| {
+            ui::menu_item("same", "Как для картинок", cx).child(ui::text("Как для картинок")).on_click(
+                cx.listener(move |view, _, _, cx| {
                     view.picking = None;
                     edit_settings(cx, |settings| kind.set(settings, None));
                     cx.notify();
-                },
-            ))
+                }),
+            )
         });
         deferred(
             ui::menu(cx)
@@ -772,7 +783,7 @@ impl SettingsView {
                             } else {
                                 "Такой модели нет"
                             };
-                            list.child(div().p(px(10.0)).text_color(c.dim).child(text))
+                            list.child(div().p(px(10.0)).text_color(c.dim).child(ui::text(text)))
                         }),
                 )
                 .on_mouse_down_out(cx.listener(|view, _, _, cx| {
@@ -810,7 +821,7 @@ impl SettingsView {
             Search::Brave => "Свой ключ Brave. Находит и страницы, и картинки.",
             Search::Exa => "Свой ключ Exa. Находит страницы по смыслу.",
         };
-        div().text_size(px(13.0)).text_color(colors(cx).dim).child(note)
+        div().text_size(px(13.0)).text_color(colors(cx).dim).child(ui::text(note))
     }
 
     fn memory_switch(&self, cx: &mut Context<Self>) -> Div {
@@ -840,14 +851,14 @@ impl SettingsView {
                 div()
                     .flex()
                     .items_center()
-                    .child(div().flex_1().child("Запоминать из разговоров"))
+                    .child(div().flex_1().child(ui::text("Запоминать из разговоров")))
                     .child(ui::segments(cx).child(choice(false, "Да", cx)).child(choice(true, "Нет", cx))),
             )
             .child(
                 div()
                     .text_size(px(13.0))
                     .text_color(colors(cx).dim)
-                    .child("Делает платные запросы к модели агента."),
+                    .child(ui::text("Делает платные запросы к модели агента.")),
             )
     }
 
@@ -865,7 +876,7 @@ impl SettingsView {
         let form = div().flex().flex_col().gap(px(10.0)).child(
             ui::segments(cx).child(choice(false, "Вручную", cx)).child(choice(true, "Через свой сервер", cx)),
         );
-        let note = |text: String| div().text_size(px(13.0)).text_color(c.dim).child(text);
+        let note = |text: String| div().text_size(px(13.0)).text_color(c.dim).child(ui::text(text));
         if !publishes {
             let left = self.waiting(cx);
             return form
@@ -890,7 +901,7 @@ impl SettingsView {
             boxed(Input::new(&self.server_key).aria_label("Ключ сервера").appearance(false), cx).flex_1(),
         ))
         .children(match &self.server_state {
-            Some(Err(error)) => Some(div().pl(px(124.0)).text_color(c.bad).child(error.clone())),
+            Some(Err(error)) => Some(div().pl(px(124.0)).text_color(c.bad).child(ui::text(error.clone()))),
             _ => None,
         })
     }
@@ -910,7 +921,7 @@ impl SettingsView {
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(c.dim)
-                .child(name)
+                .child(ui::text(name))
         };
         div()
             .flex()
@@ -957,7 +968,8 @@ impl SettingsView {
                     }),
             )
             .child(part("Публикация"))
-            .child(self.publishing(cx))
+            // «Ключ» есть и в «Поиске»: без своего id обе подписи делили бы одно выделение.
+            .child(div().id("publishing").child(self.publishing(cx)))
             .child(part("Память"))
             .child(self.memory_switch(cx))
             .child(part("Тема"))
@@ -971,7 +983,7 @@ impl SettingsView {
 }
 
 fn line(label: &'static str) -> Div {
-    div().flex().items_center().child(div().w(px(124.0)).flex_none().child(label))
+    div().flex().items_center().child(div().w(px(124.0)).flex_none().child(ui::text(label)))
 }
 
 fn boxed(input: Input, cx: &App) -> Div {
@@ -1058,7 +1070,7 @@ impl Render for SettingsView {
             }))
         };
         let tabs = ui::segments(cx)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .occlude()
             .child(tab(Page::Form, "Настройки", cx))
             .child(tab(Page::Memory, "Общая память", cx))
             .child(tab(Page::Spend, "Расходы", cx));
@@ -1097,6 +1109,7 @@ impl Render for SettingsView {
         };
         div()
             .track_focus(&self.focus)
+            .capture_action(ui::copy_selected)
             .on_action(cx.listener(Self::close_models))
             .on_action(cx.listener(|view, _: &CloseSettings, window, cx| {
                 view.save_search_key(window, cx);
@@ -1131,9 +1144,10 @@ impl Render for SettingsView {
             .children(
                 self.error
                     .clone()
-                    .map(|error| div().px(px(28.0)).pt(px(14.0)).text_color(c.bad).child(error)),
+                    .map(|error| div().px(px(28.0)).pt(px(14.0)).text_color(c.bad).child(ui::text(error))),
             )
             .child(body)
+            .child(ui::selection_guard(&self.focus))
             .into_any_element()
     }
 }

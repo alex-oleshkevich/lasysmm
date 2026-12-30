@@ -3493,6 +3493,7 @@ dependencies = [
  "chrono",
  "futures",
  "gpui",
+ "gpui-base",
  "gpui-component",
  "gpui_platform",
  "image",

@@ -9,6 +9,7 @@ use gpui::{
     FocusHandle, FontWeight, Hsla, MouseButton, Pixels, ScrollHandle, SpringAnimation, SpringConfig,
     Subscription, Task, TitlebarOptions, Window, actions, deferred, div, point, prelude::*, px,
 };
+use gpui_base::ElementExt as _;
 use gpui_component::input::{InputEvent, RopeExt, TextareaState};
 use gpui_component::resizable::{HandleEdge, resize_handle};
 use gpui_component::{TitleBar, window_paddings};
@@ -1216,7 +1217,7 @@ impl Workspace {
         };
         let tabs = ui::segments(cx)
             .relative()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .occlude()
             .child(plate(self.tab == Tab::Schedule, cx))
             .child(tab(Tab::Work, "tab-work", "Работа", cx))
             .child(tab(Tab::Schedule, "tab-schedule", "Расписание", cx).when(self.has_trouble(), |tab| {
@@ -1239,13 +1240,17 @@ impl Workspace {
                 .items_center()
                 .gap(px(7.0))
                 .max_w(px(room))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .occlude()
                 .child(back(cx))
                 .child(avatar)
                 .child(
-                    div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(client.name.clone()),
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(ui::text(client.name.clone())),
                 )
-                .child(div().min_w_0().truncate().text_color(c.dim).child(title))
+                .child(div().min_w_0().truncate().text_color(c.dim).child(ui::text(title)))
                 .children(self.price(false, cx))
         });
         let is_adding = self.tab == Tab::Work && self.place == Place::NewClient && !self.clients.is_empty();
@@ -1327,14 +1332,15 @@ impl Workspace {
             }));
         let row = |name: &'static str, note: String, money: String| {
             div()
+                .id(name)
                 .px(px(10.0))
                 .py(px(6.0))
                 .flex()
                 .items_center()
                 .gap(px(10.0))
-                .child(name)
-                .child(div().flex_1().text_color(c.dim).child(note))
-                .child(money)
+                .child(ui::text(name))
+                .child(div().flex_1().text_color(c.dim).children((!note.is_empty()).then(|| ui::text(note))))
+                .child(ui::text(money))
         };
         let list = is_open.then(|| {
             let rows = kinds.into_iter().map(|(kind, sum)| {
@@ -1360,7 +1366,7 @@ impl Workspace {
                 )
                 .when(total.unknown > 0, |menu| {
                     let left = format!("Без цены: {}", spend::requests(total.unknown));
-                    menu.child(div().px(px(10.0)).py(px(4.0)).text_color(c.dim).child(left))
+                    menu.child(div().px(px(10.0)).py(px(4.0)).text_color(c.dim).child(ui::text(left)))
                 })
                 .on_mouse_down_out(cx.listener(|view, _, _, cx| {
                     view.menu = None;
@@ -1368,14 +1374,7 @@ impl Workspace {
                 }));
             deferred(menu).with_priority(1)
         });
-        Some(
-            div()
-                .relative()
-                .flex_none()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(chip)
-                .children(list),
-        )
+        Some(div().relative().flex_none().occlude().child(chip).children(list))
     }
 
     pub fn is_split(&self) -> bool {
@@ -1407,23 +1406,27 @@ impl Workspace {
         self.schedule.moved.clear();
     }
 
-    /// Узкая часть страницы проявляется на месте, фон под ней стоит.
-    pub fn steady(&self, id: &'static str, back: Hsla, part: impl IntoElement) -> Div {
+    /// Узкая часть страницы проявляется на месте, фон под ней стоит. Выделение текста из части не выходит.
+    pub fn steady(&self, id: &'static str, back: Hsla, part: impl IntoElement) -> AnyElement {
         let back = div().flex_none().h_full().bg(back);
-        if self.turns == 0 {
-            return back.child(part);
-        }
-        back.child(ui::appear((id, self.turns), 180, (0.0, 0.0), div().h_full().child(part)))
+        let back = if self.turns == 0 {
+            back.child(part)
+        } else {
+            back.child(ui::appear((id, self.turns), 180, (0.0, 0.0), div().h_full().child(part)))
+        };
+        back.contain_text_selection(id).into_any_element()
     }
 
     /// Широкая часть проявляется, приходя со сдвига.
-    pub fn arriving(&self, id: &'static str, shift: f32, back: Hsla, part: impl IntoElement) -> Div {
+    pub fn arriving(&self, id: &'static str, shift: f32, back: Hsla, part: impl IntoElement) -> AnyElement {
         let back = div().flex_1().min_w_0().h_full().flex().overflow_hidden().bg(back);
-        if self.turns == 0 {
-            return back.child(part);
-        }
-        let part = div().flex_1().min_w_0().h_full().flex().child(part);
-        back.child(ui::appear((id, self.turns), 180, (shift, 0.0), part))
+        let back = if self.turns == 0 {
+            back.child(part)
+        } else {
+            let part = div().flex_1().min_w_0().h_full().flex().child(part);
+            back.child(ui::appear((id, self.turns), 180, (shift, 0.0), part))
+        };
+        back.contain_text_selection(id).into_any_element()
     }
 
     /// Календарю остаётся не меньше 800 пикселей: в узких днях обрезается «Подобрать тему».
@@ -1553,6 +1556,7 @@ impl Render for Workspace {
             .id("workspace")
             .key_context("Workspace")
             .track_focus(&self.focus)
+            .capture_action(ui::copy_selected)
             .map(|page| self.hand_keys(page, cx))
             .size_full()
             .flex()
@@ -1579,10 +1583,17 @@ impl Render for Workspace {
                         view.attach(paths.paths().to_vec(), window, cx);
                     }))
             })
-            .child(self.bar(window, cx))
+            .child(self.bar(window, cx).contain_text_selection("bar"))
             .children(self.close_warning.clone().map(|warning| {
-                div().flex_none().px(px(16.0)).py(px(8.0)).bg(c.bad_soft).text_color(c.bad).child(warning)
+                div()
+                    .flex_none()
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .bg(c.bad_soft)
+                    .text_color(c.bad)
+                    .child(ui::text(warning))
             }))
             .child(body)
+            .child(ui::selection_guard(&self.focus))
     }
 }

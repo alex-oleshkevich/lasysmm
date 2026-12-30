@@ -5,6 +5,7 @@ use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, Entity, FontWeight, Subscription, Window, div,
     prelude::*, px,
 };
+use gpui_base::ElementExt as _;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use lasysmm_core::model::{Chat, ChatKind, Client, Status};
 use lasysmm_core::planner::{Reply, Undo};
@@ -192,11 +193,11 @@ impl Workspace {
             .flex()
             .items_center()
             .justify_between()
-            .child(div().text_size(px(22.0)).font_weight(FontWeight::BOLD).child(format!(
+            .child(div().text_size(px(22.0)).font_weight(FontWeight::BOLD).child(ui::text(format!(
                 "{} – {}",
                 dates::day_month(first),
                 dates::day_month(last)
-            )))
+            ))))
             .child(
                 div()
                     .flex()
@@ -205,8 +206,9 @@ impl Workspace {
                     .child(step("after", "chevron-right", "Позже", 1, cx)),
             );
         let names = div().h(px(26.0)).flex().border_b_1().border_color(c.line).children(
-            dates::SHORT_DAYS
-                .map(|name| div().flex_1().pl(px(12.0)).text_size(px(13.0)).text_color(c.dim).child(name)),
+            dates::SHORT_DAYS.map(|name| {
+                div().flex_1().pl(px(12.0)).text_size(px(13.0)).text_color(c.dim).child(ui::text(name))
+            }),
         );
         let weeks = (0..2).map(|week| {
             div()
@@ -264,14 +266,17 @@ impl Workspace {
                 .map(|row| if is_on { row.bg(c.picked) } else { row.hover(|style| style.bg(c.hover)) })
         };
         let words = |name: String, below: String, is_bad: bool| {
-            div().min_w_0().child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(name)).child(
-                div()
-                    .truncate()
-                    .text_size(px(12.0))
-                    .line_height(px(15.0))
-                    .text_color(if is_bad { c.bad } else { c.dim })
-                    .child(below),
-            )
+            div()
+                .min_w_0()
+                .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(ui::text(name)))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .line_height(px(15.0))
+                        .text_color(if is_bad { c.bad } else { c.dim })
+                        .child(ui::text(below)),
+                )
         };
         let count = waiting(None).len();
         let all = row(0, self.schedule.only.is_none())
@@ -355,7 +360,7 @@ impl Workspace {
                         .cursor_pointer()
                         .hover(|style| style.bg(c.hover))
                         .child(ui::icon("plus", 18.0, c.ink))
-                        .child("Новый клиент")
+                        .child(ui::text("Новый клиент"))
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.go(Place::NewClient, window, cx);
                         })),
@@ -382,7 +387,7 @@ impl Workspace {
             .font_weight(FontWeight::SEMIBOLD)
             .when(date == today, |day| day.px(px(7.0)).rounded(px(6.0)).bg(c.picked))
             .when(date < today, |day| day.text_color(c.dim))
-            .child(date.day().to_string());
+            .child(ui::text(date.day().to_string()));
         let ask = (is_empty && holiday.is_some() && date >= today).then(|| {
             if self.schedule.asking == Some(date) {
                 let choices = self.clients.iter().map(|client| {
@@ -396,7 +401,9 @@ impl Workspace {
                 return div()
                     .flex()
                     .flex_col()
-                    .child(div().px(px(10.0)).text_size(px(12.0)).text_color(c.dim).child("Для кого?"))
+                    .child(
+                        div().px(px(10.0)).text_size(px(12.0)).text_color(c.dim).child(ui::text("Для кого?")),
+                    )
                     .children(choices)
                     .into_any_element();
             }
@@ -445,7 +452,7 @@ impl Workspace {
                     .gap(px(7.0))
                     .child(number)
                     .children(holiday.map(|name| {
-                        div().min_w_0().truncate().text_size(px(13.0)).text_color(c.dim).child(name)
+                        div().min_w_0().truncate().text_size(px(13.0)).text_color(c.dim).child(ui::text(name))
                     })),
             )
             .child(
@@ -462,6 +469,7 @@ impl Workspace {
                     .children(cards)
                     .children(ask),
             )
+            .contain_text_selection(("day-text", id))
             .into_any_element()
     }
 
@@ -493,10 +501,18 @@ impl Workspace {
             .hover(|style| style.border_color(if is_bad { c.bad } else { c.border }))
             .child(
                 div()
+                    .id("cover")
                     .h(px(58.0))
                     .w_full()
                     .bg(c.stage)
-                    .children(cover.map(|path| ui::photo(path).size_full().rounded_t(px(7.0)))),
+                    .children(cover.map(|path| ui::photo(path).size_full().rounded_t(px(7.0))))
+                    // Не вся карточка: протяжка по её тексту выделяет текст.
+                    .when(can_move, |cover| {
+                        cover.on_drag(Dragged { id, title: chat.title.clone() }, |dragged, _, _, cx| {
+                            let dragged = dragged.clone();
+                            cx.new(|_| dragged)
+                        })
+                    }),
             )
             .child(
                 div()
@@ -511,22 +527,24 @@ impl Workspace {
                             .items_center()
                             .gap_x(px(5.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(div().when(is_bad, |time| time.text_color(c.bad)).child(format!(
-                                "{:02}:{:02}",
-                                at.hour(),
-                                at.minute()
-                            )))
+                            .child(
+                                div().when(is_bad, |time| time.text_color(c.bad)).child(ui::text(format!(
+                                    "{:02}:{:02}",
+                                    at.hour(),
+                                    at.minute()
+                                ))),
+                            )
                             .children(client.map(|client| {
                                 div()
                                     .flex_1()
                                     .min_w(px(48.0))
                                     .truncate()
                                     .text_color(theme::client(client.color, cx))
-                                    .child(client.name.clone())
+                                    .child(ui::text(client.name.clone()))
                             }))
                             .children(mark),
                     )
-                    .child(div().truncate().child(chat.title.clone())),
+                    .child(div().truncate().child(ui::text(chat.title.clone()))),
             )
             .when_some(moved, |card, moved| {
                 let ring = div().absolute().inset_0().rounded(px(7.0)).border_2().border_color(c.ink);
@@ -537,12 +555,6 @@ impl Workspace {
                 ))
             })
             .on_click(cx.listener(move |view, _, window, cx| view.go(Place::Chat(id), window, cx)))
-            .when(can_move, |card| {
-                card.on_drag(Dragged { id, title: chat.title.clone() }, |dragged, _, _, cx| {
-                    let dragged = dragged.clone();
-                    cx.new(|_| dragged)
-                })
-            })
             .into_any_element()
     }
 
@@ -555,10 +567,10 @@ impl Workspace {
                     .items_center()
                     .gap(px(9.0))
                     .child(ui::spinner(16.0, cx))
-                    .child("Смотрю расписание"),
+                    .child(ui::text("Смотрю расписание")),
             )
         } else if let Some(notice) = &self.notice {
-            Some(div().text_color(c.bad).child(notice.clone()))
+            Some(div().text_color(c.bad).child(ui::text(notice.clone())))
         } else {
             self.schedule.reply.clone().map(|reply| {
                 let text = ui::markdown("planner-reply", reply.text);
