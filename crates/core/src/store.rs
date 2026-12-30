@@ -1024,10 +1024,7 @@ fn is_number(text: &str) -> bool {
 
 /// Человек мог положить своё и сюда: уходят только имена, которые даёт приложение.
 fn clear_draft(dir: &Path) {
-    if dir.extension().is_some_and(|ext| ext == "part") {
-        let _ = fs::remove_dir_all(dir);
-        return;
-    }
+    let is_part = dir.extension().is_some_and(|ext| ext == "part");
     let is_found = dir.ends_with(REFERENCES);
     let is_made = |name: &str| {
         if is_found {
@@ -1036,6 +1033,13 @@ fn clear_draft(dir: &Path) {
             return parts.is_some_and(|(set, n)| {
                 set.len() == 10 && is_number(set) && (1..=MAX_PICTURES).any(|own| n == own.to_string())
             });
+        }
+        // Сборка ролика убирает их сама, если не оборвалась.
+        let still = name.strip_prefix("tmp-").and_then(|name| name.strip_suffix(".png"));
+        let is_still =
+            still.is_some_and(|still| still.strip_prefix('s').unwrap_or(still).split('-').all(is_number));
+        if is_part && (is_still || name == "music.wav") {
+            return true;
         }
         let is_slide = (1..=MAX_SLIDES).any(|n| name == format!("{n}.jpg") || name == format!("s{n}.jpg"));
         let last = max_ms(Format::Reel) * THUMBS_PER_SECOND / 1000 + 2;
@@ -1655,6 +1659,8 @@ mod tests {
         fs::write(old.with_file_name("new-logo.jpg"), "x").unwrap();
         for (dir, name) in [
             ("ideas-1-1", "s1.jpg"),
+            ("new-1-1.part", "tmp-s0-1.png"),
+            ("new-1-1.part", "ретушь.psd"),
             ("references", "1798631228-1.jpg"),
             ("references", "2026.jpg"),
             ("references", "1798631228-11.jpg"),
@@ -1696,13 +1702,14 @@ mod tests {
                 && [
                     "v1-копия/1.jpg",
                     "new-logo.jpg",
+                    "new-1-1.part/ретушь.psd",
                     "references/2026.jpg",
                     "references/1798631228-11.jpg",
                     "references/video.mp4",
                 ]
                 .iter()
                 .all(|own| left.path().join(own).exists())
-                && ["ideas-1-1", "references/1798631228-1.jpg"]
+                && ["ideas-1-1", "new-1-1.part/tmp-s0-1.png", "references/1798631228-1.jpg"]
                     .iter()
                     .all(|made| !left.path().join(made).exists())
         }));
