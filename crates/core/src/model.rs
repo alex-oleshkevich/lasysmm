@@ -225,7 +225,8 @@ pub struct Asked {
     pub model: String,
     /// Отпечаток исходных снимков: под тем же именем может оказаться другой.
     pub sources: String,
-    pub is_agreed: bool,
+    /// Каким по счёту сообщением человек согласился: после следующего согласия уже нет.
+    pub agreed_at: Option<usize>,
 }
 
 impl Chat {

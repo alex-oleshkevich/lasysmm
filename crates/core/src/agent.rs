@@ -577,22 +577,20 @@ fn hear(chat: &mut Chat, message: &Message, shown: Option<&Asked>) -> bool {
     let is_aside = |message: &&Message| matches!(message, Message::Edited { .. } | Message::Version { .. });
     let is_last = chat.messages.iter().rfind(|message| !is_aside(message))
         == Some(&Message::Agent { text: asked.question.clone() });
-    asked.is_agreed = is_last
+    let is_agreed = is_last
         && shown == Some(&asked)
         && marks.is_empty()
         && files.is_empty()
         && texts::agrees_to_pay(text, &asked.question);
-    let is_refused = !asked.is_agreed;
+    asked.agreed_at = is_agreed.then(|| users(chat).count() + 1);
+    let is_refused = !is_agreed;
     chat.asked = (!is_refused).then_some(asked);
     is_refused
 }
 
-/// После «да» человек больше ничего не написал.
-fn is_yes_last(chat: &Chat, question: &str) -> bool {
-    users(chat).last().is_some_and(|message| {
-        matches!(message, Message::User { text, marks, files, .. }
-            if marks.is_empty() && files.is_empty() && texts::agrees_to_pay(text, question))
-    })
+/// После того самого «да» человек больше ничего не написал.
+fn is_agreed(chat: &Chat, asked: &Asked) -> bool {
+    asked.agreed_at == Some(users(chat).count())
 }
 
 fn push_steps(chat: &mut Chat, lines: Vec<Line>) {
@@ -839,8 +837,8 @@ impl Work {
 
         // На что человек согласился, заказывает само приложение: модель могла бы заказать другое.
         let mut agreed = self.store.edit_chat(self.chat_id, |chat| {
-            chat.asked = chat.asked.take().filter(|asked| asked.is_agreed);
-            chat.asked.clone().filter(|asked| is_yes_last(chat, &asked.question))
+            chat.asked = chat.asked.take().filter(|asked| is_agreed(chat, asked));
+            chat.asked.clone()
         })?;
 
         for _ in 0..MAX_STEPS {
@@ -1583,7 +1581,7 @@ impl Work {
         let made = order.await;
         if made.as_ref().is_err_and(LlmError::is_unsent) {
             let is_kept = self.store.edit_chat(self.chat_id, |chat| {
-                chat.asked = agreed.filter(|asked| is_yes_last(chat, &asked.question));
+                chat.asked = agreed.filter(|asked| is_agreed(chat, asked));
                 chat.asked.is_some()
             })?;
             if !is_kept {
@@ -1595,17 +1593,19 @@ impl Work {
     }
 
     fn take_consent(&self, asked: &Asked) -> Result<Option<Asked>> {
-        let agreed = Asked { is_agreed: true, ..asked.clone() };
         self.store.edit_chat(self.chat_id, |chat| {
-            let is_yes = is_yes_last(chat, &agreed.question);
-            chat.asked.take_if(|asked| is_yes && *asked == agreed)
+            let agreed = chat.asked.take_if(|kept| Asked { agreed_at: None, ..kept.clone() } == *asked);
+            agreed.filter(|agreed| is_agreed(chat, agreed))
         })
     }
 
     /// Пока сервис просит подождать, человек может передумать: тогда заказ больше не отправляем.
-    fn for_order(&self, llm: Llm, question: &'static str) -> Llm {
+    fn for_order(&self, llm: Llm) -> Result<Llm> {
         let (store, id) = (self.store.clone(), self.chat_id);
-        llm.wanted_while(move || store.chat(id).is_ok_and(|chat| is_yes_last(&chat, question)))
+        let agreed = store.chat(id)?.asked;
+        Ok(llm.wanted_while(move || {
+            agreed.as_ref().is_some_and(|agreed| store.chat(id).is_ok_and(|chat| is_agreed(&chat, agreed)))
+        }))
     }
 
     async fn save_picture(&self, asked: SavePicture) -> Result<Done, Failed> {
@@ -1803,7 +1803,7 @@ impl Work {
         let name = match ready {
             Some(name) => name,
             None => {
-                let llm = self.for_order(llm, texts::MUSIC_QUESTION);
+                let llm = self.for_order(llm)?;
                 let ask = order_of(call, &llm, texts::MUSIC_QUESTION, &[]);
                 let Some(sound) = self.paid(&ask, llm.music(&prompt)).await? else {
                     return Ok(Done::Ask(ask));
@@ -1965,18 +1965,21 @@ impl Work {
                 agreed.filter(|agreed| agreed.arguments == call.arguments).map(|agreed| agreed.sources)
             }
         };
+        let print = print.map(|sources| request_of(&sources, &asked.prompt));
+        let about = format!("{} {:?}", asked.prompt, asked.references);
         let ready =
-            self.made_before("картинка", |made| is_drawn(made, &head, print.as_deref(), &asked))?;
+            self.made_before("картинка", |made| is_drawn(made, &head, print.as_deref(), &about))?;
         if let Some(name) = ready {
             let seen = self.pictures(client_id, std::slice::from_ref(&name)).await?;
             let ready = Done::Look(format!("Уже готово, файл «{name}»."), seen);
             return Ok(Done::Reused("Взял готовую картинку", Box::new(ready)));
         }
         let references = references?;
-        let order = format!("{head}{}: {} {}", print_of(&references), asked.prompt, json!(asked.references));
+        let request = request_of(&print_of(&references), &asked.prompt);
+        let order = format!("{head}{request}: {about}");
         let question =
             if asked.kind == ImageKind::Edit { texts::EDIT_QUESTION } else { texts::IMAGE_QUESTION };
-        let llm = self.for_order(llm, question);
+        let llm = self.for_order(llm)?;
         let ask = order_of(call, &llm, question, &references);
         let Some(drawn) = self.paid(&ask, llm.image(&asked.prompt, &references, aspect)).await? else {
             return Ok(Done::Ask(ask));
@@ -2032,7 +2035,7 @@ impl Work {
                 )
                 .into());
             }
-            llm => self.for_order(llm?, texts::VIDEO_QUESTION),
+            llm => self.for_order(llm?)?,
         };
         let client_id = self.client_id()?;
         let image = asked.image.as_deref().unwrap_or("нет");
@@ -2103,7 +2106,7 @@ fn order_of(call: &Call, llm: &Llm, question: &str, sources: &[Vec<u8>]) -> Aske
         arguments: call.arguments.clone(),
         model: llm.name(),
         sources: print_of(sources),
-        is_agreed: false,
+        agreed_at: None,
     }
 }
 
@@ -2115,25 +2118,17 @@ fn find_made(made: &[String], kind: &str, is_same: impl Fn(&str) -> bool) -> Opt
     })
 }
 
-/// Готовую картинку узнаём по тому, что ушло сервису: формату, просьбе и самим исходникам.
+/// Просьба и снимки, как они ушли сервису: имена файлов он не видит.
+fn request_of(sources: &str, prompt: &str) -> String {
+    print_of(&[sources.into(), prompt.into()])
+}
+
 /// Исходник мог пропасть, тогда `print` нет, и остаются имена: за готовое второй раз не платят.
-fn is_drawn(made: &str, head: &str, print: Option<&str>, asked: &AskedImage) -> bool {
-    let (was, made) = match made.strip_prefix(head).and_then(|made| made.split_once(": ")) {
-        Some((was, made)) => (Some(was), made),
+fn is_drawn(made: &str, head: &str, print: Option<&str>, about: &str) -> bool {
+    match made.strip_prefix(head).and_then(|made| made.split_once(": ")) {
+        Some((was, made)) => print.map_or(made == about, |print| print == was),
         // Без формата и отпечатка картинки записывала прежняя версия приложения.
-        None => (None, made.strip_prefix(": ").unwrap_or_default()),
-    };
-    let names = made.strip_prefix(&asked.prompt).and_then(|names| names.strip_prefix(' '));
-    let Some(Ok(names)) = names.map(serde_json::from_str::<Vec<String>>) else { return false };
-    match was.zip(print) {
-        Some((was, print)) => was == print,
-        // «files/» модель то пишет, то теряет, а больше четырёх снимков не уходит.
-        None => {
-            let plain = |names: &[String]| -> Vec<String> {
-                names.iter().take(4).map(|name| name.trim_start_matches("files/").to_owned()).collect()
-            };
-            plain(&names) == plain(&asked.references)
-        }
+        None => made.strip_prefix(": ") == Some(about),
     }
 }
 
@@ -2770,25 +2765,23 @@ mod tests {
     #[test]
     fn a_ready_picture_is_taken_only_for_the_same_order() {
         let head = ", 4:5, ";
-        let made = ", 4:5, print: зима: красный шарф [\"files/а.jpg\"]";
-        let asked = |prompt: &str, name: &str| -> AskedImage {
-            let asked = json!({ "kind": "edit", "prompt": prompt, "references": [name], "name": "к" });
-            serde_json::from_value(asked).unwrap()
-        };
-        let same = asked("зима: красный шарф", "files/а.jpg");
-        assert!(is_drawn(made, head, Some("print"), &same));
-        assert!(!is_drawn(made, head, Some("другой"), &same));
-        assert!(!is_drawn(made, ", 9:16, ", Some("print"), &same));
+        let same = "зима: красный шарф [\"files/а.jpg\"]";
+        let made = &format!("{head}print: {same}");
+        assert!(is_drawn(made, head, Some("print"), same));
+        assert!(!is_drawn(made, head, Some("другой"), same));
+        assert!(!is_drawn(made, ", 9:16, ", Some("print"), same));
         // Сервис получает снимок, а не его имя.
-        assert!(is_drawn(made, head, Some("print"), &asked("зима: красный шарф", "а.jpg")));
+        let renamed = "зима: красный шарф [\"а.jpg\"]";
+        assert!(is_drawn(made, head, Some("print"), renamed));
+        assert_ne!(request_of("снимок", "красный"), request_of("снимок", "синий"));
         // Исходника уже нет: своя правка находится, похожая чужая — нет.
-        assert!(is_drawn(made, head, None, &asked("зима: красный шарф", "а.jpg")));
-        assert!(!is_drawn(made, head, None, &asked("зима: красный шарф", "б.jpg")));
-        assert!(!is_drawn(made, head, None, &asked("красный шарф", "files/а.jpg")));
-        assert!(is_drawn(": зима: красный шарф [\"files/а.jpg\"]", head, None, &same));
+        assert!(is_drawn(made, head, None, same));
+        assert!(!is_drawn(made, head, None, renamed));
+        assert!(!is_drawn(made, head, None, "красный шарф [\"files/а.jpg\"]"));
+        assert!(is_drawn(&format!(": {same}"), head, None, same));
         // Правили два разных снимка под одним именем: берём последнюю правку.
         let two = ["а", "б"].map(|name| format!("картинка «{name}»{made}"));
-        let found = find_made(&two, "картинка", |made| is_drawn(made, head, None, &same));
+        let found = find_made(&two, "картинка", |made| is_drawn(made, head, None, same));
         assert_eq!(found.as_deref(), Some("б"));
     }
 
@@ -2920,7 +2913,7 @@ mod tests {
             media::lock(&service).troubles = vec![(429, "{}".into())];
             media::lock(&service).is_held = true;
             let shown = agents.store.chat(chat).unwrap().asked;
-            for text in ["да", "нет, не надо"] {
+            for text in ["да", "нет, не надо", "ок"] {
                 let said = Message::User { text: text.into(), marks: vec![], version: None, files: vec![] };
                 agents.send(chat, said, shown.as_ref(), &settings).unwrap();
                 while media::lock(&service).orders.is_empty() {
@@ -2932,7 +2925,7 @@ mod tests {
             assert_eq!(media::lock(&service).orders.len(), 1, "{tool}");
             let messages = agents.store.chat(chat).unwrap().messages;
             let told = Message::Agent { text: texts::NOT_ORDERED.into() };
-            assert!(messages.iter().rev().take(4).any(|message| *message == told), "{tool}: {messages:?}");
+            assert!(messages.iter().rev().take(5).any(|message| *message == told), "{tool}: {messages:?}");
         }
 
         media::lock(&service).orders.clear();
