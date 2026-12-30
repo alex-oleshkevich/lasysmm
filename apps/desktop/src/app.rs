@@ -143,6 +143,12 @@ impl Workspace {
                 }
             }),
         ];
+        // Закрытое окно исчезает раньше, чем сработает on_app_quit.
+        let closing = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = closing.update(cx, |view, cx| view.keep_all(cx));
+            true
+        });
         let mut changes = hub(cx).store.watch();
         let watch = cx.spawn_in(window, async move |view, cx| {
             while changes.changed().await.is_ok() {
@@ -844,6 +850,10 @@ impl Workspace {
                     .border_color(c.line)
                     .text_size(px(13.0))
                     .text_color(c.ink)
+                    .on_close_window(cx.listener(|view, _, window, cx| {
+                        view.keep_all(cx);
+                        window.remove_window();
+                    }))
                     .child(div().min_w_0().flex().children(head).children(leave).children(settings)),
             )
             .child(
