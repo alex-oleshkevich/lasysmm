@@ -4,10 +4,11 @@ use std::time::{Duration, SystemTime};
 
 use gpui::{Animation, AnimationElement, AnimationExt, accesskit::Role};
 use gpui::{
-    App, Asset, Div, ElementId, FontWeight, Hsla, ImageCacheError, ImageSource, ImgResourceLoader, ObjectFit,
+    AnyElement, App, Asset, Div, ElementId, FontWeight, Hsla, ImageCacheError, ImageSource, ImgResourceLoader, ObjectFit,
     Pixels, RenderImage, SharedString, Stateful, Svg, TimedTransformation, Transformation, Window, div,
     ease_out_quint, img, prelude::*, px, svg,
 };
+use gpui_component::text::TextView;
 use lasysmm_core::model::Client;
 use lasysmm_core::store::Store;
 
@@ -223,6 +224,18 @@ pub fn file(path: PathBuf) -> ImageSource {
         let state = path.metadata().and_then(|info| Ok((info.modified()?, info.len()))).ok();
         window.use_asset::<Picture>(&(path.clone(), state), cx)
     })
+}
+
+/// Текст пишет модель: картинка из сети ушла бы запросом без спроса, а ссылка на файл запустила бы его.
+pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> TextView {
+    let is_web = |url: &str| {
+        let url = url.to_ascii_lowercase();
+        url.starts_with("https://") || url.starts_with("http://")
+    };
+    TextView::markdown(id, text)
+        .image_source(|_| ImageSource::from(PathBuf::new()))
+        .link(move |link, _| is_web(&link.url).then(|| link.clone()))
+        .selectable(true)
 }
 
 pub fn photo(path: PathBuf) -> gpui::Img {

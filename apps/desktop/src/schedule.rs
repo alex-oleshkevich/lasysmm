@@ -6,7 +6,6 @@ use gpui::{
     prelude::*, px,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
-use gpui_component::text::TextView;
 use lasysmm_core::model::{Chat, ChatKind, Client, Status};
 use lasysmm_core::planner::{Reply, Undo};
 use lasysmm_core::release::local;
@@ -551,7 +550,7 @@ impl Workspace {
             Some(div().text_color(c.bad).child(notice.clone()))
         } else {
             self.schedule.reply.clone().map(|reply| {
-                let text = TextView::markdown("planner-reply", reply.text).selectable(true);
+                let text = ui::markdown("planner-reply", reply.text);
                 div()
                     .flex()
                     .items_center()

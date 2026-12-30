@@ -2,7 +2,6 @@ use gpui::{
     AnyElement, Context, Entity, FontWeight, ImageSource, Subscription, Window, div, prelude::*, px, rems,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
-use gpui_component::text::TextView;
 use lasysmm_core::about;
 use lasysmm_core::model::Message;
 
@@ -117,13 +116,12 @@ impl Workspace {
                     .line_height(px(25.0)),
             ),
             None => column.child(
-                TextView::markdown(("about", id as u64), store.about(id))
+                ui::markdown(("about", id as u64), store.about(id))
                     .image_source(move |uri| match store.file(id, uri) {
                         Ok(path) => ui::file(path),
                         Err(_) => ImageSource::from(std::path::PathBuf::new()),
                     })
-                    .style(style())
-                    .selectable(true),
+                    .style(style()),
             ),
         };
         div()
