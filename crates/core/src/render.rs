@@ -42,6 +42,36 @@ static OPTIONS: LazyLock<usvg::Options<'static>> = LazyLock::new(|| {
 
 /// Собирает кадры в `dir`. Папка появляется целиком или не появляется совсем.
 pub fn build(scene: &Scene, dir: &Path, file: &dyn Fn(&str) -> Result<PathBuf>) -> Result<()> {
+    build_over(scene, dir, file, None)
+}
+
+/// Прежняя сборка: её неизменившиеся кадры берутся готовыми.
+pub struct Ready {
+    pub dir: PathBuf,
+    pub scene: Scene,
+    pub layers: Vec<Layer>,
+}
+
+impl Ready {
+    /// Переставленный кадр не перерисовывается: исходное фото могли заменить или убрать.
+    fn take(&self, slide: &Slide, format: Format, to: usize, part: &Path) -> Option<Vec<Layer>> {
+        let from =
+            self.scene.slides.iter().position(|old| old == slide).filter(|_| self.scene.format == format)?;
+        for size in ["", "s"] {
+            let name = |i: usize| format!("{size}{}.jpg", i + 1);
+            fs::copy(self.dir.join(name(from)), part.join(name(to))).ok()?;
+        }
+        let layers = self.layers.iter().filter(|layer| layer.slide as usize == from);
+        Some(layers.map(|layer| Layer { slide: to as u32, ..layer.clone() }).collect())
+    }
+}
+
+pub fn build_over(
+    scene: &Scene,
+    dir: &Path,
+    file: &dyn Fn(&str) -> Result<PathBuf>,
+    ready: Option<&Ready>,
+) -> Result<()> {
     if scene.slides.is_empty() {
         bail!("в сборке нет ни кадров slides, ни кусков clips");
     }
@@ -53,6 +83,10 @@ pub fn build(scene: &Scene, dir: &Path, file: &dyn Fn(&str) -> Result<PathBuf>) 
     fs::create_dir_all(&part)?;
     let mut layers = Vec::new();
     for (i, slide) in scene.slides.iter().enumerate() {
+        if let Some(found) = ready.and_then(|ready| ready.take(slide, scene.format, i, &part)) {
+            layers.extend(found);
+            continue;
+        }
         let (picture, found) = draw(slide, scene.format, i as u32, file)?;
         fs::write(part.join(format!("{}.jpg", i + 1)), jpeg(&picture, 92)?)?;
         // Полный кадр, сжатый видеокартой до миниатюры, рябит.

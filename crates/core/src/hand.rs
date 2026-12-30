@@ -6,15 +6,21 @@ use tokio::task::{JoinHandle, spawn_blocking};
 
 use crate::RUNTIME;
 use crate::model::{Mark, Message, Scene, Version};
+use crate::render::Ready;
 use crate::store::Store;
 use crate::{reel, render};
 
 /// Собирает файлы поста в `dir`: одна дорога и для агента, и для правки руками.
-pub(crate) async fn build(
+pub(crate) async fn build(store: Arc<Store>, client_id: i64, scene: Scene, dir: PathBuf) -> Result<Scene> {
+    build_over(store, client_id, scene, dir, None).await
+}
+
+async fn build_over(
     store: Arc<Store>,
     client_id: i64,
     mut scene: Scene,
     dir: PathBuf,
+    ready: Option<Ready>,
 ) -> Result<Scene> {
     scene.part_ids();
     if let Some(problem) = scene.misfit() {
@@ -24,15 +30,26 @@ pub(crate) async fn build(
         return reel::build(scene, dir, move |name| store.file(client_id, name)).await;
     }
     spawn_blocking(move || {
-        render::build(&scene, &dir, &|name| store.file(client_id, name))?;
+        render::build_over(&scene, &dir, &|name| store.file(client_id, name), ready.as_ref())?;
         Ok(scene)
     })
     .await?
 }
 
-/// То же для окна: у него своего tokio нет.
-pub fn assemble(store: Arc<Store>, client_id: i64, scene: Scene, dir: PathBuf) -> JoinHandle<Result<Scene>> {
-    RUNTIME.spawn(build(store, client_id, scene, dir))
+/// То же для окна: у него своего tokio нет. Кадры, не менявшиеся с версии `from`, берутся из неё.
+pub fn assemble(
+    store: Arc<Store>,
+    client_id: i64,
+    (chat_id, from): (i64, u32),
+    scene: Scene,
+    dir: PathBuf,
+) -> JoinHandle<Result<Scene>> {
+    let ready = store.version(chat_id, from).ok().map(|mut version| {
+        version.scene.part_ids();
+        let (dir, layers) = (store.version_dir(chat_id, from), store.layers(chat_id, from));
+        Ready { dir, scene: version.scene, layers }
+    });
+    RUNTIME.spawn(build_over(store, client_id, scene, dir, ready))
 }
 
 /// Кладёт собранную правку поверх версии `from`; отдаёт номер получившейся и метки убранных кадров.
@@ -126,6 +143,24 @@ mod tests {
 
     use super::*;
     use crate::model::{ChatKind, Slide};
+
+    #[test]
+    fn moved_slides_keep_their_pictures() {
+        let root = std::env::temp_dir().join(format!("lasysmm-ready-{}", std::process::id()));
+        let (old, new) = (root.join("old"), root.join("new"));
+        fs::create_dir_all(&old).unwrap();
+        for name in ["1.jpg", "s1.jpg", "2.jpg", "s2.jpg"] {
+            fs::write(old.join(name), name).unwrap();
+        }
+        // Исходного фото уже нет: переставленный кадр берётся из прежней сборки.
+        let slide = |name: &str| Slide { image: Some(name.into()), ..Slide::default() };
+        let scene = Scene { slides: vec![slide("a"), slide("b")], ..Scene::default() };
+        let ready = Ready { dir: old, scene: scene.clone(), layers: Vec::new() };
+        let swapped = Scene { slides: vec![slide("b"), slide("a")], ..scene };
+        render::build_over(&swapped, &new, &|_| bail!("нет файла"), Some(&ready)).unwrap();
+        assert_eq!(fs::read_to_string(new.join("1.jpg")).unwrap(), "2.jpg");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn marks_follow_their_slides() {

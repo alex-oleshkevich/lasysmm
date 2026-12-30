@@ -251,6 +251,7 @@ impl Workspace {
     fn change(&mut self, edit: impl FnOnce(&mut Slide), cx: &mut Context<Self>) {
         let at = self.slide;
         self.change_scene(
+            false,
             |scene| {
                 if let Some(slide) = scene.slides.get_mut(at) {
                     edit(slide);
@@ -260,7 +261,13 @@ impl Workspace {
         );
     }
 
-    fn change_scene(&mut self, edit: impl FnOnce(&mut Scene), cx: &mut Context<Self>) -> bool {
+    /// `is_moved`: кадры поменялись местами. Две копии выглядят так же, а их метки едут.
+    fn change_scene(
+        &mut self,
+        is_moved: bool,
+        edit: impl FnOnce(&mut Scene),
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.can_hand() {
             return false;
         }
@@ -268,7 +275,7 @@ impl Workspace {
         let of = (chat.id, chat.version.unwrap_or(1));
         let mut after = before.clone();
         edit(&mut after);
-        if after == before {
+        if after == before && !is_moved {
             return false;
         }
         if self.hand.of != Some(of) {
@@ -293,11 +300,12 @@ impl Workspace {
         // Под тем же номером окажется другой кадр.
         self.saved = None;
         let count = self.hand_scene().map_or(0, |scene| scene.slides.len());
-        if !self.settle_hand(cx) || !self.change_scene(|scene| edit(&mut scene.slides), cx) {
+        let shift = Shift { moves: (0..count).map(to).collect(), restore: Vec::new() };
+        let is_moved = shift.moves.iter().enumerate().any(|(i, to)| *to != Some(i));
+        if !self.settle_hand(cx) || !self.change_scene(is_moved, |scene| edit(&mut scene.slides), cx) {
             return;
         }
         let Some(id) = self.chat().map(|chat| chat.id) else { return };
-        let shift = Shift { moves: (0..count).map(to).collect(), restore: Vec::new() };
         if let Some(working) = self.hand.working.get_mut(&id) {
             if let Some(step) = self.hand.past.last_mut() {
                 step.shift = Some(shift.back(working.scene.slides.len()));
@@ -307,11 +315,15 @@ impl Workspace {
     }
 
     pub fn duplicate_slide(&mut self, i: usize, cx: &mut Context<Self>) {
+        let count = self.hand_scene().map_or(0, |scene| scene.slides.len());
+        if i >= count || count >= MAX_SLIDES {
+            return;
+        }
         self.reshape(
             i + 1,
             |j| Some(j + usize::from(j > i)),
             |slides| {
-                if let Some(slide) = slides.get(i).cloned().filter(|_| slides.len() < MAX_SLIDES) {
+                if let Some(slide) = slides.get(i).cloned() {
                     slides.insert(i + 1, slide);
                 }
             },
@@ -322,13 +334,14 @@ impl Workspace {
     /// В карусели остаётся не меньше двух кадров: меньше Инстаграм не примет.
     pub fn remove_slide(&mut self, i: usize, cx: &mut Context<Self>) {
         let count = self.hand_scene().map_or(0, |scene| scene.slides.len());
+        if i >= count || count <= 2 {
+            return;
+        }
         self.reshape(
-            i.min(count.saturating_sub(2)),
+            i.min(count - 2),
             |j| (j != i).then(|| j - usize::from(j > i)),
             |slides| {
-                if i < slides.len() && slides.len() > 2 {
-                    slides.remove(i);
-                }
+                slides.remove(i);
             },
             cx,
         );
@@ -490,7 +503,7 @@ impl Workspace {
             cx.background_executor().timer(Duration::from_millis(150)).await;
             let work = view.update(cx, |view, _| {
                 let latest = view.hand.working.get(&id).filter(|working| working.turn == turn)?;
-                Some(hand::assemble(store.clone(), client, latest.scene.clone(), dir.clone()))
+                Some(hand::assemble(store.clone(), client, (id, from), latest.scene.clone(), dir.clone()))
             });
             let Ok(Some(work)) = work else { return };
             let built = work.await;
@@ -949,6 +962,8 @@ impl Workspace {
     /// Esc: сначала закрывается самое верхнее.
     pub fn hand_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let hand = &mut self.hand;
+        // Выбор в ленте снимается вместе со всем: после Esc клавиша Del кадр не убирает.
+        hand.is_strip = false;
         let is_closed = std::mem::take(&mut hand.is_picking_font)
             || hand.picker.take().is_some()
             || hand.writing.take().is_some()
