@@ -290,6 +290,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.save_field(cx);
+        // Под тем же номером окажется другой кадр.
+        self.saved = None;
         let count = self.hand_scene().map_or(0, |scene| scene.slides.len());
         if !self.settle_hand(cx) || !self.change_scene(|scene| edit(&mut scene.slides), cx) {
             return;
@@ -327,6 +329,25 @@ impl Workspace {
                 if i < slides.len() && slides.len() > 2 {
                     slides.remove(i);
                 }
+            },
+            cx,
+        );
+    }
+
+    pub fn move_slide(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let count = self.hand_scene().map_or(0, |scene| scene.slides.len());
+        if from == to || from >= count || to >= count {
+            return;
+        }
+        let mut order: Vec<usize> = (0..count).collect();
+        let moved = order.remove(from);
+        order.insert(to, moved);
+        self.reshape(
+            to,
+            |j| order.iter().position(|old| *old == j),
+            |slides| {
+                let slide = slides.remove(from);
+                slides.insert(to, slide);
             },
             cx,
         );
@@ -483,6 +504,10 @@ impl Workspace {
                 };
                 view.is_closing = false;
                 view.close_warning = None;
+                // Открытая метка помнит номер в списке, а он сейчас сдвинется.
+                if shift.is_some() && view.chat().is_some_and(|chat| chat.id == id) {
+                    view.save_field(cx);
+                }
                 let done = built
                     .map_err(anyhow::Error::from)
                     .and_then(|scene| scene)
@@ -534,6 +559,12 @@ impl Workspace {
     fn step_history(&mut self, is_back: bool, cx: &mut Context<Self>) {
         if !self.can_undo() {
             return;
+        }
+        // Набранное и кадрирование сначала ложатся на кадр: отмена не должна их потерять.
+        self.save_field(cx);
+        self.finish_writing(cx);
+        if self.hand.crop.is_some() {
+            self.finish_crop(cx);
         }
         let Some(now) = self.hand_scene() else { return };
         let hand = &mut self.hand;

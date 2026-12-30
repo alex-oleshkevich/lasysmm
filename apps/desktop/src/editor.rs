@@ -8,7 +8,6 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::window_paddings;
-use lasysmm_core::agent::reorder;
 use lasysmm_core::model::{Format, Layer, Mark, Scene, Status};
 use lasysmm_core::render::MAX_SLIDES;
 
@@ -494,21 +493,6 @@ impl Workspace {
                 .with_priority(1)
                 .into_any_element(),
         )
-    }
-
-    fn move_slide(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
-        if !self.settle_hand(cx) {
-            return;
-        }
-        self.save_field(cx);
-        // После перестановки под тем же номером другой кадр.
-        self.saved = None;
-        let Some(id) = self.chat().map(|chat| chat.id) else { return };
-        match reorder(&hub(cx).store, id, from, to) {
-            Ok(()) => self.slide = to,
-            Err(error) => self.notice = Some(format!("Порядок не поменялся: {error}")),
-        }
-        cx.notify();
     }
 
     /// Метка с кадра видна только там, где её поставили.
