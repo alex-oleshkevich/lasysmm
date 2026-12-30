@@ -600,12 +600,12 @@ impl Workspace {
 
     pub fn show_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = tab;
+        self.notice = None;
         if self.page() != self.page {
             self.save_field(cx);
             self.turn(0.0, cx);
         }
         self.menu = None;
-        self.notice = None;
         let input = if tab == Tab::Work { &self.composer } else { &self.schedule.input };
         input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
