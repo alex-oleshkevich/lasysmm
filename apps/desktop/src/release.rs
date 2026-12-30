@@ -787,43 +787,46 @@ impl Workspace {
         }
     }
 
-    /// Правый низ редактора: запланировать, заменить или ссылка на вышедший пост.
-    pub fn release_corner(&self, is_story: bool, cx: &mut Context<Self>) -> Option<Div> {
+    /// Правый низ редактора: скачать, запланировать или заменить.
+    pub fn release_corner(&self, cx: &mut Context<Self>) -> Option<Div> {
         let chat = self.chat()?;
         let c = colors(cx);
+        let n = chat.version?;
+        let scene = &self.versions.iter().find(|version| version.n == n)?.scene;
+        let label = match scene.files().len() {
+            _ if scene.is_video() => "Скачать видео".to_string(),
+            1 => "Скачать картинку".to_string(),
+            count => format!("Скачать все кадры: {count}"),
+        };
+        let icon = if self.copied == Some("download") { "check" } else { "download" };
+        let download = ui::square_button("download", icon, label, cx)
+            .on_click(cx.listener(move |view, _, _, cx| view.save_files(n, None, cx)));
+        let corner = div().absolute().right(px(20.0)).flex().items_center().gap(px(8.0));
+        // Пока пост правят, расписание ждёт, а скачать показанную версию можно.
         if chat.busy || !chat.draft.marks.is_empty() || self.field.is_some() {
-            return None;
+            return Some(corner.child(download));
         }
-        let corner =
-            div().absolute().right(px(20.0)).flex().items_center().gap(px(14.0)).when(is_story, |corner| {
-                corner.child(
-                    ui::outlined("save-file", "Сохранить файл", cx)
-                        .on_click(cx.listener(|view, _, _, cx| view.save_files(cx))),
-                )
-            });
         let has_card = chat.messages.contains(&Message::Release);
-        match (chat.status, &chat.kit) {
-            (Status::Scheduled, Some(kit)) if Some(kit.version) != chat.version => Some(
-                corner
-                    .child(div().text_color(c.dim).child(format!("В расписании версия {}", kit.version)))
-                    .child(
-                        ui::primary("replace", "Заменить в расписании", cx)
-                            .on_click(cx.listener(|view, _, _, cx| view.approve(cx))),
-                    ),
-            ),
-            (Status::Draft, _) if !has_card => Some(
-                corner.child(
-                    ui::primary("schedule", "Запланировать", cx)
-                        .on_click(cx.listener(|view, _, _, cx| view.open_release(cx))),
+        Some(match (chat.status, &chat.kit) {
+            (Status::Scheduled, Some(kit)) if kit.version != n => corner
+                .child(
+                    div().mr(px(6.0)).text_color(c.dim).child(format!("В расписании версия {}", kit.version)),
+                )
+                .child(download)
+                .child(
+                    ui::primary("replace", "Заменить в расписании", cx)
+                        .on_click(cx.listener(|view, _, _, cx| view.approve(cx))),
                 ),
+            (Status::Draft, _) if !has_card => corner.child(download).child(
+                ui::primary("schedule", "Запланировать", cx)
+                    .on_click(cx.listener(|view, _, _, cx| view.open_release(cx))),
             ),
-            _ if is_story => Some(corner),
-            _ => None,
-        }
+            _ => corner.child(download),
+        })
     }
 
-    /// У карусели спрашиваем имя первого кадра, остальные ложатся рядом по номерам.
-    fn save_files(&mut self, cx: &mut Context<Self>) {
+    /// Из плашки «Пора выложить» уходит версия из расписания, а не та, что на экране.
+    fn save_due(&mut self, cx: &mut Context<Self>) {
         let Some(chat) = self.chat() else { return };
         let n = chat.kit.as_ref().map(|kit| kit.version).or(chat.version).unwrap_or(1);
         let Some(version) = self.versions.iter().find(|version| version.n == n) else { return };
@@ -832,12 +835,30 @@ impl Workspace {
             cx.notify();
             return;
         }
+        self.save_files(n, None, cx);
+    }
+
+    /// Весь пост или один кадр. У карусели спрашиваем имя первого кадра, остальные ложатся рядом по номерам.
+    pub fn save_files(&mut self, n: u32, slide: Option<usize>, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat() else { return };
+        let Some(version) = self.versions.iter().find(|version| version.n == n) else { return };
         let scene = version.scene.clone();
         let (id, client) = (chat.id, chat.client_id);
-        let names = scene.files();
+        let mut names = scene.files();
         let ext = if scene.is_video() { "mp4" } else { "jpg" };
-        let number = if names.len() > 1 { " 1" } else { "" };
+        let number = match slide {
+            Some(i) => format!(" {}", i + 1),
+            None if names.len() > 1 => " 1".to_string(),
+            None => String::new(),
+        };
+        if let Some(i) = slide {
+            let Some(one) = names.get(i).cloned() else { return };
+            names = vec![one];
+        }
         let name = format!("{}{number}.{ext}", chat.title.replace(['/', '\\'], "-"));
+        // Прошлая неудача к этой попытке не относится.
+        self.notice = None;
+        cx.notify();
         let home = std::env::home_dir().unwrap_or_default();
         let asked = cx.prompt_for_new_path(&home, Some(&name));
         cx.spawn(async move |view, cx| {
@@ -849,13 +870,32 @@ impl Workspace {
                     let _ = store.relink(client);
                     let dir = store.version_dir(id, n);
                     let files: Vec<_> = names.iter().map(|name| dir.join(name)).collect();
-                    if let Err(error) = copy_as(&files, &path) {
-                        view.notice = Some(format!("Файл не сохранился: {error}"));
-                        cx.notify();
+                    match copy_as(&files, &path) {
+                        Ok(()) => view.show_saved(cx),
+                        Err(error) => {
+                            view.notice = Some(format!("Файл не сохранился: {error}"));
+                            cx.notify();
+                        }
                     }
                 }
                 Ok(Err(error)) => view.no_dialog(&error, cx),
                 _ => {}
+            });
+        })
+        .detach();
+    }
+
+    /// Значок «Скачать» ненадолго сменяется галочкой.
+    fn show_saved(&mut self, cx: &mut Context<Self>) {
+        self.copied = Some("download");
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = view.update(cx, |view: &mut Self, cx| {
+                if view.copied == Some("download") {
+                    view.copied = None;
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -897,8 +937,8 @@ impl Workspace {
         let is_same = is_same(chat, &kit, &self.versions);
         bar.when(is_same, |bar| {
             bar.child(
-                ui::outlined("due-file", "Сохранить файл", cx)
-                    .on_click(cx.listener(|view, _, _, cx| view.save_files(cx))),
+                ui::outlined("due-file", "Скачать", cx)
+                    .on_click(cx.listener(|view, _, _, cx| view.save_due(cx))),
             )
         })
         .when(is_same && !kit.caption.is_empty(), |bar| {

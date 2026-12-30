@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, ElementId, Entity, FontWeight, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, Stateful, Subscription, Window, canvas, deferred,
-    div, prelude::*, px,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, Stateful, Subscription, Window, anchored, canvas,
+    deferred, div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::window_paddings;
@@ -53,7 +53,7 @@ impl Workspace {
         let is_replacing = self.chat().is_some_and(|chat| {
             chat.status == Status::Scheduled && chat.kit.as_ref().map(|kit| kit.version) != chat.version
         });
-        let beside = if is_replacing { 390.0 } else { 175.0 };
+        let beside = if is_replacing { 432.0 } else { 217.0 };
         let is_crowded = scene.slides.len() as f32 * 86.0 / 2.0 + beside > room_w / 2.0;
 
         // Панель под кадром и низ, на котором стоят кнопки.
@@ -101,10 +101,8 @@ impl Workspace {
             }))
             .children(self.timeline(room_w, cx).filter(|_| scene.is_video()))
             .child(self.versions_menu(cx).bottom(px(bottom)))
-            .children(
-                self.release_corner(scene.format == Format::Story, cx)
-                    .map(|corner| corner.bottom(px(bottom))),
-            )
+            .children(self.release_corner(cx).map(|corner| corner.bottom(px(bottom))))
+            .children(self.slide_menu(cx))
             .into_any_element()
     }
 
@@ -342,6 +340,13 @@ impl Workspace {
                     view.slide = i;
                     cx.notify();
                 }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                        view.menu = Some(Menu::Slide(i, event.position));
+                        cx.notify();
+                    }),
+                )
                 .when(!is_busy, |slide| {
                     slide
                         .on_drag(DraggedSlide { from: i, picture }, |dragged, _, _, cx| {
@@ -364,6 +369,28 @@ impl Workspace {
                 .items_center()
                 .when(is_crowded, |strip| strip.px(px(20.0)))
                 .child(div().flex_none().mx_auto().flex().gap(px(6.0)).children(slides)),
+        )
+    }
+
+    /// Меню кадра на ленте, открывается правым кликом.
+    fn slide_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Some(Menu::Slide(i, at)) = self.menu else { return None };
+        let n = self.chat()?.version?;
+        let item = ui::menu_item("save-slide", "Скачать кадр", cx).child("Скачать кадр").on_click(
+            cx.listener(move |view, _, _, cx| {
+                view.menu = None;
+                view.save_files(n, Some(i), cx);
+                cx.notify();
+            }),
+        );
+        let menu = ui::menu(cx).child(item).on_mouse_down_out(cx.listener(|view, _, _, cx| {
+            view.menu = None;
+            cx.notify();
+        }));
+        Some(
+            deferred(anchored().position(at).snap_to_window().child(menu))
+                .with_priority(1)
+                .into_any_element(),
         )
     }
 

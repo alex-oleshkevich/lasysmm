@@ -69,6 +69,8 @@ pub enum Doomed {
 pub enum Menu {
     Clients,
     Versions,
+    /// Меню кадра карусели в том месте, где кликнули.
+    Slide(usize, gpui::Point<gpui::Pixels>),
     Day,
     Time,
 }
