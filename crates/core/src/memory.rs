@@ -23,7 +23,6 @@ pub const SECTION: &str = "Память";
 
 /// Больше этого своих записей память не копит: рефлектор сжимает их до половины.
 const BUDGET: usize = 3500;
-const TARGET: usize = 1800;
 const MONTH: i64 = 30 * 24 * 3600;
 const WEEK: i64 = 7 * 24 * 3600;
 const MAX_LINE: usize = 200;
