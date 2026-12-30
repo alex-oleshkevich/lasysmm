@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
-use crate::model::{Chat, ChatKind, Client, Draft, Fix, Layer, Message, Status, Version};
+use crate::model::{Chat, ChatKind, Client, Draft, Fix, Layer, Message, Scene, Status, Version};
 use crate::release::new_id;
 
 const NEW: &str = "new-";
@@ -386,13 +386,17 @@ impl Store {
         let client_id = self.chat(id)?.client_id;
         if self.client_dir(client_id).is_dir() {
             self.relink(client_id)?;
-            // На старом месте рядом с версией могут лежать файлы человека, а оно удаляется целиком.
-            self.move_versions(id).context("версии не переехали в posts, поэтому чат остаётся")?;
         }
         let (own, post, versions) = (self.chat_dir(id), self.post_dir(id), self.versions(id)?);
         let chat = self.chat(id)?;
+        let olds: Vec<_> = versions.iter().map(|version| self.old_place(&chat, version)).collect();
         self.delete(std::slice::from_ref(&chat), None)?;
-        let _ = fs::remove_dir_all(own);
+        for (old, version) in olds.iter().zip(&versions) {
+            if let Some(old) = old {
+                remove_made(old, version);
+            }
+        }
+        clear_own(&own);
         let Some(post) = post else { return Ok(()) };
         for version in versions {
             let dir = post.join(format!("v{}", version.n));
@@ -832,9 +836,12 @@ impl Store {
         for mut version in self.versions(chat_id)? {
             let Some(old) = self.old_place(&chat, &version) else { continue };
             let post = self.claim_post_dir(chat_id)?;
-            version.files = old_build(&version, &old);
-            sign(&self.chat(chat_id)?.post_key, &mut version, &old)?;
-            self.save_version(chat_id, &version)?;
+            // Переезд, прерванный после подписи, доводится с тем же ключом.
+            if version.key.is_empty() {
+                version.files = old_build(&version, &old);
+                sign(&self.chat(chat_id)?.post_key, &mut version, &old)?;
+                self.save_version(chat_id, &version)?;
+            }
             fs::rename(old, post.join(format!("v{}", version.n)))?;
         }
         Ok(())
@@ -1019,17 +1026,29 @@ fn version_mark(post_key: &str, version: &Version) -> String {
 
 /// Раньше список сборки не вели, а рядом с ней могли лежать файлы человека.
 fn old_build(version: &Version, dir: &Path) -> Vec<String> {
-    let scene = &version.scene;
-    let mut files = scene.files();
-    files.push("layers.json".into());
-    if scene.is_video() {
-        files.push("cover.jpg".into());
-        files.extend(scene.music.is_some().then(|| "wave.json".into()));
-        files.extend((1..).map(|i| format!("t{i:03}.jpg")).take_while(|name| dir.join(name).is_file()));
-    } else {
-        files.extend((1..=scene.slides.len()).map(|i| format!("s{i}.jpg")));
+    let count = version.scene.slides.len();
+    let slides = (1..=count).flat_map(|i| [format!("{i}.jpg"), format!("s{i}.jpg")]);
+    let frames = (1..).map(|i| format!("t{i:03}.jpg")).take_while(|name| dir.join(name).is_file());
+    let rest = ["layers.json", "video.mp4", "cover.jpg", "wave.json"].map(String::from);
+    slides.chain(frames).chain(rest).filter(|name| can_make(&version.scene, name)).collect()
+}
+
+/// Список файлов приходит и из присланной папки: лишнее имя в нём не повод удалить файл человека.
+fn can_make(scene: &Scene, name: &str) -> bool {
+    let number = |prefix: &str| -> Option<usize> {
+        let digits = name.strip_prefix(prefix)?.strip_suffix(".jpg")?;
+        digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse().ok())?
+    };
+    match name {
+        "layers.json" => true,
+        "video.mp4" | "cover.jpg" => scene.is_video(),
+        "wave.json" => scene.is_video() && scene.music.is_some(),
+        _ if scene.is_video() => number("t").is_some_and(|n| name == format!("t{n:03}.jpg")),
+        _ => ["", "s"].into_iter().any(|prefix| {
+            number(prefix)
+                .is_some_and(|n| (1..=scene.slides.len()).contains(&n) && name == format!("{prefix}{n}.jpg"))
+        }),
     }
-    files
 }
 
 fn sign(post_key: &str, version: &mut Version, build: &Path) -> Result<()> {
@@ -1041,20 +1060,36 @@ fn sign(post_key: &str, version: &mut Version, build: &Path) -> Result<()> {
 /// На место версии могли положить свою папку, версию другого поста или ссылку.
 fn is_version(dir: &Path, post_key: &str, version: &Version) -> bool {
     // Архив без скрытых файлов, распакованный поверх, меняет сборку, а прежняя метка остаётся.
-    let is_same = || match read_json::<Version>(&dir.join(VERSION)) {
-        Ok(saved) => saved.is_none_or(|saved| saved.key == version.key),
-        Err(_) => false,
+    let is_same = || {
+        let saved = read_json::<Version>(&dir.join(VERSION)).ok().flatten();
+        saved.is_some_and(|saved| saved.key == version.key)
     };
     is_real_dir(dir) && key_of(dir).is_some_and(|mark| mark == version_mark(post_key, version)) && is_same()
 }
 
 /// Из папки версии уходят только файлы её сборки, а сама она, если больше в ней ничего нет.
 fn remove_made(dir: &Path, version: &Version) {
-    let files = version.files.iter().map(String::as_str).filter(|name| is_name(name));
+    let made = if version.key.is_empty() { old_build(version, dir) } else { version.files.clone() };
+    let files = made.iter().map(String::as_str).filter(|name| can_make(&version.scene, name));
     for name in files.chain([VERSION, OWN]) {
         let _ = fs::remove_file(dir.join(name));
     }
     let _ = fs::remove_dir(dir);
+}
+
+/// На старом месте могла остаться версия, которую не удалось прочитать, или файлы человека рядом с ней.
+fn clear_own(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let n = name.to_str().and_then(|name| name.strip_prefix('v')?.parse::<u32>().ok());
+        if n.is_none() {
+            let _ = fs::remove_dir_all(entry.path()).or_else(|_| fs::remove_file(entry.path()));
+        }
+    }
+    // Номер чата достанется следующему, поэтому оставшееся убираем с его места.
+    if fs::remove_dir(dir).is_err() && dir.is_dir() {
+        let _ = fs::rename(dir, dir.with_file_name(format!("left-{}", new_id(0))));
+    }
 }
 
 fn clean_name(name: &str) -> String {
@@ -1160,7 +1195,6 @@ fn list<T: DeserializeOwned>(
 mod tests {
     use super::*;
     use crate::model::Mark;
-    use crate::model::Scene;
 
     #[test]
     fn model_cannot_name_a_file_outside_the_client_folder() {
@@ -1553,7 +1587,14 @@ mod tests {
         assert!(aside.join("Другой/v1/1.jpg").exists());
         fs::remove_file(&posts).unwrap();
         fs::rename(&aside, &posts).unwrap();
+        let mut version = store.version(chats[0], 1).unwrap();
+        version.files.push("2026.jpg".into());
+        store.save_version(chats[0], &version).unwrap();
         store.delete_chat(chats[0]).unwrap();
+        let chats_dir = old.parent().unwrap().with_file_name("");
+        let left =
+            fs::read_dir(chats_dir).unwrap().flatten().find(|entry| entry.path().join("v1/1.jpg").exists());
+        assert!(left.is_some_and(|left| left.path() != old.parent().unwrap()));
         assert!(away.join("v1/1.jpg").exists() && away.join("chat.json").exists());
         assert!(
             ["v1/2026.jpg", "v1/t014.jpg", "v1/эскиз.jpg", "v1/cover.jpg", "v2"]
