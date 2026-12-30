@@ -2,6 +2,7 @@ mod about;
 mod app;
 mod assets;
 mod chat;
+mod client_settings;
 mod editor;
 mod hand;
 mod hub;
