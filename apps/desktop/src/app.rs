@@ -20,6 +20,7 @@ use lasysmm_core::{media, render, search};
 use crate::about::AboutEdit;
 use crate::editor::Field;
 use crate::hub::{Hub, edit_settings, hub};
+use crate::library::Library;
 use crate::player::PlayerView;
 use crate::release::{Login, ReleaseForm};
 use crate::schedule::Schedule;
@@ -50,6 +51,7 @@ pub enum Place {
     New,
     NewClient,
     About,
+    Library,
     Chat(i64),
 }
 
@@ -140,6 +142,7 @@ pub struct Workspace {
     pub page: Page,
     turns: usize,
     pub shift: f32,
+    pub library: Library,
     pub focus: FocusHandle,
     welcome: Option<Entity<SettingsView>>,
     said: usize,
@@ -268,6 +271,7 @@ impl Workspace {
             page: Page::List,
             turns: 0,
             shift: 0.0,
+            library: Library::new(window, cx),
             focus: cx.focus_handle(),
             welcome: None,
             said: 0,
@@ -308,6 +312,9 @@ impl Workspace {
             Place::Chat(id) => hub.store.versions(id).unwrap_or_default(),
             _ => Vec::new(),
         };
+        if self.place == Place::Library {
+            self.refresh_library(cx);
+        }
         self.refresh_stage(window, cx);
         self.refresh_release(window, cx);
         let (messages, lines) = self.lines(cx);
@@ -389,8 +396,10 @@ impl Workspace {
         edit: impl FnOnce(&mut Draft),
     ) {
         match place {
-            Place::New | Place::NewClient | Place::About if fresh == 0 => edit(&mut self.fresh),
-            Place::New | Place::NewClient | Place::About => {
+            Place::New | Place::NewClient | Place::About | Place::Library if fresh == 0 => {
+                edit(&mut self.fresh)
+            }
+            Place::New | Place::NewClient | Place::About | Place::Library => {
                 let saved = hub(cx).store.edit_client(fresh, |client| {
                     edit(&mut client.draft);
                     Client { id: fresh, ..client.clone() }
@@ -524,7 +533,7 @@ impl Workspace {
         let sent = (|| -> anyhow::Result<i64> {
             let id = match (self.place, &self.client) {
                 (Place::Chat(id), _) => id,
-                (Place::New | Place::About, Some(client)) => {
+                (Place::New | Place::About | Place::Library, Some(client)) => {
                     hub.store.add_chat(client.id, ChatKind::Post, "")?
                 }
                 _ => {
@@ -833,6 +842,10 @@ impl Workspace {
                 }
                 if fresh == 0 && attempt != view.attempt {
                     return;
+                }
+                if place == Place::Library {
+                    view.refresh_library(cx);
+                    return cx.notify();
                 }
                 view.edit_draft_of(place, fresh, cx, |draft| draft.files.extend(names));
             });
@@ -1164,6 +1177,7 @@ impl Workspace {
         let main = match self.place {
             Place::New | Place::NewClient => self.new_chat(cx),
             Place::About => self.about_page(cx),
+            Place::Library => self.library_page(window, cx),
             Place::Chat(_) => self.wide_chat(cx),
         };
         row.child(self.steady("side", c.side, side))

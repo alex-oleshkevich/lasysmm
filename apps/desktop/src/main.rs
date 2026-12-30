@@ -4,6 +4,7 @@ mod assets;
 mod chat;
 mod editor;
 mod hub;
+mod library;
 mod motion;
 mod player;
 mod release;

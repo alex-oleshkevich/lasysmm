@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -22,7 +22,7 @@ use crate::model::{
 use crate::release::Server;
 use crate::settings::{ImageKind, Settings};
 use crate::store::{Store, write_whole};
-use crate::{about, dates, media, prompt, reel, render, search, skills, texts};
+use crate::{about, dates, library, media, prompt, reel, render, search, skills, texts};
 
 const MAX_STEPS: usize = 40;
 const MAX_TITLE: usize = 40;
@@ -601,7 +601,7 @@ impl Work {
                 &client,
                 &self.store.about(client.id),
                 &self.store.shared(),
-                &self.store.files(client.id),
+                &self.lines(client.id),
                 &captions,
                 &dates::now_line(Local::now()),
             )
@@ -930,7 +930,42 @@ impl Work {
         .await?)
     }
 
+    fn lines(&self, client_id: i64) -> Vec<String> {
+        let notes = self.store.notes(client_id);
+        self.store.files(client_id).iter().map(|name| library::line(name, &notes)).collect()
+    }
+
+    /// Описания идут вместе с основным ответом: отдельный запрос ради них был бы платным.
+    fn note(&self, call: &Call) -> Result<()> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Noted {
+            seen: Vec<Note>,
+        }
+        #[derive(Deserialize)]
+        struct Note {
+            file: String,
+            about: String,
+        }
+        let noted: Noted = arguments(call).unwrap_or_default();
+        for note in noted.seen.into_iter().take(SEEN * 2) {
+            if let Err(error) = self.store.describe(self.client_id()?, &note.file, &note.about) {
+                tracing::debug!(error = format!("{error:#}"), "описание файла");
+            }
+        }
+        Ok(())
+    }
+
+    /// Файл уже готов и оплачен: без описания он только хуже ищется.
+    fn describe(&self, name: &str, about: &str) {
+        let described = self.client_id().and_then(|id| self.store.describe(id, name, about));
+        if let Err(error) = described {
+            tracing::warn!(error = format!("{error:#}"), "описание файла");
+        }
+    }
+
     async fn call(&self, call: &Call) -> Result<Done, Failed> {
+        self.note(call)?;
         match call.name.as_str() {
             "ideas" => self.ideas(arguments(call)?).await,
             "build" => self.build(arguments(call)?).await,
@@ -948,8 +983,9 @@ impl Work {
             "list_files" => {
                 let ListFiles { query } = arguments(call)?;
                 let (store, id) = (self.store.clone(), self.client_id()?);
-                let files = spawn_blocking(move || store.files(id)).await.map_err(anyhow::Error::from)?;
-                Ok(Done::Text(listing(&files, &query)))
+                let files = spawn_blocking(move || (store.files(id), store.notes(id)));
+                let (files, notes) = files.await.map_err(anyhow::Error::from)?;
+                Ok(Done::Text(listing(&files, &notes, &query)))
             }
             "read_file" => {
                 let ReadFile { file, from } = arguments(call)?;
@@ -1317,6 +1353,7 @@ impl Work {
                 let ext = if sound.starts_with(b"RIFF") { "wav" } else { "mp3" };
                 let name = self.store.save_file(client_id, &format!("{}.{ext}", asked.name), &sound)?;
                 self.remember_made(format!("музыка «{name}»{order}"))?;
+                self.describe(&name, &asked.about);
                 name
             }
         };
@@ -1475,6 +1512,7 @@ impl Work {
         .await
         .map_err(anyhow::Error::from)??;
         self.remember_made(format!("картинка «{name}»{order}"))?;
+        self.describe(&name, &asked.about);
         let seen = self.pictures(client_id, std::slice::from_ref(&name)).await?;
         Ok(Done::Look(format!("Готово, файл «{name}». Он ниже, проверь."), seen))
     }
@@ -1565,6 +1603,7 @@ impl Work {
                 };
                 let name = self.store.save_file(client_id, &format!("{}.mp4", asked.name), &made)?;
                 self.remember_made(format!("видео «{name}»{order}"))?;
+                self.describe(&name, &asked.about);
                 forget()?;
                 name
             }
@@ -1595,10 +1634,13 @@ fn refused(error: LlmError) -> Failed {
     }
 }
 
-fn listing(files: &[String], query: &str) -> String {
-    let query = query.trim().to_lowercase();
-    let found: Vec<&str> =
-        files.iter().filter(|name| name.to_lowercase().contains(&query)).map(String::as_str).collect();
+fn listing(files: &[String], notes: &BTreeMap<String, String>, query: &str) -> String {
+    let about = |name: &str| notes.get(name).map_or("", String::as_str);
+    let found: Vec<String> = files
+        .iter()
+        .filter(|name| library::is_match(query, name, about(name)))
+        .map(|name| library::line(name, notes))
+        .collect();
     if found.is_empty() {
         return "Таких файлов нет.".into();
     }
@@ -1738,6 +1780,8 @@ struct Compose {
     prompt: String,
     bpm: u32,
     name: String,
+    #[serde(default)]
+    about: String,
 }
 
 #[derive(Deserialize)]
@@ -1849,6 +1893,8 @@ struct AskedVideo {
     image: Option<String>,
     seconds: u32,
     name: String,
+    #[serde(default)]
+    about: String,
 }
 
 #[derive(Deserialize)]
@@ -1858,6 +1904,8 @@ struct AskedImage {
     #[serde(default)]
     references: Vec<String>,
     name: String,
+    #[serde(default)]
+    about: String,
     #[serde(default)]
     format: Format,
 }

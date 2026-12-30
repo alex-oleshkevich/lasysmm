@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Write};
@@ -22,6 +23,8 @@ use crate::render::MAX_SLIDES;
 const NEW: &str = "new-";
 /// Превью, черновые сборки и служебные копии чатов. Агент туда не смотрит.
 const OWN: &str = ".lasysmm";
+const NOTES: &str = "library.json";
+const MAX_NOTE: usize = 160;
 const FILES: &str = "files";
 const POSTS: &str = "posts";
 const CHAT: &str = "chat.json";
@@ -41,7 +44,7 @@ pub struct Store {
     root: PathBuf,
     db: Mutex<Connection>,
     changed: watch::Sender<u64>,
-    /// Название папки поста занимают по одному.
+    /// Название папки поста занимают по одному, и описания файлов пишут тоже.
     claiming: Mutex<()>,
 }
 
@@ -771,6 +774,29 @@ impl Store {
         self.client_dir(client_id).join(OWN).join("posters").join(format!("{name}.jpg"))
     }
 
+    /// Описания файлов по их путям. Папку могли прислать: длинное описание — не описание.
+    pub fn notes(&self, client_id: i64) -> BTreeMap<String, String> {
+        let saved = self
+            .check_client_dir(client_id)
+            .and_then(|dir| read_json::<BTreeMap<String, String>>(&dir.join(OWN).join(NOTES)));
+        let mut notes = saved.ok().flatten().unwrap_or_default();
+        notes.values_mut().for_each(|about| *about = one_line(about));
+        notes
+    }
+
+    pub fn describe(&self, client_id: i64, name: &str, about: &str) -> Result<()> {
+        let about = one_line(about);
+        let dir = self.check_client_dir(client_id)?;
+        let path = self.file(client_id, name)?;
+        let name = path.strip_prefix(&dir)?.to_string_lossy().into_owned();
+        let _one = self.claiming.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut notes = self.notes(client_id);
+        if !about.is_empty() && notes.insert(name, about.clone()).as_ref() != Some(&about) {
+            write_json(&dir.join(OWN).join(NOTES), &notes)?;
+        }
+        Ok(())
+    }
+
     /// Пути от папки клиента вместе с подпапками, новые сверху.
     pub fn files(&self, client_id: i64) -> Vec<String> {
         let root = self.client_dir(client_id);
@@ -1163,6 +1189,10 @@ fn clear_own(dir: &Path) {
     if fs::remove_dir(dir).is_err() && dir.is_dir() {
         let _ = fs::rename(dir, dir.with_file_name(format!("left-{}", new_id(0))));
     }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_NOTE).collect()
 }
 
 fn dir_name(title: &str) -> String {

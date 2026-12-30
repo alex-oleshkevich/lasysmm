@@ -61,7 +61,7 @@ def is_said(message):
 
 
 def files_of(system):
-    return [line for line in system.split("# Файлы клиента, новые сверху\n")[-1].splitlines() if "." in line]
+    return [line.split(" — ")[0] for line in system.split("# Файлы клиента, новые сверху\n")[-1].splitlines() if "." in line]
 
 
 def title(text, **more):
@@ -256,15 +256,21 @@ def answer(messages):
                 "comment": "", "scene": {"format": "reel", "clips": clips, "subtitles": subs,
                                          "subtitle_style": {"font": "Unbounded", "size": 0.062}}})]
         return "Собрал. Нажмите на кадр или выделите отрезок на дорожке.", []
+    if "найди в библиотеке" in words:
+        if not results:
+            return "Ищу по описаниям.", [("list_files", {"query": words.split("библиотеке")[1].strip()})]
+        return "Нашёл: " + text_of(results[0]), []
     if "нарисуй" in words:
         if not results:
             kind = "poster" if "постер" in words else "photo"
-            return "Рисую.", [("make_image", {"kind": kind, "prompt": "winter scarf", "name": kind, "format": "post"})]
+            return "Рисую.", [("make_image", {"kind": kind, "prompt": "winter scarf", "name": kind, "format": "post",
+                                              "about": "синий шарф на снегу"})]
         return "Нарисовал, файл в материалах.", []
     if ("оживи" in words or words == "да") and stills:
         if not results:
             return "Оживляю снимок.", [("make_video", {
-                "prompt": "slow push-in, soft snow", "image": stills[0], "seconds": 5, "name": "живой шарф"})]
+                "prompt": "slow push-in, soft snow", "image": stills[0], "seconds": 5, "name": "живой шарф",
+                "about": "снег идёт на вязаный шарф"})]
         if "Не вышло" in text_of(results[-1]):
             return "Видео не получилось. " + text_of(results[-1]), []
         if len(results) == 1:
@@ -275,7 +281,8 @@ def answer(messages):
         return "Готово.", []
     if "музык" in words and current(said):
         if not results:
-            return "Тёплая гитара, 120 ударов.", [("compose", {"prompt": "warm acoustic guitar, cozy winter, no bells", "bpm": 120, "name": "тёплая"})]
+            return "Тёплая гитара, 120 ударов.", [("compose", {"prompt": "warm acoustic guitar, cozy winter, no bells", "bpm": 120, "name": "тёплая",
+                                                                   "about": "спокойная гитара для зимы"})]
         if "Не вышло" in text_of(results[-1]):
             return "Модели для музыки нет. Выберите её в настройках или положите свой файл в чат.", []
         if len(results) == 1:
@@ -288,7 +295,8 @@ def answer(messages):
     if any(word in words for word in ("пост", "шарф", "тем", "приём", "меринос", "подарки", "заказ")):
         if not results:
             return "Смотрю, какие снимки есть.", [("look", {"files": files[:4]})]
-        return f"Снимков {len(files[:4])}, для зимы хорош портрет в шапке.", [("ideas", ideas(stills))]
+        seen = [{"file": name, "about": "человек в вязаной шапке"} for name in stills[:1]]
+        return f"Снимков {len(files[:4])}, для зимы хорош портрет в шапке.", [("ideas", ideas(stills) | {"seen": seen})]
     return "Понял.", []
 
 
