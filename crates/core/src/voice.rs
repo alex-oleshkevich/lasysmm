@@ -8,9 +8,11 @@ use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample};
 /// Речи для распознавания хватает, и пять минут занимают меньше 10 МБ.
 const RATE: u32 = 16_000;
 const LIMIT_SECONDS: usize = 300;
-/// Кадров по 30 мс: тишина такой длины кончает фразу (0,7 с), а короче этой речи фразы нет.
+/// Кадры по 30 мс: пауза в 0,7 с кончает фразу, а речь — связный всплеск с разрывами до 150 мс.
 const PAUSE_FRAMES: usize = 23;
-const SPEECH_FRAMES: usize = 8;
+const GAP_FRAMES: usize = 5;
+/// Короткое «да» сюда входит, щелчок клавиши нет.
+const SPEECH_FRAMES: usize = 4;
 
 #[derive(Default)]
 struct Heard {
@@ -63,9 +65,9 @@ impl Recorder {
             return None;
         }
         let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
-        let end = phrase_end(&heard.samples, self.rate)?;
+        let (end, noise) = phrase_end(&heard.samples, self.rate)?;
+        heard.noise = Some(noise);
         let phrase: Vec<f32> = heard.samples.drain(..end).collect();
-        heard.noise = Some(noise(&levels(&phrase, self.rate)));
         heard.taken += phrase.len();
         drop(heard);
         Some(wav(&phrase, self.rate))
