@@ -482,6 +482,14 @@ fn from_person(chat: &Chat) -> impl Iterator<Item = &Message> {
     chat.messages.iter().filter(|message| is_from_person(message))
 }
 
+/// Пришли только файлы: ни слов, ни меток, ни готового поста.
+fn is_silent(chat: &Chat) -> bool {
+    chat.version.is_none()
+        && from_person(chat).all(|message| {
+            matches!(message, Message::User { text, marks, .. } if text.trim().is_empty() && marks.is_empty())
+        })
+}
+
 fn edited(part: Part, version: Option<u32>, was: &str, now: &str) -> Value {
     let of = version.map(|n| format!(", версия {n}")).unwrap_or_default();
     let said = format!("{}{of} — моя правка, без тебя.\nБыло: {was}\nСтало: {now}", part.title());
@@ -705,8 +713,10 @@ impl Work {
         }
         self.read.store(from_person(&chat).count(), Ordering::Relaxed);
         *media::lock(&self.base) = base(&chat);
-        let tools = match chat.kind {
+        let mut silent = is_silent(&chat);
+        let mut tools = match chat.kind {
             ChatKind::About => prompt::recon_tools(),
+            ChatKind::Post if silent => prompt::silent_tools(),
             ChatKind::Post => prompt::post_tools(),
         };
 
@@ -723,6 +733,12 @@ impl Work {
             let before = self.read.load(Ordering::Relaxed);
             *media::lock(&self.seen) = (before, *media::lock(&self.base));
             let (news, is_asked) = self.news().await?;
+            // Слова пришли, пока агент смотрел файлы: со следующего шага собирать можно.
+            let was_silent = silent;
+            if silent && is_asked {
+                silent = false;
+                tools = prompt::post_tools();
+            }
             if reply.calls.is_empty() {
                 if !is_asked {
                     // Правка текста подождёт следующего сообщения: ради неё одной модель не зовём.
@@ -739,7 +755,14 @@ impl Work {
             messages.push(assistant(&text, &reply.calls));
             self.now(&label(&reply.calls, self.store.next_version(self.chat_id)?));
 
-            let results = join_all(reply.calls.iter().map(|call| self.call(call))).await;
+            let results = join_all(reply.calls.iter().map(|call| async move {
+                // Модель может позвать и то, чего ей не давали.
+                if was_silent && prompt::MAKING.contains(&call.name.as_str()) {
+                    return Err(Failed::Tool(anyhow!("сначала спроси человека, что сделать с файлами")));
+                }
+                self.call(call).await
+            }))
+            .await;
             let mut pictures = Vec::new();
             for (call, result) in reply.calls.iter().zip(results) {
                 // В ошибках и прочих ответах бывает текст самой модели: он не делает адрес знакомым.
@@ -2275,6 +2298,21 @@ mod tests {
         swap_section(&store, chat, 0).unwrap();
         assert_eq!(read(), "Третье.");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn files_without_words_order_nothing() {
+        let said = |text: &str| {
+            let files = vec!["files/а.jpg".into()];
+            Message::User { text: text.into(), marks: Vec::new(), version: None, files }
+        };
+        let mut chat = Chat { messages: vec![said(" ")], ..Chat::default() };
+        assert!(is_silent(&chat));
+        chat.messages.push(said("сделай пост"));
+        assert!(!is_silent(&chat));
+        // Файл к уже готовому посту: что с ним делать, видно по разговору.
+        let made = Chat { messages: vec![said("")], version: Some(1), ..Chat::default() };
+        assert!(!is_silent(&made));
     }
 
     #[test]
