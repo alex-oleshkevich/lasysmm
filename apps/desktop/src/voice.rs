@@ -239,6 +239,8 @@ impl Workspace {
             self.notice = Some("Прежняя запись ещё разбирается".into());
             return cx.notify();
         }
+        // Просьба разобраться с записью больше не нужна.
+        self.notice = None;
         match self.troubles.remove(&self.draft_key()) {
             Some(Trouble { wav: Some(wav), at, .. }) => self.read_voice(wav, at, window, cx),
             _ => cx.notify(),
@@ -332,6 +334,7 @@ impl Workspace {
             .child(ui::icon_button("voice-dismiss", "close", "Убрать", cx).on_click(cx.listener(
                 |view, _, _, cx| {
                     view.troubles.remove(&view.draft_key());
+                    view.notice = None;
                     cx.notify();
                 },
             )));
