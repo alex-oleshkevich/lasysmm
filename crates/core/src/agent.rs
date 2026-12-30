@@ -1962,7 +1962,7 @@ impl Work {
             return Err(anyhow!("для edit нужен исходный снимок в references").into());
         }
         let model = self.settings.image_model(asked.kind, !asked.references.is_empty());
-        if model.is_none() && self.settings.image_model(asked.kind, false).is_some() {
+        if model.is_none() && self.settings.is_images_blind {
             return Err(anyhow!(
                 "модель картинок, выбранная в этом чате, не принимает фото: скажи человеку, что под сообщением можно выбрать другую"
             )
