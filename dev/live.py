@@ -134,7 +134,8 @@ def restart(data="new"):
     time.sleep(0.7)
     folder = LIVE / data
     folder.mkdir(parents=True, exist_ok=True)
-    env = {"LASYSMM_DATA": str(folder), "LASYSMM_KEYS_FILE": str(folder / "keys.json"), "LASYSMM_LOCAL_PAGES": "1",
+    # Новые клиенты ложатся в «Документы» этой папки.
+    env = {"HOME": str(LIVE / "home"), "LASYSMM_DATA": str(folder), "LASYSMM_KEYS_FILE": str(folder / "keys.json"), "LASYSMM_LOCAL_PAGES": "1",
            "LASYSMM_OPENROUTER_URL": f"{FAKE}/v1", "LASYSMM_BRAVE_URL": FAKE, "LASYSMM_EXA_URL": FAKE,
            "PATH": f"{LIVE}/bin:{os.environ['PATH']}", "RUST_LOG": "warn,lasysmm=debug,lasysmm_core=debug",
            "RUST_BACKTRACE": "1"}

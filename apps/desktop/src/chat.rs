@@ -1,12 +1,13 @@
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Window, div, prelude::*, px, relative};
 use gpui_component::input::Textarea;
 use gpui_component::text::TextView;
 use lasysmm_core::agent::Live;
-use lasysmm_core::model::{Fix, Idea, Mark, Message, Reference, Topic};
+use lasysmm_core::model::{Fix, Idea, Mark, Message, Part, Reference, Topic};
 
-use crate::app::{Place, Workspace};
+use crate::app::{Edge, Place, Workspace};
 use crate::hub::hub;
 use crate::theme::colors;
+use crate::timeline::pieces;
 use crate::ui;
 
 const WIDE: f32 = 852.0;
@@ -14,9 +15,7 @@ const WIDE: f32 = 852.0;
 impl Workspace {
     pub fn hint(&self) -> &'static str {
         match self.chat() {
-            None if self.clients.is_empty() || self.place == Place::NewClient => {
-                "Аккаунт, сайт или пара слов"
-            }
+            None if self.is_starting() => "Аккаунт, сайт или пара слов",
             None => "Тема, идея или просто фото",
             Some(chat) if !chat.draft.marks.is_empty() => "Добавить словами",
             Some(chat) => match chat.messages.last() {
@@ -126,18 +125,17 @@ impl Workspace {
             .into_any_element()
     }
 
-    pub fn narrow_chat(&self, cx: &mut Context<Self>) -> AnyElement {
-        let c = colors(cx);
+    pub fn narrow_chat(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         div()
-            .w(px(440.0))
+            .relative()
+            .w(px(self.chat_width(window, cx)))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
-            .border_r_1()
-            .border_color(c.line)
             .child(self.messages(false, cx))
             .child(div().px(px(16.0)).pb(px(16.0)).child(self.composer(48.0, cx)))
+            .child(Edge::Chat.handle())
             .into_any_element()
     }
 
@@ -195,7 +193,9 @@ impl Workspace {
         Some(match message {
             Message::User { text, marks, files, .. } => {
                 let bubble = div()
-                    .max_w(px(if is_wide { 560.0 } else { 348.0 }))
+                    .map(
+                        |bubble| if is_wide { bubble.max_w(px(560.0)) } else { bubble.max_w(relative(0.89)) },
+                    )
                     .px(px(13.0))
                     .py(px(9.0))
                     .rounded(px(13.0))
@@ -223,6 +223,15 @@ impl Workspace {
                     .when(!files.is_empty(), |side| side.child(self.thumbs(files, 64.0, cx)))
                     .into_any_element()
             }
+            Message::Edited { part, .. } => div()
+                .flex()
+                .justify_end()
+                .text_color(c.dim)
+                .child(match part {
+                    Part::Caption => "Подпись поправлена",
+                    Part::Comment => "Первый комментарий поправлен",
+                })
+                .into_any_element(),
             Message::Agent { text } => self.words(i.to_string(), text).into_any_element(),
             Message::Steps { lines } => {
                 let is_open = self.open_steps.contains(&i);
@@ -376,8 +385,22 @@ impl Workspace {
         let Place::Chat(chat_id) = self.place else { return div() };
         let dir = hub(cx).store.chat_dir(chat_id);
         let (width, gap) = if is_wide { (270.0, 20.0) } else { (112.0, 14.0) };
+        let strip = if is_wide { 64.0 } else { 34.0 };
         div().w_full().flex().gap(px(gap)).children(ideas.iter().enumerate().map(|(n, idea)| {
             let is_chosen = chosen == Some(n);
+            let length = idea.scene.is_video().then(|| clock(idea.scene.duration_ms()));
+            let pieces = length.is_some().then(|| {
+                let pictures = pieces(&dir.join(&idea.dir), &idea.scene);
+                div().mt(px(8.0)).h(px(strip)).flex().gap(px(3.0)).children(
+                    pictures
+                        .into_iter()
+                        .map(|path| ui::photo(path).flex_1().min_w_0().h_full().rounded(px(3.0))),
+                )
+            });
+            let kind = match &length {
+                Some(length) => format!("{} · {length}", idea.scene.format.title()),
+                None => idea.scene.format.title().into(),
+            };
             div()
                 .id(("idea", i * 10 + n))
                 .flex_1()
@@ -406,6 +429,12 @@ impl Workspace {
                                 .hover(|style| style.border_color(if is_chosen { c.ink } else { c.border })),
                         ),
                 )
+                .children(pieces)
+                .children(
+                    length
+                        .filter(|_| !is_wide)
+                        .map(|length| div().mt(px(4.0)).text_size(px(12.0)).text_color(c.dim).child(length)),
+                )
                 .when(is_wide, |card| {
                     card.child(
                         div()
@@ -414,7 +443,7 @@ impl Workspace {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(idea.title.clone()),
                     )
-                    .child(div().text_color(c.dim).child(idea.scene.format.title()))
+                    .child(div().text_color(c.dim).child(kind))
                 })
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if !is_chosen {

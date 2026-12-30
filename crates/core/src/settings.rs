@@ -25,6 +25,9 @@ pub struct Settings {
     pub server: Option<String>,
     pub theme: Theme,
     pub last_client: Option<i64>,
+    /// Ширина панелей, если её меняли.
+    pub side_width: Option<f32>,
+    pub chat_width: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

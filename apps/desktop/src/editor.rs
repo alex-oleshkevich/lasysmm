@@ -18,7 +18,6 @@ use crate::theme::colors;
 use crate::timeline::PANEL;
 use crate::ui;
 
-const CHAT: f32 = 440.0;
 pub const FIELD: f32 = 250.0;
 const PIN: f32 = 28.0;
 const STRIP: f32 = 121.0;
@@ -36,7 +35,7 @@ impl Workspace {
         let c = colors(cx);
         let room = window.viewport_size();
         let shadow = window_paddings(window);
-        let room_w = f32::from(room.width - shadow.left - shadow.right) - CHAT;
+        let room_w = f32::from(room.width - shadow.left - shadow.right) - self.chat_width(window, cx);
         let room_h = f32::from(room.height - shadow.top - shadow.bottom) - BAR;
         let Some(scene) = self.scene().cloned() else { return div().into_any_element() };
         let is_tall = matches!(scene.format, Format::Story | Format::Reel);
@@ -236,7 +235,7 @@ impl Workspace {
                     )
                     .child(self.caption(&name, &chat.caption, width, cx)),
             )
-            .children(self.is_caption_open.then(|| self.full_caption(&name, height, false, cx)))
+            .children(self.caption_form(height, cx))
     }
 
     /// Кадр 9:16 с обвязкой Инстаграма поверх: у Reels она внизу и справа, у сторис сверху.
@@ -294,7 +293,7 @@ impl Workspace {
                                 .cursor_pointer()
                                 .child(words)
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|view, _, _, cx| view.toggle_caption(cx))),
+                                .on_click(cx.listener(|view, _, window, cx| view.open_caption(window, cx))),
                         ),
                 )
                 .child(
@@ -320,7 +319,7 @@ impl Workspace {
             .mt(px(31.0))
             .w(px(width))
             .child(self.frame(picture.into_any_element(), &self.layers(cx), width, height, room_w, cx))
-            .children(self.is_caption_open.then(|| self.full_caption(&name, height, true, cx)))
+            .children(self.caption_form(height, cx))
     }
 
     /// Лента кадров карусели. Порядок меняется перетаскиванием.
@@ -696,11 +695,6 @@ fn pin_place(mark: &Mark, width: f32, height: f32) -> Option<(f32, f32)> {
 }
 
 impl Workspace {
-    fn toggle_caption(&mut self, cx: &mut Context<Self>) {
-        self.is_caption_open = !self.is_caption_open;
-        cx.notify();
-    }
-
     fn caption(&self, name: &str, text: &str, width: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         // Две строки по 13 пикселей: дальше «ещё», как в ленте.
         let room = ((width - 24.0) / 7.3 * 2.0) as usize;
@@ -708,45 +702,7 @@ impl Workspace {
             .id("caption")
             .cursor_pointer()
             .child(caption(name, text, room.saturating_sub(name.chars().count() + 17).max(16), cx))
-            .on_click(cx.listener(|view, _, _, cx| view.toggle_caption(cx)))
-    }
-
-    /// Подпись целиком и первый комментарий поверх кадра. Клик закрывает.
-    fn full_caption(&self, name: &str, height: f32, is_dark: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let c = colors(cx);
-        let chat = self.chat();
-        let (ink, dim, paper): (gpui::Hsla, gpui::Hsla, gpui::Hsla) = match is_dark {
-            true => (gpui::white(), gpui::white().opacity(0.7), gpui::rgba(0x000000d9).into()),
-            false => (c.ink, c.dim, c.paper),
-        };
-        let part = |label: String, text: String| {
-            div().child(div().font_weight(FontWeight::SEMIBOLD).text_color(dim).child(label)).children(
-                text.lines().map(|line| div().min_h(px(18.0)).child(line.to_owned())).collect::<Vec<_>>(),
-            )
-        };
-        let comment = chat.map(|chat| chat.comment.clone()).filter(|text| !text.trim().is_empty());
-        div()
-            .id("full-caption")
-            .occlude()
-            .absolute()
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .max_h(px(height * 0.8))
-            .overflow_y_scroll()
-            .p(px(14.0))
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .rounded_b(px(if is_dark { 0.0 } else { 10.0 }))
-            .bg(paper)
-            .text_color(ink)
-            .text_size(px(13.0))
-            .line_height(px(18.0))
-            .cursor_pointer()
-            .child(part(name.to_owned(), chat.map(|chat| chat.caption.clone()).unwrap_or_default()))
-            .children(comment.map(|text| part("Первый комментарий".into(), text)))
-            .on_click(cx.listener(|view, _, _, cx| view.toggle_caption(cx)))
+            .on_click(cx.listener(|view, _, window, cx| view.open_caption(window, cx)))
     }
 }
 

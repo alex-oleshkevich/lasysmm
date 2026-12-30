@@ -218,6 +218,10 @@ fn style() -> gpui_component::text::TextViewStyle {
 impl Workspace {
     /// «Кого ведём?»: первый запуск и каждый новый клиент.
     pub fn start_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let folder = self.new_folder(cx);
+        let home = std::env::home_dir().unwrap_or_default();
+        let shown = folder.strip_prefix(&home).unwrap_or(&folder).display().to_string();
         div()
             .flex_1()
             .flex()
@@ -240,13 +244,20 @@ impl Workspace {
                     )
                     .child(self.composer(56.0, cx))
                     .child(
-                        div().mt(px(12.0)).flex().justify_center().child(
-                            ui::quiet("open-folder", "Открыть папку клиента", cx)
-                                .on_click(cx.listener(|view, _, window, cx| view.ask_folder(window, cx))),
-                        ),
+                        div()
+                            .mt(px(12.0))
+                            .pl(px(14.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().flex_none().text_color(c.dim).child("Файлы клиента"))
+                            .child(div().flex_1().min_w_0().truncate().child(shown))
+                            .child(ui::quiet("choose-folder", "Выбрать папку", cx).on_click(
+                                cx.listener(|view, _, window, cx| view.ask_new_folder(window, cx)),
+                            )),
                     ),
             )
-            .text_color(colors(cx).ink)
+            .text_color(c.ink)
             .into_any_element()
     }
 }

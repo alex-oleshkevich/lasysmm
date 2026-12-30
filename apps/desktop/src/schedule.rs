@@ -11,7 +11,7 @@ use lasysmm_core::planner::{Reply, Undo};
 use lasysmm_core::release::local;
 use lasysmm_core::{RUNTIME, dates};
 
-use crate::app::{Place, Tab, Workspace};
+use crate::app::{Edge, Place, Tab, Workspace};
 use crate::hub::hub;
 use crate::theme::{self, colors};
 use crate::ui;
@@ -309,14 +309,13 @@ impl Workspace {
                 })
                 .collect();
         div()
-            .w(px(232.0))
+            .relative()
+            .w(px(self.side_width(cx)))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
             .bg(c.side)
-            .border_r_1()
-            .border_color(c.line)
             .child(
                 div()
                     .id("side-list")
@@ -351,6 +350,7 @@ impl Workspace {
                         })),
                 ),
             )
+            .child(Edge::Side.handle())
     }
 
     fn day(&self, date: NaiveDate, today: NaiveDate, cx: &mut Context<Self>) -> AnyElement {

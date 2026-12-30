@@ -233,6 +233,13 @@ def answer(messages):
                               for a, b, line in re.findall(r"^(\d+)-(\d+) (.+)$", heard, re.M)]
         return "Ставлю фразы.", [("build", {"note": "субтитры", "scene": scene, "comment": "",
                                            "caption": "Зима бывает мягкой\n\n#шарф #меринос #вяжемсами"})]
+    if "заходы" in words and "ролик" in words:
+        reel = lambda name, picks: {"title": name, "caption": CAPTION, "scene": {"format": "reel", "clips": [
+            {"file": stills[i % len(stills)], "from_ms": 0, "to_ms": 2500} for i in picks]}}
+        sets = [(0, 1, 2), (1, 2, 0), (2, 0, 1)] if not results else [(0, 1, 2), (1,), (2, 0)]
+        say = "Три захода на ролик. Какой ближе?"
+        return "Собираю три ролика.", [("ideas", {"title": "Ролик про шарф", "say": say, "ideas": [
+            reel(name, picks) for name, picks in zip(("Снег", "Крупно", "Прогулка"), sets)]})]
     if "ролик" in words:
         if not results:
             return "Смотрю, что в видео.", [("look", {"files": files[:4]})]

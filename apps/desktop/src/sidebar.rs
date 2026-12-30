@@ -1,7 +1,7 @@
 use gpui::{AnyElement, Context, Div, FontWeight, Stateful, deferred, div, prelude::*, px};
 use lasysmm_core::model::{Chat, ChatKind, Message, Status};
 
-use crate::app::{Doomed, Menu, Place, Workspace};
+use crate::app::{Doomed, Edge, Menu, Place, Workspace};
 use crate::hub::hub;
 use crate::theme::colors;
 use crate::ui;
@@ -9,15 +9,8 @@ use crate::ui;
 impl Workspace {
     pub fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
-        let side = div()
-            .w(px(232.0))
-            .flex_none()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(c.side)
-            .border_r_1()
-            .border_color(c.line);
+        let side =
+            div().relative().w(px(self.side_width(cx))).flex_none().h_full().flex().flex_col().bg(c.side);
         let Some(client) = self.client.as_ref() else { return side.into_any_element() };
 
         let store = hub(cx).store.clone();
@@ -179,6 +172,7 @@ impl Workspace {
                 )
                 .children(lists),
         )
+        .child(Edge::Side.handle())
         .into_any_element()
     }
 }

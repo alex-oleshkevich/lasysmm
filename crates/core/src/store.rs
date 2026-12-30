@@ -273,6 +273,17 @@ impl Store {
         Ok(client.id)
     }
 
+    /// Подойдёт ли папка новому клиенту. `true` — с ней уже работали.
+    pub fn look_at_folder(&self, folder: &Path) -> Result<(PathBuf, bool)> {
+        let folder = folder.canonicalize().with_context(|| format!("папка {}", folder.display()))?;
+        let is_open = self.clients()?.iter().any(|client| client.folder == folder);
+        if !is_open {
+            self.check_folder(&folder, None)?;
+        }
+        let is_known = is_open || folder.join(OWN).exists();
+        Ok((folder, is_known))
+    }
+
     /// Человек перенёс папку клиента и показывает, где она теперь.
     pub fn move_folder(&self, id: i64, folder: &Path) -> Result<()> {
         let folder = folder.canonicalize().with_context(|| format!("папка {}", folder.display()))?;
@@ -560,11 +571,9 @@ impl Store {
             chat.post_key = new_id(chat_id);
             self.edit_chat(chat_id, |fresh| fresh.post_key = chat.post_key.clone())?;
         }
-        let title: String = clean_name(&chat.title).chars().take(MAX_TITLE).collect();
-        let title =
-            Some(title.trim().trim_end_matches('.')).filter(|title| !title.is_empty()).unwrap_or("Пост");
+        let title = Some(dir_name(&chat.title)).filter(|title| !title.is_empty()).unwrap_or("Пост".into());
         for i in 1.. {
-            let name = if i == 1 { title.to_owned() } else { format!("{title}-{i}") };
+            let name = if i == 1 { title.clone() } else { format!("{title}-{i}") };
             let post = posts.join(&name);
             match fs::create_dir(&post) {
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
@@ -1141,6 +1150,20 @@ fn clear_own(dir: &Path) {
     }
 }
 
+fn dir_name(title: &str) -> String {
+    let name: String = clean_name(title).chars().take(MAX_TITLE).collect();
+    name.trim().trim_end_matches('.').trim_end().to_owned()
+}
+
+/// Папка с таким именем, которой ещё нет.
+pub fn free_folder(inside: &Path, title: &str) -> PathBuf {
+    let name = dir_name(title);
+    let name = if name.is_empty() { "Новый клиент" } else { &name };
+    let free = |path: &PathBuf| path.symlink_metadata().is_err();
+    let more = (2..).map(|i| inside.join(format!("{name}-{i}")));
+    std::iter::once(inside.join(name)).chain(more).find(free).unwrap_or_default()
+}
+
 fn clean_name(name: &str) -> String {
     let clean: String =
         name.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':') { '-' } else { c }).collect();
@@ -1461,10 +1484,13 @@ mod tests {
     fn client_folders_never_overlap_and_a_moved_one_must_be_the_same() {
         let (root, folder) = scratch("overlap");
         let store = Store::open(root.clone()).unwrap();
+        assert!(!store.look_at_folder(&folder).unwrap().1);
         let id = store.open_folder(&folder).unwrap();
         assert_eq!(store.open_folder(&folder).unwrap(), id);
+        assert!(store.look_at_folder(&folder).unwrap().1);
         for bad in [folder.join("съёмка"), root.parent().unwrap().into(), root.clone()] {
             assert!(store.open_folder(&bad).is_err(), "{}", bad.display());
+            assert!(store.look_at_folder(&bad).is_err(), "{}", bad.display());
         }
         let moved = folder.with_file_name("Архив");
         fs::rename(&folder, &moved).unwrap();
