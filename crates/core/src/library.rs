@@ -120,8 +120,8 @@ pub fn split_notes(text: &str) -> (String, Vec<(&str, &str)>) {
     (said.join("\n").trim().to_owned(), notes)
 }
 
-/// Миниатюра снимка или ролика. Сетка из полных снимков не поместилась бы в память. `true` — сделана заново.
-pub fn make_poster(store: &Store, client_id: i64, name: &str) -> Result<bool> {
+/// Миниатюра снимка или ролика. Сетка из полных снимков не поместилась бы в память.
+pub fn make_poster(store: &Store, client_id: i64, name: &str) -> Result<()> {
     let (file, poster) = (store.file(client_id, name)?, store.poster(client_id, name));
     let modified = file.metadata()?.modified()?;
     // Папку могли прислать: под именем миниатюры бывает картинка на гигабайты.
@@ -131,7 +131,7 @@ pub fn make_poster(store: &Store, client_id: i64, name: &str) -> Result<bool> {
     if poster.metadata().and_then(|info| info.modified()).is_ok_and(|made| made == modified)
         && is_small(&poster)
     {
-        return Ok(false);
+        return Ok(());
     }
     let picture = match kind(name) {
         Some(Kind::Picture) => render::open(&file)?,
@@ -142,7 +142,7 @@ pub fn make_poster(store: &Store, client_id: i64, name: &str) -> Result<bool> {
     write_whole(&poster, &render::jpeg(&small, 85)?)?;
     // Замена бывает и старше прежнего снимка, поэтому время сверяется точно.
     fs::File::options().write(true).open(&poster)?.set_modified(modified)?;
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]

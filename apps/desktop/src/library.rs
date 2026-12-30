@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::time::SystemTime;
 
 use gpui::{
-    AnyElement, Context, Div, Entity, ImageSource, Pixels, SharedString, Stateful, Subscription, Task,
-    Window, div, prelude::*, px, uniform_list,
+    AnyElement, Context, Div, Entity, Pixels, SharedString, Stateful, Subscription, Task, Window, div,
+    prelude::*, px, uniform_list,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use lasysmm_core::library::{Asset, Kind, assets, is_match, make_poster};
@@ -133,7 +133,7 @@ impl Workspace {
                     let mut made = Vec::new();
                     for (name, modified) in part {
                         match make_poster(&from, id, &name) {
-                            Ok(is_new) => made.push((name, modified, is_new)),
+                            Ok(()) => made.push((name, modified)),
                             Err(error) => {
                                 tracing::warn!(error = format!("{error:#}"), name, "миниатюра");
                             }
@@ -143,13 +143,7 @@ impl Workspace {
                 });
                 let made = made.await;
                 let shown = view.update(cx, |view, cx| {
-                    for (name, modified, is_new) in made {
-                        // Картинка запомнена по пути, а путь у новой миниатюры прежний.
-                        if is_new {
-                            ImageSource::from(store.poster(id, &name)).remove_asset(cx);
-                        }
-                        view.library.ready.insert(name, modified);
-                    }
+                    view.library.ready.extend(made);
                     cx.notify();
                 });
                 if shown.is_err() {
