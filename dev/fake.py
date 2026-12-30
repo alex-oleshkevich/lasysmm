@@ -46,7 +46,7 @@ VIDEO_PRICES = {
 }
 
 # Платные заказы: что и в какую модель. Файл lost в папке снимков теряет заказ видео.
-# Файл deaf там же: модель не принимает звук.
+# Файл deaf там же: модель не принимает звук. Файл broken: заказ картинки принят, а ответ потерян.
 ORDERS = []
 
 
@@ -571,6 +571,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/v1/images":
             time.sleep(DELAY)
             ORDERS.append(("images", body["model"]))
+            if os.path.exists(os.path.join(PHOTOS, "broken")):
+                self.send_json(500, {"error": {"message": "broken", "code": 500}})
+                return
             if references := body.get("input_references"):
                 picture = recolor(base64.b64decode(references[0]["image_url"]["url"].split(",", 1)[1]))
             else:

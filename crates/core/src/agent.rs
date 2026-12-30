@@ -2549,6 +2549,7 @@ mod tests {
         // Ответ потерялся, деньги могли уйти: и после перезапуска нужно новое «да».
         answer(&work, texts::MUSIC_QUESTION, "да");
         assert_eq!(order(&work, "compose", "a").await, "ошибка");
+        drop(work);
         work = self::work(&root, chat, &service.settings);
         assert_eq!(order(&work, "compose", "a").await, texts::MUSIC_QUESTION);
         assert_eq!(asked(), 2);
