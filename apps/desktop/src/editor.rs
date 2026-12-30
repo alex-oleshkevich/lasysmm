@@ -8,11 +8,12 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::window_paddings;
-use lasysmm_core::agent::reorder;
 use lasysmm_core::model::{Format, Layer, Mark, Scene, Status};
+use lasysmm_core::render::MAX_SLIDES;
 
 use crate::app::{BAR, Menu, Workspace};
 use crate::chat::clock;
+use crate::hand::Pick;
 use crate::hub::hub;
 use crate::release::Download;
 use crate::theme::colors;
@@ -57,7 +58,7 @@ impl Workspace {
         });
         // Справа кнопки расписания, слева версия с отменой: берётся широкая сторона.
         let beside = if is_replacing { 432.0 } else { 236.0 };
-        let is_crowded = scene.slides.len() as f32 * 86.0 / 2.0 + beside > room_w / 2.0;
+        let is_crowded = (scene.slides.len() + 1) as f32 * 86.0 / 2.0 + beside > room_w / 2.0;
 
         // Панель под кадром и низ, на котором стоят кнопки.
         let (panel, bottom) = match (scene.is_video(), is_carousel) {
@@ -121,6 +122,7 @@ impl Workspace {
             .child(self.versions_menu(cx).bottom(px(bottom)))
             .children(self.release_corner(room_w < 700.0, cx).map(|corner| corner.bottom(px(bottom))))
             .children(self.crop_bar(bottom, cx))
+            .children(self.photo_picker(cx))
             .children(self.slide_menu(cx))
             .into_any_element()
     }
@@ -363,10 +365,13 @@ impl Workspace {
                 .border_color(if i == self.slide { c.ink } else { gpui::transparent_black() })
                 .cursor_pointer()
                 .child(ui::photo(picture.clone()).w(px(72.0)).h(px(90.0)).rounded(px(4.0)))
-                .on_click(cx.listener(move |view, _, _, cx| {
+                .on_click(cx.listener(move |view, _, window, cx| {
                     view.save_field(cx);
                     view.finish_writing(cx);
                     view.hand.let_go();
+                    // Иначе Del уйдёт в поле сообщения.
+                    window.focus(&view.focus, cx);
+                    view.hand.is_strip = true;
                     view.slide = i;
                     cx.notify();
                 }))
@@ -404,6 +409,18 @@ impl Workspace {
                         }))
                 })
         });
+        let add = (scene.slides.len() < MAX_SLIDES && self.can_hand()).then(|| {
+            div().p(px(4.0)).child(
+                ui::quiet("add-slide", "+", cx)
+                    .w(px(72.0))
+                    .h(px(90.0))
+                    .justify_center()
+                    .border_1()
+                    .border_color(c.border)
+                    .text_size(px(22.0))
+                    .on_click(cx.listener(|view, _, window, cx| view.open_picker(Pick::Add, window, cx))),
+            )
+        });
         div().flex_none().w_full().h(px(height)).border_t_1().border_color(c.line).child(
             div()
                 .id("strip")
@@ -413,7 +430,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .when(is_crowded, |strip| strip.px(px(20.0)))
-                .child(div().flex_none().mx_auto().flex().gap(px(6.0)).children(slides)),
+                .child(div().flex_none().mx_auto().flex().gap(px(6.0)).children(slides).children(add)),
         )
     }
 
@@ -431,30 +448,51 @@ impl Workspace {
                 cx.notify();
             }),
         );
-        let menu = ui::menu(cx).child(item).on_mouse_down_out(cx.listener(|view, _, _, cx| {
-            view.menu = None;
-            cx.notify();
-        }));
+        let count = self.scene()?.slides.len();
+        let entry = |id: &'static str, label: &'static str| ui::menu_item(id, label, cx).child(label);
+        let edits = self.can_hand().then(|| {
+            let replace =
+                entry("replace-photo", "Заменить фото…").on_click(cx.listener(move |view, _, window, cx| {
+                    view.menu = None;
+                    view.open_picker(Pick::Replace(i), window, cx);
+                }));
+            let double = (count < MAX_SLIDES).then(|| {
+                entry("double-slide", "Дублировать").on_click(cx.listener(move |view, _, _, cx| {
+                    view.menu = None;
+                    view.duplicate_slide(i, cx);
+                }))
+            });
+            let left = (i > 0).then(|| {
+                entry("slide-left", "Влево").on_click(cx.listener(move |view, _, _, cx| {
+                    view.menu = None;
+                    view.move_slide(i, i - 1, cx);
+                }))
+            });
+            let right = (i + 1 < count).then(|| {
+                entry("slide-right", "Вправо").on_click(cx.listener(move |view, _, _, cx| {
+                    view.menu = None;
+                    view.move_slide(i, i + 1, cx);
+                }))
+            });
+            let remove = (count > 2).then(|| {
+                entry("remove-slide", "Удалить кадр").on_click(cx.listener(move |view, _, _, cx| {
+                    view.menu = None;
+                    view.remove_slide(i, cx);
+                }))
+            });
+            [Some(replace), double, left, right, remove].into_iter().flatten().collect::<Vec<_>>()
+        });
+        let menu = ui::menu(cx).children(edits.into_iter().flatten()).child(item).on_mouse_down_out(
+            cx.listener(|view, _, _, cx| {
+                view.menu = None;
+                cx.notify();
+            }),
+        );
         Some(
             deferred(anchored().position(at).snap_to_window().child(menu))
                 .with_priority(1)
                 .into_any_element(),
         )
-    }
-
-    fn move_slide(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
-        if !self.settle_hand(cx) {
-            return;
-        }
-        self.save_field(cx);
-        // После перестановки под тем же номером другой кадр.
-        self.saved = None;
-        let Some(id) = self.chat().map(|chat| chat.id) else { return };
-        match reorder(&hub(cx).store, id, from, to) {
-            Ok(()) => self.slide = to,
-            Err(error) => self.notice = Some(format!("Порядок не поменялся: {error}")),
-        }
-        cx.notify();
     }
 
     /// Метка с кадра видна только там, где её поставили.
