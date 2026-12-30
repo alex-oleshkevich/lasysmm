@@ -541,12 +541,12 @@ impl Workspace {
                     view.style(|style| style.size = (style.size + 0.005).min(0.15), cx);
                 })))
                 .children(COLORS.into_iter().enumerate().map(|(i, color)| {
-                    let shown = gpui::Rgba::try_from(color).unwrap_or_default();
+                    let fill = render::rgb(color).map_or(0, |[r, g, b]| u32::from_be_bytes([0, r, g, b]));
                     div()
                         .id(("sub-color", i))
                         .size(px(18.0))
                         .rounded_full()
-                        .bg(shown)
+                        .bg(gpui::rgb(fill))
                         .border_2()
                         .border_color(if style.color == color { c.ink } else { c.border })
                         .cursor_pointer()
