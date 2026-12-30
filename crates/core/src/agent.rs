@@ -828,6 +828,10 @@ impl Work {
                 format!("Уже готово с прошлого раза, второй раз не заказывай:\n{}", chat.made.join("\n"));
             messages.push(json!({ "role": "user", "content": made }));
         }
+        // Так бывает, когда дописанное встало перед вопросом агента или ход повторяют после карточки.
+        if messages.last().is_some_and(|last| last["role"] == "assistant") {
+            messages.push(json!({ "role": "user", "content": prompt::GO_ON }));
+        }
         self.read.store(from_person(&chat).count(), Ordering::Relaxed);
         *media::lock(&self.base) = base(&chat);
         let mut silent = is_silent(&chat, self.read.load(Ordering::Relaxed));
@@ -2943,6 +2947,11 @@ mod tests {
         is(turn(&agents, Some("ещё"), &[wants(&[("make_image", "k")])]).await, texts::IMAGE_QUESTION, "");
         agents.store.edit_chat(chat, |chat| chat.messages.push(Message::Release)).unwrap();
         is(turn(&agents, Some("да"), &[]).await, "Понял.", "");
+        // Ход продолжили без слов человека: приписка приложения «продолжай» — не согласие.
+        for (tool, question) in [("make_image", texts::IMAGE_QUESTION), ("compose", texts::MUSIC_QUESTION)] {
+            is(turn(&agents, Some("ещё"), &[wants(&[(tool, "k")])]).await, question, "");
+            is(turn(&agents, None, &[wants(&[(tool, "k")])]).await, question, "");
+        }
         // Правка кадра руками вопроса не заслоняет.
         media::lock(&service).orders.clear();
         is(turn(&agents, Some("ещё"), &[wants(&[("make_image", "n")])]).await, texts::IMAGE_QUESTION, "");
