@@ -34,6 +34,8 @@ use crate::timeline::{Pull, Track};
 use crate::ui;
 use crate::voice::{Target, Trouble, Voice};
 
+const DROP_FOLDER: &str = "Окно выбора папки не открылось. Перетащите папку мышью в это окно";
+
 actions!(lasysmm, [OpenSettings, NewChat, SendAll, Escape, TogglePlay, CloseSettings, Quit]);
 
 pub const BAR: f32 = 52.0;
@@ -847,16 +849,17 @@ impl Workspace {
     }
 
     pub fn ask_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pick_folder(window, cx, Self::choose_folder);
+        self.pick_folder(DROP_FOLDER, window, cx, Self::choose_folder);
     }
 
     pub fn ask_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pick_folder(window, cx, Self::open_folder);
+        self.pick_folder(DROP_FOLDER, window, cx, Self::open_folder);
     }
 
     /// Папку клиента перенесли: человек показывает новое место.
     pub fn ask_moved(&mut self, client_id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        self.pick_folder(window, cx, move |view, folder, _, cx| {
+        let otherwise = "Окно выбора папки не открылось. Верните папку клиента на прежнее место";
+        self.pick_folder(otherwise, window, cx, move |view, folder, _, cx| {
             view.notice = hub(cx)
                 .store
                 .move_folder(client_id, &folder)
@@ -868,6 +871,7 @@ impl Workspace {
 
     fn pick_folder(
         &mut self,
+        otherwise: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, PathBuf, &mut Window, &mut Context<Self>) + 'static,
@@ -885,7 +889,7 @@ impl Workspace {
                         then(view, folder, window, cx);
                     }
                 }),
-                Ok(Err(error)) => view.update(cx, |view, cx| view.no_dialog(&error, cx)),
+                Ok(Err(error)) => view.update(cx, |view, cx| view.no_dialog(&error, otherwise, cx)),
                 _ => Ok(()),
             };
         })
@@ -993,15 +997,25 @@ impl Workspace {
         cx.spawn_in(window, async move |view, cx| {
             let _ = match asked.await {
                 Ok(Ok(Some(paths))) => view.update_in(cx, |view, window, cx| view.attach(paths, window, cx)),
-                Ok(Err(error)) => view.update(cx, |view, cx| view.no_dialog(&error, cx)),
+                Ok(Err(error)) => view.update(cx, |view, cx| {
+                    let client = view.client.as_ref().filter(|_| view.place != Place::NewClient);
+                    let otherwise = if client.is_some_and(|client| !client.folder.is_dir()) {
+                        "Окно выбора файлов не открылось, и папки клиента нет на месте. Верните её, потом перетащите файлы мышью в это окно"
+                    } else {
+                        "Окно выбора файлов не открылось. Перетащите файлы мышью в это окно"
+                    };
+                    view.no_dialog(&error, otherwise, cx);
+                }),
                 _ => Ok(()),
             };
         })
         .detach();
     }
 
-    pub fn no_dialog(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
-        self.notice = Some(format!("Окно выбора файла не открылось: {error}"));
+    /// Причина от системы приходит по-английски: она идёт в журнал, человек видит, что сделать вместо окна.
+    pub fn no_dialog(&mut self, error: &anyhow::Error, otherwise: impl Into<String>, cx: &mut Context<Self>) {
+        tracing::warn!(error = format!("{error:#}"), "системное окно не открылось");
+        self.notice = Some(otherwise.into());
         cx.notify();
     }
 
