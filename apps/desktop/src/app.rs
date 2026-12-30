@@ -7,7 +7,7 @@ use std::time::Duration;
 use gpui::{
     AnimationExt, AnyElement, App, Axis, Bounds, Context, Div, DragMoveEvent, Entity, ExternalPaths,
     FocusHandle, FontWeight, Hsla, MouseButton, Pixels, ScrollHandle, SpringAnimation, SpringConfig,
-    Subscription, Task, TitlebarOptions, Window, actions, div, point, prelude::*, px,
+    Subscription, Task, TitlebarOptions, Window, actions, deferred, div, point, prelude::*, px,
 };
 use gpui_base::ElementExt as _;
 use gpui_component::input::{InputEvent, RopeExt, TextareaState};
@@ -18,6 +18,7 @@ use lasysmm_core::agent::{
 };
 use lasysmm_core::library::{kind, make_poster};
 use lasysmm_core::model::{Chat, ChatKind, Client, Draft, Mark, Message, Version};
+use lasysmm_core::spend::{self, Entry, Kind};
 use lasysmm_core::store::Store;
 use lasysmm_core::{media, render, search};
 
@@ -87,6 +88,8 @@ pub enum Menu {
     Slide(u32, usize, gpui::Point<gpui::Pixels>),
     Day,
     Time,
+    /// Разбор расходов чата.
+    Price,
 }
 
 /// Край панели, который тянут мышью.
@@ -122,6 +125,8 @@ pub struct Workspace {
     pub chats: Vec<Chat>,
     pub client: Option<Client>,
     pub versions: Vec<Version>,
+    /// Платные запросы открытого чата.
+    spent: Vec<Entry>,
     /// Сообщение, с которого начнётся новый клиент.
     fresh: Draft,
     pub composer: Entity<TextareaState>,
@@ -283,6 +288,7 @@ impl Workspace {
             chats: Vec::new(),
             client: None,
             versions: Vec::new(),
+            spent: Vec::new(),
             fresh: Draft::default(),
             composer,
             menu: None,
@@ -367,6 +373,8 @@ impl Workspace {
             Place::Chat(id) => hub.store.versions(id).unwrap_or_default(),
             _ => Vec::new(),
         };
+        let tag = self.chat().map(|chat| chat.tag.as_str()).filter(|tag| !tag.is_empty());
+        self.spent = tag.and_then(|tag| hub.store.spent_on(tag).ok()).unwrap_or_default();
         if self.place == Place::Library {
             self.refresh_library(cx);
         }
@@ -1213,13 +1221,17 @@ impl Workspace {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(ui::text(client.name.clone())),
                 )
-                .child(div().flex_1().min_w_0().truncate().text_color(c.dim).child(ui::text(title)))
+                .child(div().min_w_0().truncate().text_color(c.dim).child(ui::text(title)))
+                .children(self.price(false, cx))
         });
         let is_adding = self.tab == Tab::Work && self.place == Place::NewClient && !self.clients.is_empty();
         let leave = is_adding.then(|| {
             div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(back(cx))
         });
-        let settings = (!is_split && self.welcome.is_none()).then(|| {
+        // У чата без поста шапки слева нет: цена встаёт справа, у настроек.
+        let is_bare = self.tab == Tab::Work && !is_split;
+        let price = is_bare.then(|| self.price(true, cx)).flatten();
+        let settings = self.welcome.is_none().then(|| {
             div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
                 ui::icon_button("settings", "settings", "Настройки", cx)
                     .on_click(|_, _, cx| crate::settings::open(cx)),
@@ -1242,7 +1254,20 @@ impl Workspace {
                             window.remove_window();
                         }
                     }))
-                    .child(div().min_w_0().flex().children(head).children(leave).children(settings)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .pr(px(12.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children(head)
+                            .children(leave)
+                            .child(div().flex_1())
+                            .children(price)
+                            .children(settings),
+                    ),
             )
             .child(
                 div()
@@ -1256,6 +1281,71 @@ impl Workspace {
                     .justify_center()
                     .children(self.welcome.is_none().then_some(tabs)),
             )
+    }
+
+    /// Сколько стоил открытый чат; по нажатию — из чего сложилось.
+    fn price(&self, is_right: bool, cx: &mut Context<Self>) -> Option<Div> {
+        let (total, kinds) = spend::by_kind(&self.spent);
+        if total.count == 0 || self.chat().is_none() {
+            return None;
+        }
+        let c = colors(cx);
+        let is_open = self.menu == Some(Menu::Price);
+        let chip = ui::quiet("price", total.money(), cx)
+            .h(px(26.0))
+            .px(px(8.0))
+            .font_weight(FontWeight::NORMAL)
+            .text_color(c.dim)
+            .when(is_open, |chip| chip.bg(c.hover))
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.menu = (view.menu != Some(Menu::Price)).then_some(Menu::Price);
+                cx.notify();
+            }));
+        let row = |name: &'static str, note: String, money: String| {
+            div()
+                .id(name)
+                .px(px(10.0))
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(ui::text(name))
+                .child(div().flex_1().text_color(c.dim).children((!note.is_empty()).then(|| ui::text(note))))
+                .child(ui::text(money))
+        };
+        let list = is_open.then(|| {
+            let rows = kinds.into_iter().map(|(kind, sum)| {
+                // Штуки важны там, где платят за каждую.
+                let is_counted = matches!(kind, Kind::Images | Kind::Video | Kind::Music);
+                let note = if is_counted { spend::requests(sum.count) } else { String::new() };
+                row(kind.title(), note, sum.money())
+            });
+            let menu = ui::menu(cx)
+                .absolute()
+                .top(px(34.0))
+                .w(px(280.0))
+                .when(is_right, |menu| menu.right_0())
+                .when(!is_right, |menu| menu.left_0())
+                .text_size(px(13.0))
+                .font_weight(FontWeight::NORMAL)
+                .children(rows)
+                .child(
+                    row("Весь чат", String::new(), total.money())
+                        .border_t_1()
+                        .border_color(c.line)
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .when(total.unknown > 0, |menu| {
+                    let left = format!("Без цены: {}", spend::requests(total.unknown));
+                    menu.child(div().px(px(10.0)).py(px(4.0)).text_color(c.dim).child(ui::text(left)))
+                })
+                .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                    view.menu = None;
+                    cx.notify();
+                }));
+            deferred(menu).with_priority(1)
+        });
+        Some(div().relative().flex_none().occlude().child(chip).children(list))
     }
 
     pub fn is_split(&self) -> bool {
