@@ -705,10 +705,14 @@ impl Work {
         }
         self.read.store(from_person(&chat).count(), Ordering::Relaxed);
         *media::lock(&self.base) = base(&chat);
-        let tools = match chat.kind {
+        let mut tools = match chat.kind {
             ChatKind::About => prompt::recon_tools(),
             ChatKind::Post => prompt::post_tools(),
         };
+        // Без сервера публикации инструменту неоткуда взять посты.
+        if !self.settings.publishes {
+            tools.retain(|tool| tool["function"]["name"] != "insta");
+        }
 
         for _ in 0..MAX_STEPS {
             let reply = self.ask(&llm, &messages, &tools).await?;
@@ -802,7 +806,7 @@ impl Work {
     /// Чужая страница может уговорить модель собрать адрес с данными клиента внутри и так их унести.
     /// Поэтому словам самой модели тут веры нет, а в документ она новых адресов внести не может.
     fn check_address(&self, address: &str) -> Result<()> {
-        if self.is_said(|text| search::names_site(text, address))? {
+        if search::is_profile(address) || self.is_said(|text| search::names_site(text, address))? {
             return Ok(());
         }
         self.check_given(address)
