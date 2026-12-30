@@ -102,10 +102,12 @@ impl Workspace {
             None => {}
         }
         let at = self.target();
-        // Прошлый отказ без записи больше не нужен, а с записью ждёт «Повторить».
-        if self.troubles.get(&at.key).is_some_and(|old| old.wav.is_none()) {
-            self.troubles.remove(&at.key);
+        // Новый отказ встал бы на место прежней записи, поэтому сначала решают, что с ней.
+        if self.troubles.get(&at.key).is_some_and(|old| old.wav.is_some()) {
+            self.notice = Some("Сначала повторите или уберите прежнюю запись".into());
+            return cx.notify();
         }
+        self.troubles.remove(&at.key);
         if hub(cx).settings.voice.is_none() {
             return self.fail_voice(None, "Не выбрана модель для голоса".into(), true, at, cx);
         }
@@ -126,11 +128,6 @@ impl Workspace {
         at: Target,
         cx: &mut Context<Self>,
     ) {
-        // Прежняя запись ждёт «Повторить» со своей причиной, новый отказ без записи встаёт отдельной строкой.
-        if wav.is_none() && self.troubles.get(&at.key).is_some_and(|old| old.wav.is_some()) {
-            self.notice = Some(text);
-            return cx.notify();
-        }
         self.troubles.insert(at.key, Trouble { wav, text, needs_settings, at });
         cx.notify();
     }
