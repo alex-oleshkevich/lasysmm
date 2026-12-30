@@ -307,7 +307,9 @@ impl Workspace {
                     .child(
                         div()
                             .mb(px(24.0))
-                            .text_center()
+                            // Место выделения считается от левого края, поэтому `text_center` его сдвинул бы.
+                            .flex()
+                            .justify_center()
                             .text_size(px(28.0))
                             .line_height(px(36.0))
                             .font_weight(FontWeight::BOLD)

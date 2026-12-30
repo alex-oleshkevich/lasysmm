@@ -7,14 +7,15 @@ use std::time::{Duration, SystemTime};
 
 use gpui::{Animation, AnimationElement, AnimationExt, accesskit::Role};
 use gpui::{
-    App, Asset, Bounds, Div, Element, ElementId, FontWeight, GlobalElementId, HighlightStyle, Hitbox,
-    HitboxBehavior, Hsla, ImageCacheError, ImageSource, ImgResourceLoader, InspectorElementId, LayoutId,
-    MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, SharedString, Stateful,
-    StyledText, Subscription, Svg, TimedTransformation, Transformation, Window, canvas, deferred, div,
-    ease_out_quint, fill, img, point, prelude::*, px, svg,
+    App, Asset, Bounds, ClipboardItem, Div, Element, ElementId, FontWeight, GlobalElementId, HighlightStyle,
+    Hitbox, HitboxBehavior, Hsla, ImageCacheError, ImageSource, ImgResourceLoader, InspectorElementId,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
+    RenderImage, SharedString, Stateful, StyledText, Subscription, Svg, TimedTransformation, Transformation,
+    Window, canvas, deferred, div, ease_out_quint, fill, img, point, prelude::*, px, svg,
 };
 use gpui_base::{TextSelection, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun};
 use gpui_component::ActiveTheme;
+use gpui_component::input::Copy;
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
 use lasysmm_core::library::{Kind, kind};
@@ -181,7 +182,19 @@ fn selected_parts(
 }
 
 thread_local! {
-    static PRESSED: Cell<Point<Pixels>> = const { Cell::new(Point { x: Pixels::ZERO, y: Pixels::ZERO }) };
+    /// Где нажали и как далеко оттуда уходила мышь.
+    static PRESSED: Cell<(Point<Pixels>, f64)> =
+        const { Cell::new((Point { x: Pixels::ZERO, y: Pixels::ZERO }, 0.0)) };
+}
+
+/// Окно из gpui-base копирует выделенное без пробелов по краям, здесь — ровно то, что выделили.
+pub fn copy_selected(_: &Copy, window: &mut Window, cx: &mut App) {
+    let text = TextSelection::selected_text(window, cx);
+    if text.is_empty() {
+        cx.propagate();
+        return;
+    }
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
 }
 
 /// GPUI считает нажатием и протяжку, начатую и законченную на одной кнопке: выделение её текста нажало бы её.
@@ -193,14 +206,21 @@ pub fn selection_guard() -> impl IntoElement {
         |_, _, window, _| {
             window.on_mouse_event(|event: &MouseDownEvent, phase, _, _| {
                 if phase.capture() {
-                    PRESSED.set(event.position);
+                    PRESSED.set((event.position, 0.0));
+                }
+            });
+            window.on_mouse_event(|event: &MouseMoveEvent, phase, _, _| {
+                if phase.capture() {
+                    let (from, far) = PRESSED.get();
+                    PRESSED.set((from, far.max((event.position - from).magnitude())));
                 }
             });
             window.on_mouse_event(|event: &MouseUpEvent, phase, window, cx| {
                 if !phase.bubble() || event.button != MouseButton::Left || cx.has_active_drag() {
                     return;
                 }
-                let moved = (event.position - PRESSED.get()).magnitude();
+                let (from, far) = PRESSED.get();
+                let moved = far.max((event.position - from).magnitude());
                 if moved > 4.0 && TextSelection::has_selection(window, cx) {
                     cx.stop_propagation();
                 } else if moved > 0.0

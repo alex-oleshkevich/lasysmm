@@ -679,17 +679,10 @@ impl Workspace {
             .items_center()
             .gap(px(8.0))
             .children(self.client.as_ref().map(|client| ui::avatar(client, &hub(cx).store, 24.0)))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(can_change, |name| name.group_hover("account", |style| style.invisible()))
-                    .child(ui::text(format!("@{}", account.username))),
-            )
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(ui::text(format!("@{}", account.username))))
             .when(can_change, |name| {
                 name.child(
                     ui::quiet("change-account", "Сменить", cx)
-                        .absolute()
-                        .left(px(24.0))
                         .invisible()
                         .group_hover("account", |style| style.visible())
                         .on_click(cx.listener(move |view, _, _, cx| view.change_account(client, cx))),

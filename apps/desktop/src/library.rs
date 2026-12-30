@@ -181,7 +181,7 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .gap(px(10.0))
-                .child(div().max_w(px(420.0)).text_center().text_color(c.dim).child(ui::text(text)))
+                .child(div().max_w(px(420.0)).text_color(c.dim).child(ui::text(text)))
         };
         if !self.library.is_read {
             return page.into_any_element();

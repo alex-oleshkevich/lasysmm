@@ -50,11 +50,13 @@ impl Workspace {
                     .child(
                         div()
                             .mb(px(24.0))
-                            .text_center()
+                            // Место выделения считается от левого края, поэтому `text_center` его сдвинул бы.
+                            .flex()
+                            .justify_center()
                             .text_size(px(28.0))
                             .line_height(px(36.0))
                             .font_weight(FontWeight::BOLD)
-                            .child(ui::text(title)),
+                            .child(div().min_w_0().child(ui::text(title))),
                     )
                     .child(self.composer(56.0, cx))
                     .child(div().mt(px(18.0)).children(topics)),
