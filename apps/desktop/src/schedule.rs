@@ -601,6 +601,7 @@ impl Workspace {
     pub fn show_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = tab;
         if self.page() != self.page {
+            self.save_field(cx);
             self.turn(0.0, cx);
         }
         self.menu = None;

@@ -238,7 +238,8 @@ impl Player {
 
     pub fn seek(&mut self, ms: u64) {
         self.run = None;
-        self.position_ms = ms.min(self.info.duration_ms.saturating_sub(1000 / FPS));
+        // Вверх: на 33 мс от конца последний кадр уже начался, и ffmpeg не отдаёт ничего.
+        self.position_ms = ms.min(self.info.duration_ms.saturating_sub(1000u64.div_ceil(FPS)));
         self.request_still(self.position_ms);
     }
 
