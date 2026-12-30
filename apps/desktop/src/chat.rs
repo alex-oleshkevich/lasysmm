@@ -393,7 +393,13 @@ impl Workspace {
                 let pictures = pieces(&dir.join(&idea.dir), &idea.scene);
                 div().mt(px(8.0)).h(px(strip)).flex().gap(px(3.0)).children(pictures.into_iter().map(
                     |path| {
-                        ui::photo(path).flex_1().min_w_0().max_w(px(strip * 1.4)).h_full().rounded(px(3.0))
+                        // Предел ширины на самом снимке через пропорции сжал бы и его высоту.
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .max_w(px(strip * 1.4))
+                            .h_full()
+                            .child(ui::photo(path).size_full().rounded(px(3.0)))
                     },
                 ))
             });
