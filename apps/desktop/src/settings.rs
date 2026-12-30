@@ -6,6 +6,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{Root, TitleBar};
 use lasysmm_core::llm::{self, ModelInfo};
+use lasysmm_core::memory::{Field, Hold};
 use lasysmm_core::release::{Server, key_name, waits_on_server};
 use lasysmm_core::settings::{ImageKind, Model, Search, Service, Settings, Theme, openrouter, service_url};
 use lasysmm_core::{RUNTIME, keys};
@@ -152,6 +153,8 @@ pub struct SettingsView {
     server_key: Entity<InputState>,
     server_state: Option<Result<(), String>>,
     memory: Entity<TextareaState>,
+    /// Пока курсор в поле общей памяти.
+    memory_hold: Option<Hold>,
     error: Option<String>,
     focus: FocusHandle,
     _listen: Vec<Subscription>,
@@ -196,6 +199,13 @@ impl SettingsView {
                 }
             }),
             cx.subscribe(&memory, |view, memory, event, cx| {
+                // Пока курсор в поле, память из разговоров ждёт: запись из поля затёрла бы её.
+                match event {
+                    InputEvent::Focus => view.memory_hold = Some(hub(cx).agents.hold(Field::Shared)),
+                    InputEvent::Blur => view.memory_hold = None,
+                    InputEvent::Change => hub(cx).agents.watch().typed(),
+                    _ => {}
+                }
                 if matches!(event, InputEvent::Change) {
                     let text = memory.read(cx).value().to_string();
                     if let Err(error) = hub(cx).store.save_shared(&text) {
@@ -246,6 +256,7 @@ impl SettingsView {
             server_key,
             server_state: None,
             memory,
+            memory_hold: None,
             error: None,
             focus: cx.focus_handle(),
             _listen: listen,
@@ -791,6 +802,44 @@ impl SettingsView {
         div().text_size(px(13.0)).text_color(colors(cx).dim).child(ui::text(note))
     }
 
+    fn memory_switch(&self, cx: &mut Context<Self>) -> Div {
+        let forgets = hub(cx).settings.forgets;
+        let choice = |value: bool, label: &'static str, cx: &mut Context<Self>| {
+            ui::segment(label, label, forgets == value, cx).h(px(30.0)).on_click(cx.listener(
+                move |_, _, _, cx| {
+                    // Не отметилось — память остаётся выключенной: иначе разберётся сказанное без неё.
+                    if forgets
+                        && !value
+                        && let Err(error) = hub(cx).agents.skip_said()
+                    {
+                        tracing::warn!(error = format!("{error:#}"), "чаты не отметились");
+                        return;
+                    }
+                    edit_settings(cx, |settings| settings.forgets = value);
+                    hub(cx).agents.watch().turn(value);
+                    cx.notify();
+                },
+            ))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().child(ui::text("Запоминать из разговоров")))
+                    .child(ui::segments(cx).child(choice(false, "Да", cx)).child(choice(true, "Нет", cx))),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(colors(cx).dim)
+                    .child(ui::text("Делает платные запросы к модели агента.")),
+            )
+    }
+
     fn publishing(&self, cx: &mut Context<Self>) -> Div {
         let c = colors(cx);
         let publishes = hub(cx).settings.publishes;
@@ -899,6 +948,8 @@ impl SettingsView {
             .child(part("Публикация"))
             // «Ключ» есть и в «Поиске»: без своего id обе подписи делили бы одно выделение.
             .child(div().id("publishing").child(self.publishing(cx)))
+            .child(part("Память"))
+            .child(self.memory_switch(cx))
             .child(part("Тема"))
             .child(
                 ui::segments(cx)
@@ -990,6 +1041,7 @@ impl Render for SettingsView {
             ui::segment(label, label, self.is_memory == is_memory, cx).on_click(cx.listener(
                 move |view, _, _, cx| {
                     view.is_memory = is_memory;
+                    view.memory_hold = None;
                     cx.notify();
                 },
             ))

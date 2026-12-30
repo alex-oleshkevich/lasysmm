@@ -699,6 +699,9 @@ impl Workspace {
         });
         input.update(cx, |input, cx| input.focus(window, cx));
         let listen = cx.subscribe_in(&input, window, |view, _, event, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                hub(cx).agents.watch().typed();
+            }
             if let InputEvent::PressEnter { secondary, .. } = event {
                 if *secondary {
                     view.send(window, cx);

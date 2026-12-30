@@ -200,6 +200,7 @@ impl Workspace {
             cx.subscribe_in(&composer, window, |view, _, event, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => view.send(window, cx),
                 InputEvent::Blur => view.keep_text(cx),
+                InputEvent::Change => hub(cx).agents.watch().typed(),
                 _ => {}
             }),
             cx.observe_window_appearance(window, |_, window, cx| {
@@ -788,7 +789,7 @@ impl Workspace {
             }
             let text = format!("Берём приём «{trick}»");
             let said = Message::User { text, marks: Vec::new(), version: None, files: Vec::new() };
-            if let Err(error) = hub.agents.send(id, said, &hub.settings) {
+            if let Err(error) = hub.agents.send_auto(id, said, &hub.settings) {
                 self.notice = Some(error.to_string());
             }
         }
@@ -838,7 +839,17 @@ impl Workspace {
         let text = if is_empty { title } else { format!("{typed} {title}") };
         self.composer.update(cx, |input, cx| input.set_value(text, window, cx));
         if is_empty {
+            let title = self.composer.read(cx).value().trim().to_string();
             self.send(window, cx);
+            // Тему придумала модель: это не слова человека.
+            if let Place::Chat(id) = self.place {
+                let _ = hub(cx).store.edit_chat(id, |chat| {
+                    let is_topic =
+                        |message: &&Message| matches!(message, Message::User { text, .. } if *text == title);
+                    let sent = chat.messages.iter().rev().find(is_topic).cloned();
+                    chat.auto.extend(sent);
+                });
+            }
         } else {
             self.keep_text(cx);
         }
