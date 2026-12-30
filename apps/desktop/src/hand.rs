@@ -503,7 +503,10 @@ impl Workspace {
             cx.background_executor().timer(Duration::from_millis(150)).await;
             let work = view.update(cx, |view, _| {
                 let latest = view.hand.working.get(&id).filter(|working| working.turn == turn)?;
-                Some(hand::assemble(store.clone(), client, (id, from), latest.scene.clone(), dir.clone()))
+                let count = latest.scene.slides.len();
+                let order = latest.shift.as_ref().map_or_else(Vec::new, |shift| shift.back(count).moves);
+                let scene = latest.scene.clone();
+                Some(hand::assemble(store.clone(), client, (id, from), scene, order, dir.clone()))
             });
             let Ok(Some(work)) = work else { return };
             let built = work.await;

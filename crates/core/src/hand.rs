@@ -12,7 +12,7 @@ use crate::{reel, render};
 
 /// Собирает файлы поста в `dir`: одна дорога и для агента, и для правки руками.
 pub(crate) async fn build(store: Arc<Store>, client_id: i64, scene: Scene, dir: PathBuf) -> Result<Scene> {
-    build_over(store, client_id, scene, dir, None).await
+    build_over(store, client_id, scene, dir, Vec::new(), Vec::new()).await
 }
 
 async fn build_over(
@@ -20,7 +20,8 @@ async fn build_over(
     client_id: i64,
     mut scene: Scene,
     dir: PathBuf,
-    ready: Option<Ready>,
+    order: Vec<Option<usize>>,
+    ready: Vec<Ready>,
 ) -> Result<Scene> {
     scene.part_ids();
     if let Some(problem) = scene.misfit() {
@@ -30,7 +31,7 @@ async fn build_over(
         return reel::build(scene, dir, move |name| store.file(client_id, name)).await;
     }
     spawn_blocking(move || {
-        render::build_over(&scene, &dir, &|name| store.file(client_id, name), ready.as_ref())?;
+        render::build_over(&scene, &dir, &|name| store.file(client_id, name), &order, &ready)?;
         Ok(scene)
     })
     .await?
@@ -42,14 +43,20 @@ pub fn assemble(
     client_id: i64,
     (chat_id, from): (i64, u32),
     scene: Scene,
+    order: Vec<Option<usize>>,
     dir: PathBuf,
 ) -> JoinHandle<Result<Scene>> {
-    let ready = store.version(chat_id, from).ok().map(|mut version| {
+    let mut versions = store.versions(chat_id).unwrap_or_default();
+    // Сначала `from`, потом остальные от новых к старым.
+    versions.reverse();
+    versions.sort_by_key(|version| version.n != from);
+    let ready = versions.into_iter().map(|mut version| {
         version.scene.part_ids();
-        let (dir, layers) = (store.version_dir(chat_id, from), store.layers(chat_id, from));
+        let (dir, layers) = (store.version_dir(chat_id, version.n), store.layers(chat_id, version.n));
         Ready { dir, scene: version.scene, layers }
     });
-    RUNTIME.spawn(build_over(store, client_id, scene, dir, ready))
+    let ready = ready.collect();
+    RUNTIME.spawn(build_over(store, client_id, scene, dir, order, ready))
 }
 
 /// Кладёт собранную правку поверх версии `from`; отдаёт номер получившейся и метки убранных кадров.
@@ -82,10 +89,18 @@ pub fn commit(
         && !before.is_approved
         && [&chat.kit, &chat.sent].into_iter().flatten().all(|kit| kit.version != from);
     let parent = if is_open { before.parent } else { Some(from) };
+    let after = scene.clone();
     let version = Version { parent, note: note.clone(), scene, ..Version::default() };
     let n = store.add_version(chat_id, version, dir)?;
+    // Версия, чей кадр или фото уходит, остаётся: из неё отмена берёт готовую картинку.
+    let is_loss = before.scene.slides.len() > after.slides.len()
+        || before
+            .scene
+            .slides
+            .iter()
+            .any(|old| old.image.is_some() && !after.slides.iter().any(|new| new.image == old.image));
     // Сначала новая, потом прежняя: при обрыве останутся обе.
-    let is_replaced = is_open && store.drop_version(chat_id, from)?;
+    let is_replaced = is_open && !is_loss && store.drop_version(chat_id, from)?;
     let mut gone = Vec::new();
     store.edit_chat(chat_id, |chat| {
         gone = shift.map_or_else(Vec::new, |shift| shift.apply(&mut chat.draft.marks));
@@ -157,7 +172,7 @@ mod tests {
         let scene = Scene { slides: vec![slide("a"), slide("b")], ..Scene::default() };
         let ready = Ready { dir: old, scene: scene.clone(), layers: Vec::new() };
         let swapped = Scene { slides: vec![slide("b"), slide("a")], ..scene };
-        render::build_over(&swapped, &new, &|_| bail!("нет файла"), Some(&ready)).unwrap();
+        render::build_over(&swapped, &new, &|_| bail!("нет файла"), &[], &[ready]).unwrap();
         assert_eq!(fs::read_to_string(new.join("1.jpg")).unwrap(), "2.jpg");
         fs::remove_dir_all(root).unwrap();
     }
