@@ -229,7 +229,7 @@ mod tests {
         assert_eq!(mixed.image_model(ImageKind::Poster, false).unwrap().id, "new");
         assert_eq!(mixed.image_model(ImageKind::Poster, true).unwrap().id, "editor");
         assert_eq!(mixed.image_model(ImageKind::Edit, true).unwrap().id, "editor");
-        let bare = Settings { images: None, images_by: BTreeMap::new(), ..settings.clone() };
+        let bare = Settings { images: None, images_by: Default::default(), ..settings.clone() };
         assert_eq!(bare.with(&chosen).image_model(ImageKind::Photo, true), None);
         chosen.edit = chosen.images.clone();
         assert_eq!(settings.with(&chosen).image_model(ImageKind::Edit, true).unwrap().id, "new");

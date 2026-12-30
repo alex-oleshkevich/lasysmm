@@ -2025,23 +2025,24 @@ impl Work {
                     }
                 };
                 let ordered = format!("{ORDERED} «{id}»{order}");
-                let forget = || {
+                // Заказ закрывается одной записью: иначе после сбоя он висел бы открытым и не пускал следующие.
+                let close = |outcome: Option<String>| {
                     self.store.edit_chat(self.chat_id, |chat| {
                         chat.made.retain(|made| *made != ordered);
+                        chat.made.extend(outcome);
                         chat.video_by = None;
                     })
                 };
                 let made = match llm.video(&id).await {
                     Err(error @ LlmError::Refused(_)) => {
-                        forget()?;
+                        close(None)?;
                         return Err(refused(error));
                     }
                     made => made?,
                 };
                 let name = self.store.save_file(client_id, &format!("{}.mp4", asked.name), &made)?;
-                self.remember_made(format!("видео «{name}»{order}"))?;
+                close(Some(format!("видео «{name}»{order}")))?;
                 self.describe_made(&name, &asked.about, &asked.prompt);
-                forget()?;
                 name
             }
         };
