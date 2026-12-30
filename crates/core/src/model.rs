@@ -146,6 +146,8 @@ pub struct Chat {
     pub client_id: i64,
     pub kind: ChatKind,
     pub title: String,
+    /// По ней расходы находят свой чат. Пусто, пока платных запросов не было.
+    pub tag: String,
     /// Имя папки в `posts`. Пусто, пока у чата нет готовой версии.
     pub folder: String,
     /// Этот же ключ лежит меткой в папке поста: по нему её узнают под любым именем.
@@ -157,6 +159,20 @@ pub struct Chat {
     pub foreign: usize,
     /// На столько первых сообщений человека агент уже ответил.
     pub answered: usize,
+    /// Столько первых сообщений память уже разобрала.
+    pub noted: usize,
+    /// Когда в чате последний раз писали. Ноль — чат старше памяти, прошлое в нём не разбирается.
+    pub said_at: i64,
+    /// Когда из него последний раз просили модель выписать факты.
+    pub noted_at: i64,
+    /// Прежняя граница разбора на время запроса: к ней возвращаются, если он ничего не стоил.
+    pub noting: usize,
+    /// Пост подтверждён к выпуску: разобрать сразу.
+    pub is_released: bool,
+    /// Отправлено приложением, а не набрано человеком.
+    pub auto: Vec<Message>,
+    /// Выписано, но ещё не записано в память.
+    pub learned: Option<Learned>,
     pub caption: String,
     pub comment: String,
     pub version: Option<u32>,
@@ -181,6 +197,13 @@ pub struct Chat {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct Learned {
+    pub client: Vec<String>,
+    pub everyone: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Draft {
     pub text: String,
     pub marks: Vec<Mark>,
@@ -190,9 +213,19 @@ pub struct Draft {
 }
 
 impl Chat {
+    /// Человек что-то сделал в чате. Всё, что было в старом чате до памяти, считается разобранным.
+    pub fn stamp(&mut self) {
+        if self.said_at == 0 {
+            self.noted = self.messages.len();
+        }
+        self.said_at = chrono::Utc::now().timestamp();
+    }
+
     /// Граница чужой переписки сдвигается вместе с сообщениями, иначе за неё попадут слова человека.
     pub fn drop_messages(&mut self, is_gone: impl Fn(&Message) -> bool) {
         self.foreign = self.messages.iter().take(self.foreign).filter(|message| !is_gone(message)).count();
+        self.noted = self.messages.iter().take(self.noted).filter(|message| !is_gone(message)).count();
+        self.noting = self.messages.iter().take(self.noting).filter(|message| !is_gone(message)).count();
         self.messages.retain(|message| !is_gone(message));
     }
 
@@ -233,6 +266,7 @@ impl Chat {
         if was == now {
             return;
         }
+        self.stamp();
         // У другой версии свой текст: правки двух версий в одну запись не складываются.
         let version = self.version;
         let is_same = |message: &Message| match message {
@@ -243,7 +277,8 @@ impl Chat {
         let fresh = self.messages.iter().rev().take_while(is_edit).position(is_same);
         let fresh = fresh.filter(|_| !self.busy).map(|back| self.messages.len() - 1 - back);
         // Правка из присланной папки чужая: свою в неё не вливаем.
-        let Some(at) = fresh.filter(|at| *at >= self.foreign) else {
+        // Разобранную памятью правку тоже: иначе новые слова она не увидит.
+        let Some(at) = fresh.filter(|at| *at >= self.foreign.max(self.noted)) else {
             self.messages.push(Message::Edited { part, version, was, now });
             return;
         };
@@ -322,6 +357,9 @@ pub enum Message {
     Version {
         n: u32,
         note: String,
+        /// Поправил человек, а не агент.
+        #[serde(default)]
+        by_hand: bool,
     },
     /// Агент переписал заполненный раздел. `other` — второй текст: прежний или, после возврата, новый.
     Rewritten {
@@ -410,6 +448,12 @@ pub struct Version {
     pub key: String,
     /// Удаляют только эти файлы: рядом человек мог положить свои.
     pub files: Vec<String>,
+    /// Размер и отпечаток каждого файла из `files`: переписанный человеком не удаляют.
+    #[serde(default)]
+    pub stamps: Vec<(u64, u64)>,
+    /// Утверждали в расписание: правки руками её не убирают.
+    #[serde(default)]
+    pub is_approved: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -443,6 +487,21 @@ impl Scene {
     }
 
     /// Что уходит в Инстаграм, по порядку.
+    /// Повторный `id` внутри кадра правил бы два текста сразу.
+    pub fn part_ids(&mut self) {
+        for slide in &mut self.slides {
+            for at in 1..slide.texts.len() {
+                let (before, rest) = slide.texts.split_at_mut(at);
+                let id = rest[0].id.clone();
+                let mut n = 1;
+                while before.iter().any(|text| text.id == rest[0].id) {
+                    n += 1;
+                    rest[0].id = format!("{id}-{n}");
+                }
+            }
+        }
+    }
+
     pub fn files(&self) -> Vec<String> {
         if self.is_video() {
             return vec!["video.mp4".into()];

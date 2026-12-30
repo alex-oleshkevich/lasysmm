@@ -17,11 +17,13 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use crate::library;
+use crate::memory::State;
 use crate::model::{Chat, ChatKind, Client, Draft, Fix, Format, Layer, Message, Scene, Status, Version};
 use crate::reel::{THUMBS_PER_SECOND, max_ms};
 use crate::release::new_id;
 use crate::render::MAX_SLIDES;
 use crate::search::MAX_PICTURES;
+use crate::spend::Entry;
 
 const NEW: &str = "new-";
 /// Превью, черновые сборки и служебные копии чатов. Агент туда не смотрит.
@@ -48,6 +50,7 @@ pub struct Store {
     root: PathBuf,
     db: Mutex<Connection>,
     about: Mutex<()>,
+    shared: Mutex<()>,
     changed: watch::Sender<u64>,
     /// Название папки поста занимают по одному, и описания файлов пишут тоже.
     claiming: Mutex<()>,
@@ -76,13 +79,16 @@ impl Store {
                  n INTEGER NOT NULL,
                  data TEXT NOT NULL,
                  PRIMARY KEY (chat_id, n)
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS memory (key TEXT PRIMARY KEY, data TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS spend (ref TEXT PRIMARY KEY, data TEXT NOT NULL);",
         )?;
         let store = Self {
             _lock: lock,
             root,
             db: Mutex::new(db),
             about: Mutex::default(),
+            shared: Mutex::default(),
             changed: watch::Sender::new(0),
             claiming: Mutex::default(),
         };
@@ -240,6 +246,7 @@ impl Store {
         saved.sort_by_key(|(chat, _)| chat.id);
         let mut known: Vec<String> =
             self.chats()?.into_iter().map(|chat| chat.post_id).filter(|id| !id.is_empty()).collect();
+        let mut tags: Vec<String> = self.chats()?.into_iter().map(|chat| chat.tag).collect();
         {
             let mut db = self.db();
             let tx = db.transaction()?;
@@ -249,6 +256,11 @@ impl Store {
                 chat.client_id = client.id;
                 interrupt(&mut chat);
                 distrust(&mut chat, &known)?;
+                // У копии чата расходы свои.
+                if tags.contains(&chat.tag) {
+                    chat.tag.clear();
+                }
+                tags.extend(Some(chat.tag.clone()).filter(|tag| !tag.is_empty()));
                 known.extend(Some(chat.post_id.clone()).filter(|id| !id.is_empty()));
                 chat.id = insert_chat(&tx, &chat)?;
                 let mut versions = Vec::new();
@@ -409,6 +421,43 @@ impl Store {
         self.edit_chat(chat_id, |chat| chat.messages.push(message))
     }
 
+    /// Журнал платных запросов: удаление чата и клиента его не трогает.
+    pub fn record_spend(&self, reference: &str, entry: &Entry) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO spend (ref, data) VALUES (?1, ?2)
+             ON CONFLICT (ref) DO UPDATE SET data = json_set(spend.data, '$.usd', excluded.data ->> '$.usd')
+             WHERE excluded.data ->> '$.usd' IS NOT NULL",
+            params![reference, serde_json::to_string(entry)?],
+        )?;
+        self.touch();
+        Ok(())
+    }
+
+    /// Прежняя запись с тем же номером остаётся под другим: цена придёт уже новой.
+    pub fn rename_spend(&self, reference: &str, new: &str) -> Result<()> {
+        let db = self.db();
+        db.execute("UPDATE spend SET ref = ref || ' ' || rowid WHERE ref = ?1", [new])?;
+        db.execute("UPDATE spend SET ref = ?2 WHERE ref = ?1", params![reference, new])?;
+        Ok(())
+    }
+
+    pub fn forget_spend(&self, reference: &str) -> Result<()> {
+        self.db().execute("DELETE FROM spend WHERE ref = ?1", [reference])?;
+        self.touch();
+        Ok(())
+    }
+
+    pub fn spent(&self) -> Result<Vec<Entry>> {
+        let rows = list(&self.db(), "SELECT rowid, data FROM spend ORDER BY rowid", [])?;
+        Ok(rows.into_iter().map(|(_, entry)| entry).collect())
+    }
+
+    pub fn spent_on(&self, tag: &str) -> Result<Vec<Entry>> {
+        let sql = "SELECT rowid, data FROM spend WHERE data ->> '$.tag' = ?1";
+        let rows = list(&self.db(), sql, [tag])?;
+        Ok(rows.into_iter().map(|(_, entry)| entry).collect())
+    }
+
     /// Пост, который ещё может выйти, без ведома человека не пропадает.
     pub fn may_delete(chats: &[Chat]) -> Result<()> {
         if let Some(chat) = chats.iter().find(|chat| chat.status == Status::Scheduled) {
@@ -517,8 +566,10 @@ impl Store {
                 n += 1;
             }
             let dir = post.join(format!("v{n}"));
-            let files = fs::read_dir(build)?.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
-            let mut version = Version { n, files: files.collect(), ..version };
+            let files: Vec<String> =
+                fs::read_dir(build)?.filter_map(|entry| entry.ok()?.file_name().into_string().ok()).collect();
+            let stamps = files.iter().map(|name| stamp(&build.join(name))).collect();
+            let mut version = Version { n, files, stamps, is_approved: false, ..version };
             sign(&key, &mut version, build)?;
             fs::rename(build, &dir)?;
             db.execute(
@@ -529,6 +580,25 @@ impl Store {
         };
         self.edit_chat(chat_id, |chat| chat.version = Some(n))?;
         Ok(n)
+    }
+
+    /// Убирает версию, в папке которой только нетронутые файлы приложения. `false` — оставлена как есть.
+    pub fn drop_version(&self, chat_id: i64, n: u32) -> Result<bool> {
+        let version = self.version(chat_id, n)?;
+        let dir = self.version_dir(chat_id, n);
+        if version.is_approved || self.chat(chat_id)?.version == Some(n) || !is_untouched(&dir, &version) {
+            return Ok(false);
+        }
+        self.db().execute("DELETE FROM version WHERE chat_id = ?1 AND n = ?2", params![chat_id, n])?;
+        let _ = fs::remove_dir_all(dir);
+        self.touch();
+        Ok(true)
+    }
+
+    /// Утверждённую версию правки руками больше не убирают, даже снятую с расписания.
+    pub fn keep_forever(&self, chat_id: i64, n: u32) -> Result<()> {
+        let version = self.version(chat_id, n)?;
+        self.save_version(chat_id, &Version { is_approved: true, ..version })
     }
 
     pub fn open_version(&self, chat_id: i64, n: u32) -> Result<()> {
@@ -706,8 +776,38 @@ impl Store {
     }
 
     pub fn save_shared(&self, text: &str) -> Result<()> {
+        let _alone = self.shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         write_whole(&self.root.join("shared.md"), text.as_bytes())?;
         self.touch();
+        Ok(())
+    }
+
+    /// Дописывает общую память. Не прочиталась — не пишем: иначе вместо неё останется одна новая строка.
+    pub fn edit_shared(&self, edit: impl FnOnce(&str) -> String) -> Result<()> {
+        let _alone = self.shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let path = self.root.join("shared.md");
+        let old = match fs::read_to_string(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error).context("общую память не прочитать");
+            }
+            old => old.unwrap_or_default(),
+        };
+        let new = edit(&old);
+        if new != old {
+            write_whole(&path, new.as_bytes())?;
+            self.touch();
+        }
+        Ok(())
+    }
+
+    pub fn memory(&self, key: &str) -> State {
+        let sql = "SELECT data FROM memory WHERE key = ?1";
+        one(&self.db(), sql, [key]).ok().flatten().unwrap_or_default()
+    }
+
+    pub fn save_memory(&self, key: &str, state: &State) -> Result<()> {
+        let sql = "INSERT INTO memory (key, data) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET data = ?2";
+        self.db().execute(sql, params![key, serde_json::to_string(state)?])?;
         Ok(())
     }
 
@@ -1079,6 +1179,9 @@ fn has_links(dir: &Path) -> Result<bool> {
 /// Папку могли прислать: чужая переписка не даёт агенту прав и не трогает посты других клиентов.
 fn distrust(chat: &mut Chat, known: &[String]) -> Result<()> {
     chat.foreign = chat.messages.len();
+    // Чужую переписку память не разбирает и чужие выписки не записывает.
+    (chat.noted, chat.said_at, chat.noted_at, chat.is_released, chat.learned) =
+        (chat.foreign, 0, 0, false, None);
     // Работу могли прервать: «не запоминай» из неё действует и после «Повторить».
     let users = chat.messages.iter().filter(|message| matches!(message, Message::User { .. })).count();
     chat.answered = chat.answered.min(users);
@@ -1258,6 +1361,28 @@ fn can_make(scene: &Scene, name: &str) -> bool {
             number(prefix).is_some_and(|n| (1..=slides).contains(&n) && name == format!("{prefix}{n}.jpg"))
         }),
     }
+}
+
+/// Размер и отпечаток содержимого: время изменения редактор может и сохранить.
+fn stamp(file: &Path) -> (u64, u64) {
+    let Ok(bytes) = fs::read(file) else { return (0, 0) };
+    let mut hasher = std::hash::DefaultHasher::new();
+    std::hash::Hasher::write(&mut hasher, &bytes);
+    (bytes.len() as u64, std::hash::Hasher::finish(&hasher))
+}
+
+fn is_untouched(dir: &Path, version: &Version) -> bool {
+    let is_ours = |entry: std::io::Result<fs::DirEntry>| {
+        let Ok(entry) = entry else { return false };
+        let name = entry.file_name();
+        if name == OWN || name == VERSION {
+            return true;
+        }
+        let at = version.files.iter().position(|file| name == file.as_str());
+        entry.file_type().is_ok_and(|kind| kind.is_file())
+            && at.and_then(|at| version.stamps.get(at)).is_some_and(|was| *was == stamp(&entry.path()))
+    };
+    is_real_dir(dir) && fs::read_dir(dir).is_ok_and(|mut entries| entries.all(is_ours))
 }
 
 fn sign(post_key: &str, version: &mut Version, build: &Path) -> Result<()> {

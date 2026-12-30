@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use gpui::{AnyElement, Context, Window, div, prelude::*, px};
 use lasysmm_core::RUNTIME;
 use lasysmm_core::llm::{Llm, LlmError};
+use lasysmm_core::spend::Meter;
 use lasysmm_core::voice::{Recorder, join};
 
 use crate::app::{Place, Workspace};
@@ -205,8 +206,14 @@ impl Workspace {
         voice.is_asking = true;
         let id = voice.id;
         let model = hub(cx).settings.voice.clone();
+        let store = &hub(cx).store;
+        // До первого сообщения чата ещё нет, расход идёт на клиента.
+        let meter = match voice.at.key {
+            (0, client) => Meter::client(store, Some(client).filter(|id| *id > 0)),
+            (chat, _) => Meter::chat(store, chat),
+        };
         let asked = RUNTIME.spawn(async move {
-            match Llm::of(model.as_ref()) {
+            match Llm::of(model.as_ref(), &meter) {
                 Ok(llm) => llm.transcribe(&wav).await,
                 Err(error) => Err(error),
             }
