@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use tokio::task::{JoinHandle, spawn_blocking};
 
 use crate::RUNTIME;
-use crate::model::{Mark, Message, Scene, Slide, Version};
+use crate::model::{Mark, Message, Scene, Version};
 use crate::store::Store;
 use crate::{reel, render};
 
@@ -125,7 +125,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::model::ChatKind;
+    use crate::model::{ChatKind, Slide};
 
     #[test]
     fn marks_follow_their_slides() {
