@@ -25,6 +25,7 @@ use crate::model::{
 };
 use crate::release::Server;
 use crate::settings::{ImageKind, Settings};
+use crate::spend::Meter;
 use crate::store::{Store, write_whole};
 use crate::{about, dates, hand, library, media, prompt, render, search, skills, texts};
 
@@ -289,7 +290,7 @@ impl Agents {
     }
 }
 
-async fn topics(store: &Store, settings: &Settings, client: Client) -> Result<Vec<Topic>> {
+async fn topics(store: &Arc<Store>, settings: &Settings, client: Client) -> Result<Vec<Topic>> {
     #[derive(Deserialize)]
     struct Asked {
         topics: Vec<Topic>,
@@ -299,7 +300,8 @@ async fn topics(store: &Store, settings: &Settings, client: Client) -> Result<Ve
         query: String,
     }
 
-    let llm = Llm::of(settings.agent.as_ref())?;
+    let meter = Meter::client(store, Some(client.id));
+    let llm = Llm::of(settings.agent.as_ref(), &meter)?;
     let now = Local::now();
     let posts: Vec<String> = store
         .chats()?
@@ -338,7 +340,7 @@ async fn topics(store: &Store, settings: &Settings, client: Client) -> Result<Ve
         messages.push(assistant(&reply.text, &reply.calls));
         for call in &reply.calls {
             let found = match arguments::<Query>(call) {
-                Ok(asked) => search::find(settings, &asked.query).await.map(|found| found.text),
+                Ok(asked) => search::find(settings, &asked.query, &meter).await.map(|found| found.text),
                 Err(error) => Err(error),
             };
             let content = found.unwrap_or_else(|error| format!("Не вышло: {error}"));
@@ -820,8 +822,12 @@ impl Work {
         (is_answer && kind == ChatKind::About, has_late)
     }
 
+    fn meter(&self) -> Meter {
+        Meter::chat(&self.store, self.chat_id)
+    }
+
     async fn talk(&self) -> Result<String, Outcome> {
-        let llm = Llm::of(self.settings.agent.as_ref())?;
+        let llm = Llm::of(self.settings.agent.as_ref(), &self.meter())?;
         let chat = self.store.chat(self.chat_id)?;
         let client = self.store.client(chat.client_id)?;
         self.store.check_client_dir(client.id)?;
@@ -1377,7 +1383,7 @@ impl Work {
                     )
                     .into());
                 }
-                Ok(Done::Found(search::find(&self.settings, &query).await?))
+                Ok(Done::Found(search::find(&self.settings, &query, &self.meter()).await?))
             }
             "listen" => self.listen(arguments(call)?).await,
             "compose" => self.compose(call, arguments(call)?).await,
@@ -1767,7 +1773,7 @@ impl Work {
         })
         .await
         .map_err(anyhow::Error::from)??;
-        let llm = Llm::of(self.settings.agent.as_ref())?;
+        let llm = Llm::of(self.settings.agent.as_ref(), &self.meter())?;
         let asked = json!({ "role": "user", "content": [
             { "type": "text", "text": prompt::LISTEN },
             audio_part(&wav),
@@ -1788,7 +1794,7 @@ impl Work {
     }
 
     async fn compose(&self, call: &Call, asked: Compose) -> Result<Done, Failed> {
-        let llm = match Llm::of(self.settings.music.as_ref()) {
+        let llm = match Llm::of(self.settings.music.as_ref(), &self.meter()) {
             Err(LlmError::NoModel) => {
                 self.offer("Музыку сочиняет отдельная модель, её можно выбрать.", Fix::Settings);
                 return Err(anyhow!(
@@ -1834,7 +1840,7 @@ impl Work {
             self.offer("Без поиска референсы не найти.", Fix::Settings);
             return Err(anyhow!("поиск не подключён, настройки человеку уже предложены").into());
         }
-        let pictures = search::pictures(&self.settings, query).await?;
+        let pictures = search::pictures(&self.settings, query, &self.meter()).await?;
         let dir = self.store.references_dir(self.chat_id);
         fs::create_dir_all(&dir).map_err(anyhow::Error::from)?;
         let set = Local::now().timestamp();
@@ -1943,7 +1949,7 @@ impl Work {
         if asked.kind == ImageKind::Edit && asked.references.is_empty() {
             return Err(anyhow!("для edit нужен исходный снимок в references").into());
         }
-        let llm = Llm::of(self.settings.image_model(asked.kind)).map_err(|error| match error {
+        let llm = Llm::of(self.settings.image_model(asked.kind), &self.meter()).map_err(|error| match error {
             LlmError::NoModel => Failed::Tool(anyhow!(
                 "модель для картинок не выбрана: скажи человеку, что её можно выбрать в настройках, и обойдись его снимками, образец вместо картинки не бери"
             )),
@@ -2023,7 +2029,7 @@ impl Work {
     }
 
     async fn make_video(&self, call: &Call, asked: AskedVideo) -> Result<Done, Failed> {
-        let llm = match Llm::of(self.settings.video.as_ref()) {
+        let llm = match Llm::of(self.settings.video.as_ref(), &self.meter()) {
             Err(LlmError::NoModel) => {
                 self.offer("Видео снимает отдельная модель, её можно выбрать.", Fix::Settings);
                 return Err(anyhow!(
@@ -2469,6 +2475,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    use crate::spend::{Entry, Kind};
 
     #[test]
     fn a_rule_is_not_remembered_when_the_person_said_so() {
@@ -2803,6 +2810,12 @@ mod tests {
                 assert_eq!(messages[messages.len() - 2], told, "{tool}: {no}");
             }
         }
+        // В расходы попадает заказ, а не вопрос и не отказ.
+        let counted = |agents: &Arc<Agents>| {
+            let is_order = |entry: &&Entry| matches!(entry.kind, Kind::Images | Kind::Music | Kind::Video);
+            agents.store.spent().unwrap().iter().filter(is_order).count()
+        };
+        assert_eq!(counted(&agents), 0);
         // Тот же вопрос словами самой модели согласия не даёт.
         let echo = json!({ "content": texts::IMAGE_QUESTION });
         is(turn(&agents, Some("ещё"), &[echo]).await, texts::IMAGE_QUESTION, "");
@@ -2817,6 +2830,7 @@ mod tests {
         drop(agents);
         agents = open();
         is(turn(&agents, Some("да"), &[wants(&[("make_image", "a")])]).await, "Понял.", "a c");
+        assert_eq!(counted(&agents), 2);
 
         // Ответ потерялся, деньги могли уйти: повтор спрашивает снова.
         let broken = json!({ "choices": [{ "delta": { "audio": { "data": "AAAA" } } }] });

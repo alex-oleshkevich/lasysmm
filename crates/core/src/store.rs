@@ -23,6 +23,7 @@ use crate::reel::{THUMBS_PER_SECOND, max_ms};
 use crate::release::new_id;
 use crate::render::MAX_SLIDES;
 use crate::search::MAX_PICTURES;
+use crate::spend::Entry;
 
 const NEW: &str = "new-";
 /// Превью, черновые сборки и служебные копии чатов. Агент туда не смотрит.
@@ -79,7 +80,8 @@ impl Store {
                  data TEXT NOT NULL,
                  PRIMARY KEY (chat_id, n)
              );
-             CREATE TABLE IF NOT EXISTS memory (key TEXT PRIMARY KEY, data TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS memory (key TEXT PRIMARY KEY, data TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS spend (ref TEXT PRIMARY KEY, data TEXT NOT NULL);",
         )?;
         let store = Self {
             _lock: lock,
@@ -244,6 +246,7 @@ impl Store {
         saved.sort_by_key(|(chat, _)| chat.id);
         let mut known: Vec<String> =
             self.chats()?.into_iter().map(|chat| chat.post_id).filter(|id| !id.is_empty()).collect();
+        let mut tags: Vec<String> = self.chats()?.into_iter().map(|chat| chat.tag).collect();
         {
             let mut db = self.db();
             let tx = db.transaction()?;
@@ -253,6 +256,11 @@ impl Store {
                 chat.client_id = client.id;
                 interrupt(&mut chat);
                 distrust(&mut chat, &known)?;
+                // У копии чата расходы свои.
+                if tags.contains(&chat.tag) {
+                    chat.tag.clear();
+                }
+                tags.extend(Some(chat.tag.clone()).filter(|tag| !tag.is_empty()));
                 known.extend(Some(chat.post_id.clone()).filter(|id| !id.is_empty()));
                 chat.id = insert_chat(&tx, &chat)?;
                 let mut versions = Vec::new();
@@ -411,6 +419,43 @@ impl Store {
 
     pub fn say(&self, chat_id: i64, message: Message) -> Result<()> {
         self.edit_chat(chat_id, |chat| chat.messages.push(message))
+    }
+
+    /// Журнал платных запросов: удаление чата и клиента его не трогает.
+    pub fn record_spend(&self, reference: &str, entry: &Entry) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO spend (ref, data) VALUES (?1, ?2)
+             ON CONFLICT (ref) DO UPDATE SET data = json_set(spend.data, '$.usd', excluded.data ->> '$.usd')
+             WHERE excluded.data ->> '$.usd' IS NOT NULL",
+            params![reference, serde_json::to_string(entry)?],
+        )?;
+        self.touch();
+        Ok(())
+    }
+
+    /// Прежняя запись с тем же номером остаётся под другим: цена придёт уже новой.
+    pub fn rename_spend(&self, reference: &str, new: &str) -> Result<()> {
+        let db = self.db();
+        db.execute("UPDATE spend SET ref = ref || ' ' || rowid WHERE ref = ?1", [new])?;
+        db.execute("UPDATE spend SET ref = ?2 WHERE ref = ?1", params![reference, new])?;
+        Ok(())
+    }
+
+    pub fn forget_spend(&self, reference: &str) -> Result<()> {
+        self.db().execute("DELETE FROM spend WHERE ref = ?1", [reference])?;
+        self.touch();
+        Ok(())
+    }
+
+    pub fn spent(&self) -> Result<Vec<Entry>> {
+        let rows = list(&self.db(), "SELECT rowid, data FROM spend ORDER BY rowid", [])?;
+        Ok(rows.into_iter().map(|(_, entry)| entry).collect())
+    }
+
+    pub fn spent_on(&self, tag: &str) -> Result<Vec<Entry>> {
+        let sql = "SELECT rowid, data FROM spend WHERE data ->> '$.tag' = ?1";
+        let rows = list(&self.db(), sql, [tag])?;
+        Ok(rows.into_iter().map(|(_, entry)| entry).collect())
     }
 
     /// Пост, который ещё может выйти, без ведома человека не пропадает.
