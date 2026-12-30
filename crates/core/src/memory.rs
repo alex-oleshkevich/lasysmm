@@ -464,7 +464,10 @@ impl Agents {
     /// Зовётся при включении: сказанное при выключенной памяти не разбирается и потом.
     pub fn skip_said(&self) -> Result<()> {
         for chat in self.store().chats()? {
-            self.store().edit_chat(chat.id, |chat| chat.noted = chat.messages.len())?;
+            // Граница отката тоже: отказ по уже идущему запросу не вернёт разбор назад.
+            self.store().edit_chat(chat.id, |chat| {
+                (chat.noted, chat.noting) = (chat.messages.len(), chat.messages.len());
+            })?;
         }
         Ok(())
     }

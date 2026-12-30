@@ -1410,11 +1410,14 @@ impl Work {
                     self.edit_about(SECTION, |about| Ok(about::remember(about, SECTION, &text)))?;
                 }
                 // Просьбу уже выполнили: разбор разговора не вернёт запись, которую человек потом сотрёт.
+                // Просит то сообщение, что модель видела: дописанное после него разбирается как обычно.
+                let (read, _) = *media::lock(&self.seen);
                 self.store.edit_chat(self.chat_id, |chat| {
-                    let asked = chat.messages.iter().rev().find_map(|message| match message {
+                    let asked = from_person(chat).take(read).filter_map(|message| match message {
                         Message::User { text, .. } => Some(text.clone()),
                         _ => None,
                     });
+                    let asked = asked.last();
                     chat.auto.extend(asked);
                 })?;
                 Ok(Done::Text("Запомнил.".into()))
