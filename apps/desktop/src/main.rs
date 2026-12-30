@@ -142,6 +142,17 @@ fn start(cx: &mut App) -> Result<()> {
         }
     })
     .detach();
+    // Память разбирает чаты, когда в них затихли.
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(10)).await;
+            cx.update(|cx| {
+                let hub = hub(cx).clone();
+                hub.agents.notice(&hub.settings);
+            });
+        }
+    })
+    .detach();
     release::keep_syncing(cx);
     settings::fill_models(cx);
     if shared.settings.agent.is_none() && !shared.store.clients()?.is_empty() {

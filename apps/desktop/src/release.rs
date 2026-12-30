@@ -158,10 +158,10 @@ impl Workspace {
         let comment = input(&chat.comment, "Первый комментарий", window, cx);
         let listen = [&caption, &comment]
             .map(|input| {
-                cx.subscribe(input, |view, _, event, cx| {
-                    if matches!(event, InputEvent::Blur) {
-                        view.keep_release(cx);
-                    }
+                cx.subscribe(input, |view, _, event, cx| match event {
+                    InputEvent::Blur => _ = view.keep_release(cx),
+                    InputEvent::Change => hub(cx).agents.watch().typed(),
+                    _ => {}
                 })
             })
             .into();
@@ -402,7 +402,7 @@ impl Workspace {
                 version: None,
                 files: Vec::new(),
             };
-            let _ = hub.agents.send(chat, message, &hub.settings);
+            let _ = hub.agents.send_auto(chat, message, &hub.settings);
         }
         cx.notify();
     }

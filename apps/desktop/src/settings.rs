@@ -6,6 +6,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{Root, TitleBar};
 use lasysmm_core::llm::{self, ModelInfo};
+use lasysmm_core::memory::Field;
 use lasysmm_core::release::{Server, key_name, waits_on_server};
 use lasysmm_core::settings::{ImageKind, Model, Search, Service, Settings, Theme, openrouter, service_url};
 use lasysmm_core::{RUNTIME, keys};
@@ -196,6 +197,13 @@ impl SettingsView {
                 }
             }),
             cx.subscribe(&memory, |view, memory, event, cx| {
+                // Пока курсор в поле, память из разговоров ждёт: запись из поля затёрла бы её.
+                match event {
+                    InputEvent::Focus => hub(cx).agents.watch().hold(Field::Shared, true),
+                    InputEvent::Blur => hub(cx).agents.watch().hold(Field::Shared, false),
+                    InputEvent::Change => hub(cx).agents.watch().typed(),
+                    _ => {}
+                }
                 if matches!(event, InputEvent::Change) {
                     let text = memory.read(cx).value().to_string();
                     if let Err(error) = hub(cx).store.save_shared(&text) {
@@ -253,6 +261,7 @@ impl SettingsView {
         view.search_saved = settings.search.key_name().is_some_and(has_key);
         view.refresh_search_hint(window, cx);
         view.save_server(window, cx);
+        cx.on_release(|_, cx| hub(cx).agents.watch().hold(Field::Shared, false)).detach();
         if settings.services.is_empty() {
             view.start_adding(window, cx);
         }
@@ -780,6 +789,35 @@ impl SettingsView {
         div().text_size(px(13.0)).text_color(colors(cx).dim).child(note)
     }
 
+    fn memory_switch(&self, cx: &mut Context<Self>) -> Div {
+        let forgets = hub(cx).settings.forgets;
+        let choice = |value: bool, label: &'static str, cx: &mut Context<Self>| {
+            ui::segment(label, label, forgets == value, cx).h(px(30.0)).on_click(cx.listener(
+                move |_, _, _, cx| {
+                    edit_settings(cx, |settings| settings.forgets = value);
+                    cx.notify();
+                },
+            ))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().child("Запоминать из разговоров"))
+                    .child(ui::segments(cx).child(choice(false, "Да", cx)).child(choice(true, "Нет", cx))),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(colors(cx).dim)
+                    .child("Делает платные запросы к модели агента."),
+            )
+    }
+
     fn publishing(&self, cx: &mut Context<Self>) -> Div {
         let c = colors(cx);
         let publishes = hub(cx).settings.publishes;
@@ -887,6 +925,8 @@ impl SettingsView {
             )
             .child(part("Публикация"))
             .child(self.publishing(cx))
+            .child(part("Память"))
+            .child(self.memory_switch(cx))
             .child(part("Тема"))
             .child(
                 ui::segments(cx)
@@ -978,6 +1018,7 @@ impl Render for SettingsView {
             ui::segment(label, label, self.is_memory == is_memory, cx).on_click(cx.listener(
                 move |view, _, _, cx| {
                     view.is_memory = is_memory;
+                    hub(cx).agents.watch().hold(Field::Shared, false);
                     cx.notify();
                 },
             ))

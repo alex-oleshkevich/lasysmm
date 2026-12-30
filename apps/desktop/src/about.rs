@@ -4,6 +4,7 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use lasysmm_core::about;
+use lasysmm_core::memory::Field;
 use lasysmm_core::model::Message;
 
 use crate::app::{Menu, Place, Workspace};
@@ -215,17 +216,19 @@ impl Workspace {
         let input =
             cx.new(|cx| TextareaState::new(window, cx).auto_grow(12, 2000).default_value(base.clone()));
         input.update(cx, |input, cx| input.focus(window, cx));
-        let listen = cx.subscribe(&input, |view, _, event, cx| {
-            if matches!(event, InputEvent::Blur) {
-                view.save_about(cx);
-            }
+        let listen = cx.subscribe(&input, |view, _, event, cx| match event {
+            InputEvent::Blur => view.save_about(cx),
+            InputEvent::Change => hub(cx).agents.watch().typed(),
+            _ => {}
         });
+        hub(cx).agents.watch().hold(Field::About, true);
         self.about_edit = Some(AboutEdit { client_id, base, input, _listen: listen });
         cx.notify();
     }
 
     pub fn save_about(&mut self, cx: &mut Context<Self>) {
         let Some(edit) = self.about_edit.take() else { return };
+        hub(cx).agents.watch().hold(Field::About, false);
         cx.notify();
         let text = edit.input.read(cx).value().to_string();
         if text == edit.base {
@@ -250,6 +253,7 @@ impl Workspace {
         }
         if let Err(error) = saved {
             self.notice = Some(format!("Документ не сохранился: {error}"));
+            hub(cx).agents.watch().hold(Field::About, true);
             self.about_edit = Some(edit);
         }
     }
@@ -266,7 +270,7 @@ impl Workspace {
         let message =
             Message::User { text: text.into(), marks: Vec::new(), version: None, files: Vec::new() };
         let started = hub.store.about_chat(client_id).and_then(|chat| {
-            hub.agents.send(chat, message, &hub.settings)?;
+            hub.agents.send_auto(chat, message, &hub.settings)?;
             Ok(chat)
         });
         match started {

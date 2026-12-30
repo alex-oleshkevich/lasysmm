@@ -6,6 +6,7 @@ pub mod library;
 pub mod llm;
 pub mod login;
 pub mod media;
+pub mod memory;
 pub mod model;
 pub mod planner;
 pub mod prompt;
