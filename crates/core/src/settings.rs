@@ -23,6 +23,8 @@ pub struct Settings {
     pub search: Search,
     /// Выключено — в расписании напоминания, посты человек выкладывает сам.
     pub publishes: bool,
+    /// Выключено — из разговоров ничего само не запоминается.
+    pub forgets: bool,
     /// Адрес своего сервера публикации.
     pub server: Option<String>,
     pub theme: Theme,

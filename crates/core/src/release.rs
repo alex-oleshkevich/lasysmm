@@ -164,6 +164,9 @@ impl Releases {
         }
         self.sending().insert(chat_id, None);
         self.canceled().remove(&chat_id);
+        if let Ok(Some(n)) = self.store.chat(chat_id).map(|chat| chat.version) {
+            let _ = self.store.keep_forever(chat_id, n);
+        }
         let releases = self.clone();
         self.store.touch();
         let task = RUNTIME.spawn(async move {
@@ -175,6 +178,7 @@ impl Releases {
                     chat.kit = Some(kit);
                     chat.sent = None;
                     chat.status = Status::Scheduled;
+                    chat.is_released = true;
                     chat.release_error = None;
                     chat.trouble = is_due(chat).then(due);
                 }

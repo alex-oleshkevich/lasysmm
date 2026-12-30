@@ -23,6 +23,7 @@ use lasysmm_core::{media, render, search};
 use crate::about::AboutEdit;
 use crate::client_settings::Instructions;
 use crate::editor::Field;
+use crate::hand::Hand;
 use crate::hub::{Hub, edit_settings, hub};
 use crate::library::Library;
 use crate::player::PlayerView;
@@ -135,6 +136,7 @@ pub struct Workspace {
     pub pull: Option<Pull>,
     /// Открытый кадр карусели.
     pub slide: usize,
+    pub hand: Hand,
     pub notice: Option<String>,
     /// Почему окно не закрылось: видно на любом экране, в отличие от notice.
     pub close_warning: Option<String>,
@@ -198,6 +200,7 @@ impl Workspace {
             cx.subscribe_in(&composer, window, |view, _, event, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => view.send(window, cx),
                 InputEvent::Blur => view.keep_text(cx),
+                InputEvent::Change => hub(cx).agents.watch().typed(),
                 _ => {}
             }),
             cx.observe_window_appearance(window, |_, window, cx| {
@@ -292,6 +295,7 @@ impl Workspace {
             track_bounds: Rc::default(),
             pull: None,
             slide: 0,
+            hand: Hand::default(),
             notice: None,
             close_warning: None,
             voice: None,
@@ -509,6 +513,7 @@ impl Workspace {
         if self.keep_widths.take().is_some() {
             edit_settings(cx, |_| {});
         }
+        self.finish_writing(cx);
         self.save_field(cx);
         self.keep_text(cx);
         self.save_about(cx);
@@ -524,6 +529,12 @@ impl Workspace {
             }
             self.close_warning =
                 Some("Не всё сохранилось. Закройте окно ещё раз, чтобы выйти без последней правки".into());
+        } else if self.hand.is_building() {
+            if std::mem::replace(&mut self.is_closing, true) {
+                return true;
+            }
+            self.close_warning =
+                Some("Кадр ещё собирается. Закройте окно ещё раз, чтобы выйти без последней правки".into());
         } else if self.warn_of_reading() {
             // Оплаченный текст пропал бы вместе с программой.
             self.close_warning =
@@ -566,6 +577,7 @@ impl Workspace {
         self.deleting = None;
         self.copied = None;
         self.is_caption_open = false;
+        self.hand.let_go();
         self.place = place;
         self.tab = Tab::Work;
         self.menu = None;
@@ -617,6 +629,10 @@ impl Workspace {
             return;
         }
         self.notice = None;
+        // Агент взял бы кадр без последней правки.
+        if !self.settle_hand(cx) {
+            return;
+        }
         self.save_field(cx);
         self.close_caption(cx);
         self.keep_release(cx);
@@ -709,6 +725,9 @@ impl Workspace {
     }
 
     pub fn retry(&mut self, cx: &mut Context<Self>) {
+        if !self.settle_hand(cx) {
+            return;
+        }
         let hub = hub(cx).clone();
         if let Place::Chat(id) = self.place
             && let Err(error) = hub.agents.start(id, &hub.settings)
@@ -732,6 +751,9 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if !self.settle_hand(cx) {
+            return;
+        }
         if let Err(error) = choose_idea(&hub(cx).store, id, message, index) {
             self.notice = Some(format!("Заход не открылся: {error}"));
         }
@@ -747,6 +769,9 @@ impl Workspace {
     ) {
         self.composer.update(cx, |input, cx| input.focus(window, cx));
         let Place::Chat(id) = self.place else { return };
+        if !self.settle_hand(cx) {
+            return;
+        }
         let hub = hub(cx).clone();
         let taken = hub.store.edit_chat(id, |chat| match chat.messages.get_mut(message) {
             Some(Message::References { items, chosen }) => {
@@ -764,7 +789,7 @@ impl Workspace {
             }
             let text = format!("Берём приём «{trick}»");
             let said = Message::User { text, marks: Vec::new(), version: None, files: Vec::new() };
-            if let Err(error) = hub.agents.send(id, said, &hub.settings) {
+            if let Err(error) = hub.agents.send_auto(id, said, &hub.settings) {
                 self.notice = Some(error.to_string());
             }
         }
@@ -814,7 +839,17 @@ impl Workspace {
         let text = if is_empty { title } else { format!("{typed} {title}") };
         self.composer.update(cx, |input, cx| input.set_value(text, window, cx));
         if is_empty {
+            let title = self.composer.read(cx).value().trim().to_string();
             self.send(window, cx);
+            // Тему придумала модель: это не слова человека.
+            if let Place::Chat(id) = self.place {
+                let _ = hub(cx).store.edit_chat(id, |chat| {
+                    let is_topic =
+                        |message: &&Message| matches!(message, Message::User { text, .. } if *text == title);
+                    let sent = chat.messages.iter().rev().find(is_topic).cloned();
+                    chat.auto.extend(sent);
+                });
+            }
         } else {
             self.keep_text(cx);
         }
@@ -1037,6 +1072,9 @@ impl Workspace {
     }
 
     pub fn set_version(&mut self, n: u32, cx: &mut Context<Self>) {
+        if !self.settle_hand(cx) {
+            return;
+        }
         self.save_field(cx);
         if !self.keep_release(cx) {
             return;
@@ -1044,6 +1082,7 @@ impl Workspace {
         if let Place::Chat(id) = self.place {
             let _ = hub(cx).store.open_version(id, n);
         }
+        self.hand.let_go();
         self.menu = None;
         self.is_caption_open = false;
         cx.notify();
@@ -1069,7 +1108,8 @@ impl Workspace {
         if self.is_recording() {
             return self.cancel_voice(cx);
         }
-        if self.menu.take().is_none() && (self.field.take().is_some() || self.close_caption(cx)) {
+        if self.menu.take().is_none() && self.hand_dismiss(window, cx) {
+        } else if self.field.take().is_some() || self.close_caption(cx) {
             self.composer.update(cx, |input, cx| input.focus(window, cx));
         }
         cx.notify();
@@ -1382,6 +1422,7 @@ impl Render for Workspace {
             .id("workspace")
             .key_context("Workspace")
             .track_focus(&self.focus)
+            .map(|page| self.hand_keys(page, cx))
             .size_full()
             .flex()
             .flex_col()
