@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, Context, Div, Entity, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, RenderImage,
-    ScrollEvent, Subscription, Window, actions, deferred, div, img, prelude::*, px,
+    ScrollEvent, Subscription, Window, actions, deferred, div, img, prelude::*, px, uniform_list,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use image::{DynamicImage, Frame, RgbaImage};
-use lasysmm_core::hand;
+use lasysmm_core::hand::{self, Shift};
 use lasysmm_core::library::{Kind, kind};
 use lasysmm_core::model::{Align, Format, Layer, Scene, Slide, Text};
 use lasysmm_core::render::{self, FONTS, MAX_SLIDES};
@@ -29,7 +29,7 @@ actions!(
 
 const PANEL_W: f32 = 600.0;
 /// Столько свежих снимков показывает выбор фото.
-const PICKED: usize = 60;
+const ACROSS: usize = 4;
 const PANEL_H: f32 = 44.0;
 /// Ближе этого, в точках экрана, текст прилипает.
 const SNAP: f32 = 6.0;
@@ -56,8 +56,14 @@ pub struct Hand {
     turn: u64,
     /// Чат и версия, к которым относится отмена.
     of: Option<(i64, u32)>,
-    past: Vec<Scene>,
-    future: Vec<Scene>,
+    past: Vec<Step>,
+    future: Vec<Step>,
+}
+
+struct Step {
+    scene: Scene,
+    /// Как вернуть кадры на места, если они менялись.
+    shift: Option<Shift>,
 }
 
 /// Куда пойдёт снимок из библиотеки.
@@ -73,6 +79,9 @@ struct Working {
     scene: Scene,
     /// Меняются сами кадры: какой показать, когда соберутся.
     then: Option<usize>,
+    shift: Option<Shift>,
+    /// Это отмена: обратный шаг лежит в `future`.
+    is_back: bool,
 }
 
 struct Writing {
@@ -183,7 +192,7 @@ fn snap(at: f32, half: f32, edges: (f32, f32), near: f32) -> (f32, Option<f32>) 
 impl Workspace {
     /// Руками правят только готовый кадр, и не тогда, когда над ним работает агент.
     fn is_reshaping(&self) -> bool {
-        self.working().is_some_and(|working| working.then.is_some())
+        self.working().is_some_and(|working| working.shift.is_some())
     }
 
     /// Пока кадры переставляются, номера на экране ещё прежние: править нельзя.
@@ -266,27 +275,39 @@ impl Workspace {
             self.hand.of = Some(of);
             self.hand.past.clear();
         }
-        self.hand.past.push(before);
+        self.hand.past.push(Step { scene: before, shift: None });
         self.hand.future.clear();
         self.assemble(after, cx);
         true
     }
 
-    /// Добавляет, дублирует, удаляет кадр или меняет фото у чужого: после сборки показывается кадр `then`.
-    fn reshape(&mut self, then: usize, edit: impl FnOnce(&mut Vec<Slide>), cx: &mut Context<Self>) {
+    /// Меняет сами кадры: `to` — куда переезжает каждый прежний, после сборки показывается кадр `then`.
+    fn reshape(
+        &mut self,
+        then: usize,
+        to: impl Fn(usize) -> Option<usize>,
+        edit: impl FnOnce(&mut Vec<Slide>),
+        cx: &mut Context<Self>,
+    ) {
         self.save_field(cx);
+        let count = self.hand_scene().map_or(0, |scene| scene.slides.len());
         if !self.settle_hand(cx) || !self.change_scene(|scene| edit(&mut scene.slides), cx) {
             return;
         }
         let Some(id) = self.chat().map(|chat| chat.id) else { return };
+        let shift = Shift { moves: (0..count).map(to).collect(), restore: Vec::new() };
         if let Some(working) = self.hand.working.get_mut(&id) {
-            working.then = Some(then);
+            if let Some(step) = self.hand.past.last_mut() {
+                step.shift = Some(shift.back(working.scene.slides.len()));
+            }
+            (working.then, working.shift) = (Some(then), Some(shift));
         }
     }
 
     pub fn duplicate_slide(&mut self, i: usize, cx: &mut Context<Self>) {
         self.reshape(
             i + 1,
+            |j| Some(j + usize::from(j > i)),
             |slides| {
                 if let Some(slide) = slides.get(i).cloned().filter(|_| slides.len() < MAX_SLIDES) {
                     slides.insert(i + 1, slide);
@@ -301,6 +322,7 @@ impl Workspace {
         let count = self.hand_scene().map_or(0, |scene| scene.slides.len());
         self.reshape(
             i.min(count.saturating_sub(2)),
+            |j| (j != i).then(|| j - usize::from(j > i)),
             |slides| {
                 if i < slides.len() && slides.len() > 2 {
                     slides.remove(i);
@@ -329,6 +351,7 @@ impl Workspace {
                 let count = self.hand_scene().map_or(0, |scene| scene.slides.len());
                 self.reshape(
                     count,
+                    Some,
                     |slides| {
                         if slides.len() < MAX_SLIDES {
                             slides.push(photo);
@@ -340,6 +363,7 @@ impl Workspace {
             // Новое фото ложится по середине и без увеличения, тексты и затемнение остаются.
             Pick::Replace(i) => self.reshape(
                 i,
+                Some,
                 |slides| {
                     if let Some(slide) = slides.get_mut(i) {
                         *slide = Slide {
@@ -363,20 +387,40 @@ impl Workspace {
         let store = hub(cx).store.clone();
         let c = colors(cx);
         let names = store.files(client).into_iter().filter(|name| kind(name) == Some(Kind::Picture));
-        let tiles: Vec<_> = names
-            .take(PICKED)
-            .enumerate()
-            .filter_map(|(i, name)| {
-                let tile = ui::tile(client, &name, 96.0, &store, cx)?;
-                Some(
-                    ui::menu_item(("photo", i), name.clone(), cx)
-                        .p(px(3.0))
-                        .child(tile)
-                        .on_click(cx.listener(move |view, _, _, cx| view.pick_photo(name.clone(), cx))),
-                )
-            })
-            .collect();
-        let is_empty = tiles.is_empty();
+        let names: Vec<String> = names.collect();
+        let (is_empty, rows) = (names.is_empty(), names.len().div_ceil(ACROSS));
+        // Рисуются только видимые ряды: снимков в библиотеке могут быть сотни.
+        let photos = uniform_list(
+            "photos",
+            rows,
+            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                let store = hub(cx).store.clone();
+                range
+                    .map(|row| {
+                        let tiles: Vec<_> = names
+                            .iter()
+                            .enumerate()
+                            .skip(row * ACROSS)
+                            .take(ACROSS)
+                            .filter_map(|(i, name)| {
+                                let tile = ui::tile(client, name, 96.0, &store, cx)?;
+                                let name = name.clone();
+                                Some(
+                                    ui::menu_item(("photo", i), name.clone(), cx)
+                                        .p(px(3.0))
+                                        .child(tile)
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.pick_photo(name.clone(), cx)
+                                        })),
+                                )
+                            })
+                            .collect();
+                        div().flex().gap(px(4.0)).pb(px(4.0)).children(tiles)
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .h(px(rows.min(3) as f32 * 106.0));
         let panel = ui::menu(cx)
             .w(px(452.0))
             .p(px(12.0))
@@ -385,16 +429,7 @@ impl Workspace {
             .when(is_empty, |panel| {
                 panel.child(div().text_color(c.dim).child("В библиотеке клиента нет снимков"))
             })
-            .child(
-                div()
-                    .id("photos")
-                    .max_h(px(330.0))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(4.0))
-                    .children(tiles),
-            )
+            .child(photos)
             .on_mouse_down_out(cx.listener(|view, _, _, cx| {
                 view.hand.picker = None;
                 cx.notify();
@@ -423,7 +458,8 @@ impl Workspace {
         let dir = store.new_build(id);
         self.hand.turn += 1;
         let turn = self.hand.turn;
-        self.hand.working.insert(id, Working { turn, from, scene, then: None });
+        let working = Working { turn, from, scene, then: None, shift: None, is_back: false };
+        self.hand.working.insert(id, working);
         self.notice = None;
         // Согласие выйти без прежней правки на новую не переходит.
         self.is_closing = false;
@@ -442,17 +478,24 @@ impl Workspace {
                     let _ = std::fs::remove_dir_all(&dir);
                     return;
                 }
-                let then = view.hand.working.remove(&id).and_then(|working| working.then);
+                let Some(Working { then, shift, is_back, .. }) = view.hand.working.remove(&id) else {
+                    return;
+                };
                 view.is_closing = false;
                 view.close_warning = None;
                 let done = built
                     .map_err(anyhow::Error::from)
                     .and_then(|scene| scene)
-                    .and_then(|scene| hand::commit(&store, id, from, scene, &dir));
+                    .and_then(|scene| hand::commit(&store, id, from, scene, &dir, shift.as_ref()));
                 match done {
-                    Ok(n) => {
+                    Ok((n, gone)) => {
                         if view.hand.of == Some((id, from)) {
                             view.hand.of = Some((id, n));
+                            // Отмена вернёт метки убранного кадра.
+                            let steps = if is_back { &mut view.hand.future } else { &mut view.hand.past };
+                            if let Some(shift) = steps.last_mut().and_then(|step| step.shift.as_mut()) {
+                                shift.restore = gone;
+                            }
                         }
                         if let Some(slide) = then.filter(|_| view.chat().is_some_and(|chat| chat.id == id)) {
                             // Выбор в ленте остаётся: повторное Del убирает следующий кадр.
@@ -496,9 +539,16 @@ impl Workspace {
         let hand = &mut self.hand;
         let (from, to) =
             if is_back { (&mut hand.past, &mut hand.future) } else { (&mut hand.future, &mut hand.past) };
-        let Some(scene) = from.pop() else { return };
-        to.push(now);
+        let Some(Step { scene, shift }) = from.pop() else { return };
+        let count = scene.slides.len();
+        to.push(Step { scene: now, shift: shift.as_ref().map(|shift| shift.back(count)) });
         self.assemble(scene, cx);
+        let Some(id) = self.chat().map(|chat| chat.id) else { return };
+        if let Some(working) = self.hand.working.get_mut(&id) {
+            working.is_back = is_back;
+            working.then = shift.is_some().then(|| self.slide.min(count.saturating_sub(1)));
+            working.shift = shift;
+        }
     }
 
     /// Кнопки отмены рядом с выбором версии.

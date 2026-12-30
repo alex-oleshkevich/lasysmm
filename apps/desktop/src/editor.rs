@@ -366,10 +366,12 @@ impl Workspace {
                 .border_color(if i == self.slide { c.ink } else { gpui::transparent_black() })
                 .cursor_pointer()
                 .child(ui::photo(picture.clone()).w(px(72.0)).h(px(90.0)).rounded(px(4.0)))
-                .on_click(cx.listener(move |view, _, _, cx| {
+                .on_click(cx.listener(move |view, _, window, cx| {
                     view.save_field(cx);
                     view.finish_writing(cx);
                     view.hand.let_go();
+                    // Иначе Del уйдёт в поле сообщения.
+                    window.focus(&view.focus, cx);
                     view.hand.is_strip = true;
                     view.slide = i;
                     cx.notify();

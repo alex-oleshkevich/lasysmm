@@ -35,10 +35,17 @@ pub fn assemble(store: Arc<Store>, client_id: i64, scene: Scene, dir: PathBuf) -
     RUNTIME.spawn(build(store, client_id, scene, dir))
 }
 
-/// Кладёт собранную правку поверх версии `from` и отдаёт номер получившейся.
+/// Кладёт собранную правку поверх версии `from`; отдаёт номер получившейся и метки убранных кадров.
 ///
 /// Правки подряд ложатся в одну версию. Версия агента и утверждённая в расписание не меняются никогда.
-pub fn commit(store: &Store, chat_id: i64, from: u32, scene: Scene, dir: &Path) -> Result<u32> {
+pub fn commit(
+    store: &Store,
+    chat_id: i64,
+    from: u32,
+    scene: Scene,
+    dir: &Path,
+    shift: Option<&Shift>,
+) -> Result<(u32, Vec<Mark>)> {
     let chat = store.chat(chat_id)?;
     if chat.busy {
         bail!("агент работает над постом");
@@ -58,62 +65,59 @@ pub fn commit(store: &Store, chat_id: i64, from: u32, scene: Scene, dir: &Path) 
         && !before.is_approved
         && [&chat.kit, &chat.sent].into_iter().flatten().all(|kit| kit.version != from);
     let parent = if is_open { before.parent } else { Some(from) };
-    let after = scene.clone();
     let version = Version { parent, note: note.clone(), scene, ..Version::default() };
     let n = store.add_version(chat_id, version, dir)?;
     // Сначала новая, потом прежняя: при обрыве останутся обе.
     let is_replaced = is_open && store.drop_version(chat_id, from)?;
-    let moves = slide_moves(&before.scene.slides, &after.slides);
+    let mut gone = Vec::new();
     store.edit_chat(chat_id, |chat| {
-        move_marks(&mut chat.draft.marks, &moves);
+        gone = shift.map_or_else(Vec::new, |shift| shift.apply(&mut chat.draft.marks));
         if is_replaced {
             chat.messages.pop();
         }
         chat.messages.push(Message::Version { n, note, by_hand: true });
     })?;
-    Ok(n)
+    Ok((n, gone))
 }
 
-/// Куда переехал каждый кадр прежней сборки; `None` — его удалили.
-fn slide_moves(old: &[Slide], new: &[Slide]) -> Vec<Option<usize>> {
-    let same: [fn(&Slide, &Slide) -> bool; 2] = [
-        |a, b| a == b,
-        |a, b| {
-            a.image == b.image && a.texts.iter().map(|text| &text.id).eq(b.texts.iter().map(|text| &text.id))
-        },
-    ];
-    let mut moves = vec![None; old.len()];
-    let mut taken = vec![false; new.len()];
-    for same in same {
-        for (i, slide) in old.iter().enumerate() {
-            if moves[i].is_some() {
-                continue;
-            }
-            let found =
-                (0..new.len()).filter(|j| !taken[*j] && same(slide, &new[*j])).min_by_key(|j| j.abs_diff(i));
-            if let Some(j) = found {
-                (moves[i], taken[j]) = (Some(j), true);
-            }
-        }
-    }
-    // Кадр поправили на месте: число кадров то же.
-    if old.len() == new.len() {
-        for (i, to) in moves.iter_mut().enumerate() {
-            if to.is_none() && !taken[i] {
-                (*to, taken[i]) = (Some(i), true);
-            }
-        }
-    }
-    moves
+/// Перестановка кадров карусели: её знает только само действие, по двум одинаковым копиям её не угадать.
+#[derive(Clone, Default)]
+pub struct Shift {
+    /// Куда переехал каждый кадр; `None` — его убрали.
+    pub moves: Vec<Option<usize>>,
+    /// Метки, которые надо вернуть: с номерами кадров после перестановки.
+    pub restore: Vec<Mark>,
 }
 
-fn move_marks(marks: &mut Vec<Mark>, moves: &[Option<usize>]) {
-    marks.retain_mut(|mark| {
-        let Some(slide) = mark.slide else { return true };
-        let to = moves.get(slide as usize).copied().flatten();
-        mark.slide = to.map(|to| to as u32);
-        to.is_some()
-    });
+impl Shift {
+    /// Обратная перестановка для отмены; `count` — сколько кадров стало после этой.
+    pub fn back(&self, count: usize) -> Self {
+        let mut moves = vec![None; count];
+        for (from, to) in self.moves.iter().enumerate() {
+            if let Some(slot) = to.and_then(|to| moves.get_mut(to)) {
+                *slot = Some(from);
+            }
+        }
+        Shift { moves, restore: Vec::new() }
+    }
+
+    /// Переносит метки и отдаёт те, чьих кадров больше нет.
+    fn apply(&self, marks: &mut Vec<Mark>) -> Vec<Mark> {
+        let mut gone = Vec::new();
+        marks.retain_mut(|mark| {
+            let Some(slide) = mark.slide else { return true };
+            match self.moves.get(slide as usize).copied().flatten() {
+                Some(to) => mark.slide = Some(to as u32),
+                None => {
+                    gone.push(mark.clone());
+                    return false;
+                }
+            }
+            true
+        });
+        marks.extend(self.restore.iter().cloned());
+        gone
+    }
 }
 
 #[cfg(test)]
@@ -125,13 +129,19 @@ mod tests {
 
     #[test]
     fn marks_follow_their_slides() {
-        let slide = |name: &str| Slide { image: Some(name.into()), ..Slide::default() };
-        let (a, b, c) = (slide("a"), slide("b"), slide("c"));
-        let old = [a.clone(), b.clone(), c.clone()];
-        assert_eq!(slide_moves(&old, &[a.clone(), c.clone()]), [Some(0), None, Some(1)]);
-        let copied = [a.clone(), a.clone(), b.clone(), c.clone()];
-        assert_eq!(slide_moves(&old, &copied), [Some(0), Some(2), Some(3)]);
-        assert_eq!(slide_moves(&old, &[a, slide("other"), c]), [Some(0), Some(1), Some(2)]);
+        let mark = |slide| Mark { slide: Some(slide), ..Mark::default() };
+        let slides = |marks: &[Mark]| marks.iter().filter_map(|mark| mark.slide).collect::<Vec<_>>();
+        // Из копий [A, A'] убрали первую: метка копии остаётся.
+        let remove = Shift { moves: vec![None, Some(0), Some(1)], restore: Vec::new() };
+        let mut marks = vec![mark(0), mark(1)];
+        let gone = remove.apply(&mut marks);
+        assert_eq!((slides(&marks), slides(&gone)), (vec![0], vec![0]));
+        // Отмена возвращает и кадр, и его метку.
+        let mut back = remove.back(2);
+        assert_eq!(back.moves, [Some(1), Some(2)]);
+        back.restore = gone;
+        assert!(back.apply(&mut marks).is_empty());
+        assert_eq!(slides(&marks), [1, 0]);
     }
 
     #[test]
@@ -153,21 +163,21 @@ mod tests {
         let read = |n| fs::read_to_string(store.version_dir(chat, n).join("1.jpg")).unwrap();
 
         let has = |n| store.version(chat, n).is_ok();
-        let second = commit(&store, chat, first, scene(0.1), &built("раз")).unwrap();
-        let third = commit(&store, chat, second, scene(0.2), &built("два")).unwrap();
+        let second = commit(&store, chat, first, scene(0.1), &built("раз"), None).unwrap().0;
+        let third = commit(&store, chat, second, scene(0.2), &built("два"), None).unwrap().0;
         assert!(!has(second));
         assert_eq!((read(first).as_str(), read(third).as_str()), ("агент", "два"));
         assert_eq!(store.version(chat, third).unwrap().parent, Some(first));
 
         fs::write(store.version_dir(chat, third).join("1.jpg"), "ретушь человека").unwrap();
-        let fourth = commit(&store, chat, third, scene(0.3), &built("три")).unwrap();
+        let fourth = commit(&store, chat, third, scene(0.3), &built("три"), None).unwrap().0;
         assert_eq!(read(third), "ретушь человека");
 
         store.keep_forever(chat, fourth).unwrap();
-        let fifth = commit(&store, chat, fourth, scene(0.4), &built("четыре")).unwrap();
+        let fifth = commit(&store, chat, fourth, scene(0.4), &built("четыре"), None).unwrap().0;
         assert!(fifth > fourth);
         assert_eq!(read(fourth), "три");
-        assert!(commit(&store, chat, fourth, scene(0.5), &built("старое")).is_err());
+        assert!(commit(&store, chat, fourth, scene(0.5), &built("старое"), None).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }
