@@ -18,6 +18,8 @@ pub struct Client {
     pub rejected_topics: Vec<String>,
     /// Имя уже выбрано: дальше его меняет только человек.
     pub is_named: bool,
+    /// Недописанное в новом чате: самого чата ещё нет.
+    pub draft: Draft,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
