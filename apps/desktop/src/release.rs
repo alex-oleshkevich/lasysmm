@@ -2,8 +2,7 @@ use std::time::Duration;
 
 use chrono::{Days, Local, Timelike};
 use gpui::{
-    AnyElement, App, Context, Div, Entity, Focusable, FontWeight, Subscription, Window, deferred, div,
-    prelude::*, px,
+    AnyElement, App, Context, Div, Entity, FontWeight, Subscription, Window, deferred, div, prelude::*, px,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use lasysmm_core::RUNTIME;
