@@ -267,6 +267,9 @@ impl Workspace {
     }
 
     pub fn open_release(&mut self, cx: &mut Context<Self>) {
+        if !self.settle_hand(cx) {
+            return;
+        }
         let Place::Chat(id) = self.place else { return };
         let tomorrow = Local::now().date_naive().checked_add_days(Days::new(1)).unwrap_or_default();
         let at = dates::moment(&tomorrow.to_string(), "19:00");
@@ -281,6 +284,9 @@ impl Workspace {
     }
 
     pub fn approve(&mut self, cx: &mut Context<Self>) {
+        if !self.settle_hand(cx) {
+            return;
+        }
         self.notice = None;
         if !self.keep_release(cx) {
             return;
@@ -810,7 +816,7 @@ impl Workspace {
     }
 
     /// Правый низ редактора: скачать, запланировать или заменить.
-    pub fn release_corner(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub fn release_corner(&self, is_tight: bool, cx: &mut Context<Self>) -> Option<Div> {
         let chat = self.chat()?;
         let c = colors(cx);
         let n = chat.version?;
@@ -835,8 +841,8 @@ impl Workspace {
                     div()
                         .text_color(c.dim)
                         .whitespace_nowrap()
-                        .map(|note| match scene.is_video() {
-                            // Посередине стоит плеер: подпись идёт строкой над кнопками.
+                        .map(|note| match scene.is_video() || is_tight {
+                            // Внизу тесно или стоит плеер: подпись идёт строкой над кнопками.
                             true => note.absolute().right_0().bottom(px(42.0)),
                             false => note.mr(px(6.0)),
                         })
@@ -870,6 +876,9 @@ impl Workspace {
 
     /// Весь пост или один кадр. У карусели спрашиваем имя первого кадра, остальные ложатся рядом по номерам.
     pub fn save_files(&mut self, n: u32, from: Download, cx: &mut Context<Self>) {
+        if !self.settle_hand(cx) {
+            return;
+        }
         let Some(chat) = self.chat() else { return };
         let Some(version) = self.versions.iter().find(|version| version.n == n) else { return };
         let scene = version.scene.clone();

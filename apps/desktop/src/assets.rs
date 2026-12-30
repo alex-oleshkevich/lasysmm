@@ -37,6 +37,7 @@ icons!(
     "plane",
     "play",
     "plus",
+    "redo",
     "search",
     "settings",
     "spinner",
