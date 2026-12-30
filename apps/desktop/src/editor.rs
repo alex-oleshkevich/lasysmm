@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, ElementId, Entity, FontWeight, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, Stateful, Subscription, Window, canvas, deferred,
-    div, prelude::*, px,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, Stateful, Subscription, Window, anchored, canvas,
+    deferred, div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::window_paddings;
@@ -14,6 +14,7 @@ use lasysmm_core::model::{Format, Layer, Mark, Scene, Status};
 use crate::app::{BAR, Menu, Workspace};
 use crate::chat::clock;
 use crate::hub::hub;
+use crate::release::Download;
 use crate::theme::colors;
 use crate::timeline::PANEL;
 use crate::ui;
@@ -53,7 +54,7 @@ impl Workspace {
         let is_replacing = self.chat().is_some_and(|chat| {
             chat.status == Status::Scheduled && chat.kit.as_ref().map(|kit| kit.version) != chat.version
         });
-        let beside = if is_replacing { 390.0 } else { 175.0 };
+        let beside = if is_replacing { 432.0 } else { 217.0 };
         let is_crowded = scene.slides.len() as f32 * 86.0 / 2.0 + beside > room_w / 2.0;
 
         // Панель под кадром и низ, на котором стоят кнопки.
@@ -97,14 +98,14 @@ impl Workspace {
                     .bottom(px(bottom + 1.0))
                     .flex()
                     .justify_center()
+                    // Длинная кнопка замены в тесном окне не оставляет плееру середину.
+                    .when(is_replacing && room_w < 660.0, |row| row.right(px(190.0)))
                     .child(self.transport(&player, cx))
             }))
             .children(self.timeline(room_w, cx).filter(|_| scene.is_video()))
             .child(self.versions_menu(cx).bottom(px(bottom)))
-            .children(
-                self.release_corner(scene.format == Format::Story, cx)
-                    .map(|corner| corner.bottom(px(bottom))),
-            )
+            .children(self.release_corner(cx).map(|corner| corner.bottom(px(bottom))))
+            .children(self.slide_menu(cx))
             .into_any_element()
     }
 
@@ -327,6 +328,12 @@ impl Workspace {
         let c = colors(cx);
         let dir = self.dir(cx);
         let is_busy = self.chat().is_some_and(|chat| chat.busy);
+        let saved = match (self.chat(), self.saved) {
+            (Some(chat), Some((id, n, Download::Slide(i)))) if chat.id == id && chat.version == Some(n) => {
+                Some(i)
+            }
+            _ => None,
+        };
         let slides = (0..scene.slides.len()).map(|i| {
             let picture = dir.join(format!("s{}.jpg", i + 1));
             div()
@@ -342,6 +349,28 @@ impl Workspace {
                     view.slide = i;
                     cx.notify();
                 }))
+                .relative()
+                .when(saved == Some(i), |slide| {
+                    slide.child(
+                        div()
+                            .absolute()
+                            .top(px(6.0))
+                            .right(px(6.0))
+                            .p(px(2.0))
+                            .rounded_full()
+                            .bg(c.paper)
+                            .child(ui::icon("check", 16.0, c.ok)),
+                    )
+                })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                        if let Some(n) = view.chat().and_then(|chat| chat.version) {
+                            view.menu = Some(Menu::Slide(n, i, event.position));
+                        }
+                        cx.notify();
+                    }),
+                )
                 .when(!is_busy, |slide| {
                     slide
                         .on_drag(DraggedSlide { from: i, picture }, |dragged, _, _, cx| {
@@ -367,8 +396,35 @@ impl Workspace {
         )
     }
 
+    /// Меню кадра на ленте, открывается правым кликом.
+    fn slide_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // Агент мог собрать новую версию, пока меню открыто: её кадры уже другие.
+        let Some(Menu::Slide(n, i, at)) = self.menu else { return None };
+        if self.chat()?.version != Some(n) {
+            return None;
+        }
+        let item = ui::menu_item("save-slide", "Скачать кадр", cx).child("Скачать кадр").on_click(
+            cx.listener(move |view, _, _, cx| {
+                view.menu = None;
+                view.save_files(n, Download::Slide(i), cx);
+                cx.notify();
+            }),
+        );
+        let menu = ui::menu(cx).child(item).on_mouse_down_out(cx.listener(|view, _, _, cx| {
+            view.menu = None;
+            cx.notify();
+        }));
+        Some(
+            deferred(anchored().position(at).snap_to_window().child(menu))
+                .with_priority(1)
+                .into_any_element(),
+        )
+    }
+
     fn move_slide(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
         self.save_field(cx);
+        // После перестановки под тем же номером другой кадр.
+        self.saved = None;
         let Some(id) = self.chat().map(|chat| chat.id) else { return };
         match reorder(&hub(cx).store, id, from, to) {
             Ok(()) => self.slide = to,

@@ -14,6 +14,7 @@ mod sidebar;
 mod theme;
 mod timeline;
 mod ui;
+mod voice;
 
 use std::sync::Arc;
 

@@ -566,6 +566,7 @@ impl Workspace {
     }
 
     pub fn composer(&self, height: f32, cx: &mut Context<Self>) -> AnyElement {
+        self.composer_shown.set(true);
         let c = colors(cx);
         let draft = self.draft();
         let has_marks = !draft.marks.is_empty();
@@ -614,6 +615,8 @@ impl Workspace {
             .flex_col()
             .gap(px(8.0))
             .children(self.notice.clone().map(|notice| div().px(px(8.0)).text_color(c.bad).child(notice)))
+            .children(self.voice_unsaved(cx))
+            .children(self.voice_trouble(cx))
             .child(
                 div()
                     .rounded(px(if height > 50.0 { 16.0 } else { 12.0 }))
@@ -657,6 +660,7 @@ impl Workspace {
                                         .line_height(px(20.0)),
                                 ),
                             )
+                            .child(self.voice_buttons(cx))
                             .child(button),
                     ),
             )
