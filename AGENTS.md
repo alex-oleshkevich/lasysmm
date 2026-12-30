@@ -47,6 +47,7 @@ sh dev/box.sh cargo build --workspace --locked
   `docker build -t lasysmm-dev dev`. When docker sees the home folder under another path, give that path in `HOST_HOME`.
 - The container mounts only the main checkout, `~/.t3/projects/lasysmm`: from a worktree outside it `dev/box.sh` builds the main
   checkout, not your branch. There, rely on the CI of the pull request, or build a train in the main checkout when no session works in it.
+- CI checks a pull request on Linux. A Mac runs only for the merge train, when the branch `t3/train` is pushed, and for a release.
 - The queue is the only way to a compiler: no `rustc` beside it and no `XPS_CARGO_SLOT` by hand. Never hold a place between commands
   or queue for one with nothing to build.
 - `cargo fmt --all` does not wait in the queue.
