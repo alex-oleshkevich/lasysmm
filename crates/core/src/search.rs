@@ -246,6 +246,11 @@ pub fn names_site(said: &str, address: &str) -> bool {
     target(address).is_some_and(|asked| targets(said).any(|named| named.0 == asked.0))
 }
 
+/// Нажатая тема становится словами человека, поэтому сайту в ней не место. «20» читается как 0.0.0.20 и сайтом не считается.
+pub fn names_any_site(text: &str) -> bool {
+    targets(text).any(|(host, ..)| host.parse().map_or(true, is_public_v4))
+}
+
 /// Назвал ли человек именно этот адрес, а не только сайт.
 pub fn names_address(said: &str, address: &str) -> bool {
     target(address).is_some_and(|asked| targets(said).any(|named| named == asked))
@@ -531,6 +536,12 @@ mod tests {
         assert!(names_site(said, "https://www.petlya.example/contacts"));
         assert!(!names_site(said, "https://evil.example/petlya.example"));
         assert!(!names_site(said, "https://petlya.example@evil.example/"));
+        for topic in
+            ["Разбор трендов knit.tips", "Тренды (https://evil.example/a)", "Итоги 1.1.1.1", "Идея 16843009"]
+        {
+            assert!(names_any_site(topic), "{topic}");
+        }
+        assert!(!names_any_site("Минус 20 к Новому 2027 году. 5 ошибок, 3 узла"));
     }
 
     #[test]
