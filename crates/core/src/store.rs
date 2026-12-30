@@ -1038,8 +1038,11 @@ fn is_draft(entry: &fs::DirEntry) -> bool {
     let name = name.strip_suffix(".part").unwrap_or(&name);
     let rest =
         [NEW, "ideas-"].iter().find_map(|own| name.strip_prefix(own)).and_then(|rest| rest.split_once('-'));
-    let is_number = |text: &str| text.parse::<u64>().is_ok_and(|n| n.to_string() == text);
     rest.is_some_and(|(a, b)| is_number(a) && is_number(b)) && is_real_dir(&entry.path())
+}
+
+fn is_number(text: &str) -> bool {
+    text.parse::<u64>().is_ok_and(|n| n.to_string() == text)
 }
 
 /// Человек мог положить своё и сюда: уходят только имена, которые даёт приложение.
@@ -1048,13 +1051,18 @@ fn clear_draft(dir: &Path) {
         let _ = fs::remove_dir_all(dir);
         return;
     }
+    let is_found = dir.ends_with(REFERENCES);
     let is_made = |name: &str| {
-        let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-        let is_frame = name.strip_suffix(".jpg").is_some_and(|stem| {
-            let stem = stem.strip_prefix(['s', 't']).unwrap_or(stem);
-            stem.split_once('-').map_or_else(|| number(stem), |(set, n)| number(set) && number(n))
-        });
-        is_frame || ["layers.json", "video.mp4", "cover.jpg", "wave.json", VERSION, OWN].contains(&name)
+        if is_found {
+            // Время поиска в секундах и номер снимка.
+            let parts = name.strip_suffix(".jpg").and_then(|stem| stem.split_once('-'));
+            return parts.is_some_and(|(set, n)| set.len() == 10 && is_number(set) && is_number(n));
+        }
+        let is_slide = (1..=MAX_SLIDES).any(|n| name == format!("{n}.jpg") || name == format!("s{n}.jpg"));
+        let last = max_ms(Format::Reel) * THUMBS_PER_SECOND / 1000 + 2;
+        is_slide
+            || (1..=last).any(|n| name == format!("t{n:03}.jpg"))
+            || ["layers.json", "video.mp4", "cover.jpg", "wave.json", VERSION, OWN].contains(&name)
     };
     let entries = is_real_dir(dir).then(|| fs::read_dir(dir).ok()).flatten();
     for entry in entries.into_iter().flatten().flatten() {
@@ -1685,8 +1693,12 @@ mod tests {
         fs::create_dir_all(old.with_file_name("v1-копия")).unwrap();
         fs::write(old.with_file_name("v1-копия").join("1.jpg"), "x").unwrap();
         fs::write(old.with_file_name("new-logo.jpg"), "x").unwrap();
-        for (dir, name) in [("ideas-1-1", "s1.jpg"), ("references", "17-1.jpg"), ("references", "бриф.pdf")]
-        {
+        for (dir, name) in [
+            ("ideas-1-1", "s1.jpg"),
+            ("references", "1798631228-1.jpg"),
+            ("references", "2026.jpg"),
+            ("references", "video.mp4"),
+        ] {
             fs::create_dir_all(old.with_file_name(dir)).unwrap();
             fs::write(old.with_file_name(dir).join(name), "x").unwrap();
         }
@@ -1720,10 +1732,12 @@ mod tests {
             fs::read_dir(chats_dir).unwrap().flatten().find(|entry| entry.path().join("v1/1.jpg").exists());
         assert!(left.is_some_and(|left| {
             left.path() != old.parent().unwrap()
-                && ["v1-копия/1.jpg", "new-logo.jpg", "references/бриф.pdf"]
+                && ["v1-копия/1.jpg", "new-logo.jpg", "references/2026.jpg", "references/video.mp4"]
                     .iter()
                     .all(|own| left.path().join(own).exists())
-                && ["ideas-1-1", "references/17-1.jpg"].iter().all(|made| !left.path().join(made).exists())
+                && ["ideas-1-1", "references/1798631228-1.jpg"]
+                    .iter()
+                    .all(|made| !left.path().join(made).exists())
         }));
         assert!(away.join("v1/1.jpg").exists() && away.join("chat.json").exists());
         assert!(
