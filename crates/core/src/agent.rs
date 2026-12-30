@@ -590,7 +590,7 @@ fn hear(chat: &mut Chat, message: &Message, shown: Option<&Asked>) -> bool {
     let Some(mut asked) = chat.asked.take() else { return false };
     let Message::User { text, marks, files, .. } = message else { return false };
     // Ниже вопроса встало другое, например карточка выпуска: «да» относится уже к нему.
-    // Правка текста и новый порядок кадров вопроса не заслоняют.
+    // Правки человека и новый порядок кадров вопроса не заслоняют.
     let is_aside = |message: &&Message| matches!(message, Message::Edited { .. } | Message::Version { .. });
     let is_last = chat.messages.iter().rfind(|message| !is_aside(message))
         == Some(&Message::Agent { text: asked.question.clone() });
@@ -2795,10 +2795,10 @@ mod tests {
         is(turn(&agents, Some("ещё"), &[wants(&[("make_image", "k")])]).await, texts::IMAGE_QUESTION, "");
         agents.store.edit_chat(chat, |chat| chat.messages.push(Message::Release)).unwrap();
         is(turn(&agents, Some("да"), &[]).await, "Понял.", "");
-        // Новый порядок кадров вопроса не заслоняет.
+        // Правка кадра руками вопроса не заслоняет.
         media::lock(&service).orders.clear();
         is(turn(&agents, Some("ещё"), &[wants(&[("make_image", "n")])]).await, texts::IMAGE_QUESTION, "");
-        let moved = Message::Version { n: 2, note: "другой порядок кадров".into() };
+        let moved = Message::Version { n: 2, note: "кадр поправлен".into(), by_hand: true };
         agents.store.edit_chat(chat, |chat| chat.messages.push(moved)).unwrap();
         is(turn(&agents, Some("да"), &[]).await, "Понял.", "n");
         media::lock(&service).orders.clear();
