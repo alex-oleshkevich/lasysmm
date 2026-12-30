@@ -455,7 +455,10 @@ impl Workspace {
                             view.hand.of = Some((id, n));
                         }
                         if let Some(slide) = then.filter(|_| view.chat().is_some_and(|chat| chat.id == id)) {
+                            // Выбор в ленте остаётся: повторное Del убирает следующий кадр.
+                            let is_strip = view.hand.is_strip;
                             view.hand.let_go();
+                            view.hand.is_strip = is_strip;
                             view.slide = slide;
                         }
                     }
@@ -533,6 +536,7 @@ impl Workspace {
         self.save_field(cx);
         self.finish_writing(cx);
         window.focus(&self.focus, cx);
+        self.hand.is_strip = false;
         self.hand.picked = Some((self.slide, id.to_owned()));
         if event.click_count >= 2 {
             self.start_writing(Some(id.to_owned()), window, cx);
