@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use crate::model::{Chat, ChatKind, Client, Draft, Fix, Layer, Message, Status, Version};
 
 const NEW: &str = "new-";
-/// Превью, черновые сборки и чаты без готовой версии. Агент туда не смотрит.
+/// Превью, черновые сборки и служебные копии чатов. Агент туда не смотрит.
 const OWN: &str = ".lasysmm";
 const FILES: &str = "files";
 const POSTS: &str = "posts";
@@ -31,6 +31,8 @@ pub struct Store {
     root: PathBuf,
     db: Mutex<Connection>,
     changed: watch::Sender<u64>,
+    /// Название папки поста занимают по одному.
+    claiming: Mutex<()>,
 }
 
 impl Store {
@@ -58,9 +60,17 @@ impl Store {
                  PRIMARY KEY (chat_id, n)
              );",
         )?;
-        let store = Self { _lock: lock, root, db: Mutex::new(db), changed: watch::Sender::new(0) };
+        let store = Self {
+            _lock: lock,
+            root,
+            db: Mutex::new(db),
+            changed: watch::Sender::new(0),
+            claiming: Mutex::default(),
+        };
         store.move_into_folders()?;
-        store.move_into_posts()?;
+        for client in store.clients()? {
+            store.move_into_posts(client.id)?;
+        }
         store.mark_interrupted()?;
         store.sweep();
         Ok(store)
@@ -123,6 +133,7 @@ impl Store {
     pub fn open_folder(&self, folder: &Path) -> Result<i64> {
         let folder = folder.canonicalize().with_context(|| format!("папка {}", folder.display()))?;
         if let Some(client) = self.clients()?.into_iter().find(|client| client.folder == folder) {
+            self.move_into_posts(client.id)?;
             return Ok(client.id);
         }
         self.check_folder(&folder, None)?;
@@ -144,24 +155,32 @@ impl Store {
         for entry in fs::read_dir(&chats)? {
             let dir = entry?.path();
             let Some(chat) = read_json::<Chat>(&dir.join(CHAT))? else { continue };
-            saved.push((Chat { folder: String::new(), ..chat }, Some(dir)));
+            saved.push((chat, Some(dir)));
         }
         let posts = client.folder.join(POSTS);
-        for entry in fs::read_dir(&posts).into_iter().flatten() {
-            let entry = entry?;
-            let (dir, name) = (entry.path(), entry.file_name());
-            let Some(name) = name.to_str().filter(|name| is_open(Path::new(name))) else { continue };
-            // Свою папку posts человек мог завести и сам: без chat.json это его файлы.
-            if !entry.file_type()?.is_dir() || dir.join(CHAT).symlink_metadata().is_err() {
-                continue;
-            }
+        let mut found = Vec::new();
+        for (name, dir) in post_dirs(&posts, &[]) {
             if has_links(&dir)? {
                 bail!("в папке поста «{name}» есть ссылки, такую папку открывать опасно");
             }
-            let Some(chat) = read_json::<Chat>(&dir.join(CHAT))? else { continue };
-            let own = chats.join(chat.id.to_string());
-            let is_free = own.is_dir() && !saved.iter().any(|(_, dir)| dir.as_ref() == Some(&own));
-            saved.push((Chat { folder: name.into(), ..chat }, is_free.then_some(own)));
+            found.extend(read_json::<Chat>(&dir.join(CHAT))?.map(|chat| (name, chat)));
+        }
+        let is_there = |name: &str| found.iter().any(|(found, _)| found == name);
+        for (chat, _) in &mut saved {
+            // Папку поста могли переименовать: тогда её узнают по номеру чата внутри.
+            if !chat.folder.is_empty() && !is_there(&chat.folder) {
+                let renamed = found.iter().find(|(_, post)| post.id == chat.id && post.folder == chat.folder);
+                chat.folder = renamed.map(|(name, _)| name.clone()).unwrap_or_default();
+            }
+        }
+        for (name, chat) in found {
+            // Второй чат с той же папкой мог прийти только из испорченной копии.
+            let mut owners = saved.iter_mut().filter(|(chat, _)| chat.folder == name);
+            if owners.next().is_none() {
+                saved.push((Chat { folder: name, ..chat }, None));
+            } else {
+                owners.for_each(|(chat, _)| chat.folder.clear());
+            }
         }
         saved.sort_by_key(|(chat, _)| chat.id);
         let mut known: Vec<String> =
@@ -205,7 +224,7 @@ impl Store {
             save_client(&tx, client.id, &client)?;
             tx.commit()?;
         }
-        self.move_into_posts()?;
+        self.move_into_posts(client.id)?;
         self.touch();
         Ok(client.id)
     }
@@ -219,7 +238,8 @@ impl Store {
         if saved.is_none_or(|saved| saved.folder != client.folder) {
             bail!("это не папка клиента «{}»", client.name);
         }
-        self.edit_client(id, |client| client.folder = folder)
+        self.edit_client(id, |client| client.folder = folder)?;
+        self.move_into_posts(id)
     }
 
     /// Папки клиентов не пересекаются: иначе агент одного увидит файлы другого.
@@ -320,17 +340,19 @@ impl Store {
 
     /// В папку поста человек мог положить своё, поэтому из неё уходит только сделанное здесь.
     pub fn delete_chat(&self, id: i64) -> Result<()> {
+        let chat = self.chat(id)?;
         let (own, post) = (self.chat_dir(id), self.post_dir(id));
-        let versions: Vec<PathBuf> =
-            self.versions(id)?.iter().map(|version| self.version_dir(id, version.n)).collect();
-        self.delete(&[self.chat(id)?], None)?;
-        for dir in versions.iter().chain([&own]) {
-            let _ = fs::remove_dir_all(dir);
+        let versions = self.versions(id)?;
+        self.delete(&[chat], None)?;
+        let _ = fs::remove_dir_all(own);
+        let Some(post) = post.filter(|post| is_real_dir(post)) else { return Ok(()) };
+        for dir in versions.iter().map(|version| post.join(format!("v{}", version.n))) {
+            if is_real_dir(&dir) {
+                remove_made(&dir);
+            }
         }
-        if let Some(post) = post {
-            let _ = fs::remove_file(post.join(CHAT));
-            let _ = fs::remove_dir(post);
-        }
+        let _ = fs::remove_file(post.join(CHAT));
+        let _ = fs::remove_dir(post);
         Ok(())
     }
 
@@ -395,11 +417,14 @@ impl Store {
         let post = self.claim_post_dir(chat_id)?;
         let n = {
             let db = self.db();
-            let n = next_version(&db, chat_id)?;
+            let mut n = next_version(&db, chat_id)?;
+            // Папку с таким именем мог завести человек.
+            while post.join(format!("v{n}")).symlink_metadata().is_ok() {
+                n += 1;
+            }
             let dir = post.join(format!("v{n}"));
             let version = Version { n, ..version };
             write_json(&build.join("version.json"), &version)?;
-            let _ = fs::remove_dir_all(&dir);
             fs::rename(build, &dir)?;
             db.execute(
                 "INSERT INTO version (chat_id, n, data) VALUES (?1, ?2, ?3)",
@@ -433,7 +458,8 @@ impl Store {
             params![chat_id, n, serde_json::to_string(&version)?],
         )?;
         let dir = self.version_dir(chat_id, n);
-        if dir.is_dir() {
+        // Папку поста могли подменить ссылкой.
+        if dir.parent().is_some_and(is_real_dir) && is_real_dir(&dir) {
             write_json(&dir.join("version.json"), &version)?;
         }
         Ok(())
@@ -464,9 +490,14 @@ impl Store {
 
     /// Папка поста появляется с первой готовой версией и носит название чата.
     fn claim_post_dir(&self, chat_id: i64) -> Result<PathBuf> {
+        let _one = self.claiming.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let chat = self.chat(chat_id)?;
         let posts = self.check_client_dir(chat.client_id)?.join(POSTS);
+        self.find_renamed(&chat)?;
         if let Some(dir) = self.post_dir(chat_id) {
+            if dir.is_symlink() {
+                bail!("папка поста «{}» — ссылка, а нужна обычная папка", chat.folder);
+            }
             fs::create_dir_all(&dir)?;
             return Ok(dir);
         }
@@ -484,9 +515,7 @@ impl Store {
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
                 made => made?,
             }
-            let own = self.chat_dir(chat_id).join(CHAT);
             self.edit_chat(chat_id, |chat| chat.folder = name.clone())?;
-            let _ = fs::remove_file(own);
             return Ok(posts.join(name));
         }
         unreachable!()
@@ -498,11 +527,32 @@ impl Store {
         Ok(list(&self.db(), sql, [client_id])?.into_iter().map(|(_, name)| name).collect())
     }
 
-    /// Папки постов с перепиской: агенту они не видны, как и служебная.
+    /// Папки постов с перепиской агенту не видны, как и служебная. И те, что остались от удалённых чатов.
     fn hidden(&self, client_id: i64) -> Result<Vec<PathBuf>> {
         let posts = self.client_dir(client_id).join(POSTS);
         let names = self.post_names(client_id)?;
-        Ok(names.iter().filter_map(|name| posts.join(name).canonicalize().ok()).collect())
+        let left = post_dirs(&posts, &names).into_iter().map(|(_, dir)| dir);
+        let dirs = names.iter().map(|name| posts.join(name)).chain(left);
+        Ok(dirs.filter_map(|dir| dir.canonicalize().ok()).collect())
+    }
+
+    /// Человек переименовал папку поста: её узнают по номеру чата внутри.
+    fn find_renamed(&self, chat: &Chat) -> Result<()> {
+        let posts = self.client_dir(chat.client_id).join(POSTS);
+        if chat.folder.is_empty() || posts.join(&chat.folder).symlink_metadata().is_ok() {
+            return Ok(());
+        }
+        let names = self.post_names(chat.client_id)?;
+        let renamed = post_dirs(&posts, &names).into_iter().find(|(_, dir)| {
+            read_json::<Chat>(&dir.join(CHAT))
+                .ok()
+                .flatten()
+                .is_some_and(|post| post.id == chat.id && post.folder == chat.folder)
+        });
+        if let Some((name, _)) = renamed {
+            self.edit_chat(chat.id, |chat| chat.folder = name)?;
+        }
+        Ok(())
     }
 
     /// Папку могли перенести или отключить вместе с диском. Создавать её заново нельзя.
@@ -710,9 +760,9 @@ impl Store {
     }
 
     /// Раньше готовые версии лежали в служебной папке.
-    fn move_into_posts(&self) -> Result<()> {
-        for chat in self.chats()? {
-            if let Err(error) = self.move_versions(chat.id) {
+    fn move_into_posts(&self, client_id: i64) -> Result<()> {
+        for chat in self.chats()?.into_iter().filter(|chat| chat.client_id == client_id) {
+            if let Err(error) = self.find_renamed(&chat).and_then(|()| self.move_versions(chat.id)) {
                 tracing::warn!(error = format!("{error:#}"), chat = chat.id, "переезд поста в posts");
             }
         }
@@ -837,6 +887,43 @@ fn distrust(chat: &mut Chat, known: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|info| info.is_dir())
+}
+
+/// Папки, которые завело приложение: в них лежит переписка. Свой chat.json у человека выглядит иначе.
+fn post_dirs(posts: &Path, known: &[String]) -> Vec<(String, PathBuf)> {
+    let is_chat = |dir: &Path| {
+        let saved: Option<serde_json::Value> = read_json(&dir.join(CHAT)).ok().flatten();
+        saved.is_some_and(|chat| {
+            ["client_id", "post_id", "messages"].iter().all(|key| chat.get(key).is_some())
+        })
+    };
+    let entries = fs::read_dir(posts).into_iter().flatten().flatten();
+    entries
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
+        .filter(|(name, dir)| !known.contains(name) && is_open(Path::new(name)) && is_chat(dir))
+        .collect()
+}
+
+/// Из папки версии уходят только файлы сборки, а сама она, если больше в ней ничего нет.
+fn remove_made(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_slide = name
+            .strip_suffix(".jpg")
+            .map(|name| name.strip_prefix('s').unwrap_or(name))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
+        let is_made =
+            ["layers.json", "version.json", "video.mp4", "cover.jpg", "wave.json"].contains(&&*name);
+        if is_slide || is_made {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let _ = fs::remove_dir(dir);
+}
+
 fn clean_name(name: &str) -> String {
     let clean: String =
         name.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':') { '-' } else { c }).collect();
@@ -886,12 +973,14 @@ fn save_client(db: &Connection, id: i64, client: &Client) -> Result<()> {
 
 fn save_chat(db: &Connection, id: i64, chat: &Chat) -> Result<()> {
     db.execute("UPDATE chat SET data = ?2 WHERE id = ?1", params![id, serde_json::to_string(chat)?])?;
-    let dir = if chat.folder.is_empty() {
-        Path::new(OWN).join("chats").join(id.to_string())
-    } else {
-        Path::new(POSTS).join(&chat.folder)
-    };
-    mirror(&folder(db, chat.client_id), &dir.join(CHAT), &Chat { id, ..chat.clone() });
+    let folder = folder(db, chat.client_id);
+    let chat = Chat { id, ..chat.clone() };
+    mirror(&folder, &Path::new(OWN).join("chats").join(id.to_string()).join(CHAT), &chat);
+    // Копия для человека. По служебной клиент открывается заново, если эту удалили.
+    let post = Path::new(POSTS).join(&chat.folder);
+    if !chat.folder.is_empty() && is_real_dir(&folder.join(&post)) {
+        mirror(&folder, &post.join(CHAT), &chat);
+    }
     Ok(())
 }
 
@@ -1072,6 +1161,8 @@ mod tests {
         store.delete_client(id).unwrap();
         assert!(folder.join("фото.jpg").exists());
         assert!(store.chats().unwrap().is_empty());
+        fs::rename(folder.join("posts/Шапка"), folder.join("posts/Шапка новая")).unwrap();
+        fs::remove_dir_all(folder.join(".lasysmm/chats").join(chats[0].to_string())).unwrap();
 
         // На другом компьютере номера свои: первый чат займёт номер ещё не переехавшего второго.
         let store = Store::open(root.with_file_name("другой")).unwrap();
@@ -1146,6 +1237,7 @@ mod tests {
         let (root, folder) = scratch("posts");
         fs::create_dir_all(folder.join("posts/Мои")).unwrap();
         fs::write(folder.join("posts/Мои/план.txt"), "x").unwrap();
+        fs::write(folder.join("posts/Мои/chat.json"), r#"{"notes":"важное"}"#).unwrap();
         let store = Store::open(root.clone()).unwrap();
         let id = store.open_folder(&folder).unwrap();
         let chats: Vec<i64> = (0..2)
@@ -1161,28 +1253,43 @@ mod tests {
         for (chat, name) in chats.iter().zip(["Шарф- 1-2", "Шарф- 1-2-2"]) {
             assert_eq!(store.version_dir(*chat, 1), folder.join("posts").join(name).join("v1"));
             assert!(folder.join("posts").join(name).join("chat.json").exists());
-            assert!(!store.chat_dir(*chat).join("chat.json").exists());
         }
-        assert_eq!(store.files(id), ["posts/Мои/план.txt"]);
+        let mut files = store.files(id);
+        files.sort();
+        assert_eq!(files, ["posts/Мои/chat.json", "posts/Мои/план.txt"]);
+        assert_eq!(fs::read_to_string(folder.join("posts/Мои/chat.json")).unwrap(), r#"{"notes":"важное"}"#);
         assert!(store.file(id, "posts/Шарф- 1-2/chat.json").is_err());
 
-        // Переезд оборвался: папка поста уже есть, а версия ещё на старом месте.
+        // Переезд оборвался: папка поста уже есть, а версия ещё на старом месте. Вторую папку переименовали.
         let (old, new) = (store.chat_dir(chats[0]).join("v1"), store.version_dir(chats[0], 1));
-        fs::create_dir_all(store.chat_dir(chats[0])).unwrap();
+        fs::rename(folder.join("posts/Шарф- 1-2-2"), folder.join("posts/Другой")).unwrap();
+        store.edit_chat(chats[1], |chat| chat.caption = "новая".into()).unwrap();
         fs::rename(&new, &old).unwrap();
         assert_eq!(store.version_dir(chats[0], 1), old);
         drop(store);
         let store = Store::open(root.clone()).unwrap();
         assert_eq!(store.version_dir(chats[0], 1), new);
         assert_eq!(fs::read_to_string(new.join("1.jpg")).unwrap(), "0");
+        assert_eq!(store.version_dir(chats[1], 1), folder.join("posts/Другой/v1"));
 
-        let post = folder.join("posts/Шарф- 1-2");
-        fs::write(post.join("заметка.txt"), "x").unwrap();
+        let [post, second] = ["Шарф- 1-2", "Другой"].map(|name| folder.join("posts").join(name));
+        fs::write(post.join("v1/заметка.txt"), "x").unwrap();
+        fs::create_dir(post.join("v2")).unwrap();
+        let build = store.new_build(chats[0]);
+        fs::create_dir_all(&build).unwrap();
+        assert_eq!(store.add_version(chats[0], Version::default(), &build).unwrap(), 3);
+
+        // Папку поста подменили ссылкой: по ней не пишут и не удаляют.
+        let away = folder.with_file_name("чужое");
+        fs::rename(&second, &away).unwrap();
+        std::os::unix::fs::symlink(&away, &second).unwrap();
+        assert!(store.add_version(chats[1], Version::default(), &store.new_build(chats[1])).is_err());
         for chat in chats {
             store.delete_chat(chat).unwrap();
         }
-        assert!(post.join("заметка.txt").exists() && !post.join("v1").exists());
-        assert!(!folder.join("posts/Шарф- 1-2-2").exists());
+        assert!(away.join("v1/1.jpg").exists() && away.join("chat.json").exists());
+        assert!(post.join("v1/заметка.txt").exists() && post.join("v2").exists());
+        assert!(!post.join("v1/1.jpg").exists() && !post.join("v3").exists());
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 

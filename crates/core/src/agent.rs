@@ -1288,12 +1288,13 @@ impl Work {
         let version = Version { parent, note: asked.note.clone(), scene, ..Version::default() };
         // Метки, поставленные во время сборки, относятся к кадрам прежней версии.
         self.store.edit_chat(self.chat_id, Chat::park_marks)?;
+        // С первой версией у поста появляется папка, и названа она по чату.
+        self.rename(&asked.title)?;
         let n = self.store.add_version(self.chat_id, version, &build)?;
         self.store.edit_chat(self.chat_id, |chat| {
             chat.caption = asked.caption;
             chat.comment = asked.comment;
         })?;
-        self.rename(&asked.title)?;
         self.show(Message::Version { n, note: asked.note });
         Ok(Done::Text(format!("Версия {n} собрана, человек её видит.")))
     }
