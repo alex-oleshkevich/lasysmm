@@ -122,6 +122,8 @@ pub struct Workspace {
     pub slide: usize,
     pub notice: Option<String>,
     pub voice: Option<Voice>,
+    /// Сколько записей отдано на разбор.
+    pub asked_voice: u64,
     pub troubles: HashMap<(i64, i64), Trouble>,
     /// Есть ли на экране поле сообщения: его ставит сама отрисовка поля.
     pub composer_shown: Cell<bool>,
@@ -269,6 +271,7 @@ impl Workspace {
             slide: 0,
             notice: None,
             voice: None,
+            asked_voice: 0,
             troubles: HashMap::new(),
             composer_shown: Cell::new(false),
             copied: None,
@@ -479,19 +482,20 @@ impl Workspace {
 
     /// Правка не записалась — окно остаётся. Второй раз подряд закрывается и без неё: диск мог не вернуться.
     fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
-        let is_kept = self.keep_all(cx);
-        // Оплаченный текст пропал бы вместе с программой.
-        if is_kept && !self.is_reading() {
-            return true;
-        }
-        if std::mem::replace(&mut self.is_closing, true) {
-            return true;
-        }
-        self.notice = Some(if is_kept {
-            "Запись ещё разбирается. Закройте окно ещё раз, чтобы выйти без её текста".into()
+        if !self.keep_all(cx) {
+            if std::mem::replace(&mut self.is_closing, true) {
+                return true;
+            }
+            self.notice = Some(
+                "Текст поста не сохранился. Закройте окно ещё раз, чтобы выйти без последней правки".into(),
+            );
+        } else if self.warn_of_reading() {
+            // Оплаченный текст пропал бы вместе с программой.
+            self.notice =
+                Some("Запись ещё разбирается. Закройте окно ещё раз, чтобы выйти без её текста".into());
         } else {
-            "Текст поста не сохранился. Закройте окно ещё раз, чтобы выйти без последней правки".into()
-        });
+            return true;
+        }
         cx.notify();
         false
     }
@@ -1015,6 +1019,11 @@ impl Workspace {
             cx.notify();
             return;
         }
+        let client = match doomed {
+            Doomed::Client(id) => Some((0, id)),
+            Doomed::Chat(_) => None,
+        };
+        self.forget_voice(|key| Some(key) == client || doomed_chats.iter().any(|chat| key == (chat.id, 0)));
         if self.chat().is_some_and(is_here) {
             self.go(Place::New, window, cx);
         }

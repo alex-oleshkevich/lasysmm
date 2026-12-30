@@ -203,7 +203,10 @@ impl Llm {
         }
         let answer: Value = read_json(response, MAX_TEXT_BYTES).await?;
         let said = answer["text"].as_str().ok_or(LlmError::Unreadable)?;
-        Ok(said.trim().chars().filter(|c| !c.is_control() || *c == '\n').take(20_000).collect())
+        let said: String =
+            said.trim().chars().filter(|c| !c.is_control() || *c == '\n').take(20_000).collect();
+        // Ошибкой, а не пустой строкой: запись остаётся для «Повторить».
+        if said.is_empty() { Err(LlmError::Unheard) } else { Ok(said) }
     }
 
     pub async fn image(

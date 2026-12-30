@@ -1,9 +1,8 @@
 use std::time::Instant;
 
 use gpui::{AnyElement, Context, Window, div, prelude::*, px};
-use gpui_component::input::RopeExt;
 use lasysmm_core::RUNTIME;
-use lasysmm_core::llm::{Llm, LlmError};
+use lasysmm_core::llm::Llm;
 use lasysmm_core::voice::Recorder;
 
 use crate::app::{Place, Workspace};
@@ -23,14 +22,24 @@ pub struct Target {
 
 /// Запись, которая идёт или разбирается. Она одна.
 pub enum Voice {
-    Recording { recorder: Recorder, since: Instant, at: Target },
-    Reading { at: Target },
+    Recording {
+        recorder: Recorder,
+        since: Instant,
+        at: Target,
+    },
+    Reading {
+        at: Target,
+        /// Номер запроса: ответ на брошенный не тронет следующий.
+        id: u64,
+        /// Про этот запрос уже предупредили при закрытии окна.
+        is_warned: bool,
+    },
 }
 
 impl Voice {
     fn at(&self) -> Target {
         match self {
-            Self::Recording { at, .. } | Self::Reading { at } => *at,
+            Self::Recording { at, .. } | Self::Reading { at, .. } => *at,
         }
     }
 }
@@ -59,8 +68,20 @@ impl Workspace {
         self.voice_here().is_some()
     }
 
-    pub fn is_reading(&self) -> bool {
-        matches!(self.voice, Some(Voice::Reading { .. }))
+    /// Правда один раз на запрос: закрытие окна спрашивает про каждую оплаченную запись.
+    pub fn warn_of_reading(&mut self) -> bool {
+        match &mut self.voice {
+            Some(Voice::Reading { is_warned, .. }) => !std::mem::replace(is_warned, true),
+            _ => false,
+        }
+    }
+
+    /// Чаты или клиента удаляют: их запись не платится, а ответ уже отправленной некуда класть.
+    pub fn forget_voice(&mut self, is_gone: impl Fn((i64, i64)) -> bool) {
+        if self.voice.as_ref().is_some_and(|voice| is_gone(voice.at().key)) {
+            self.voice = None;
+        }
+        self.troubles.retain(|key, _| !is_gone(*key));
     }
 
     pub fn is_recording(&self) -> bool {
@@ -133,7 +154,9 @@ impl Workspace {
 
     /// Платный запрос: уходит один раз, повтор только по кнопке.
     fn read_voice(&mut self, wav: Vec<u8>, at: Target, window: &mut Window, cx: &mut Context<Self>) {
-        self.voice = Some(Voice::Reading { at });
+        self.asked_voice += 1;
+        let id = self.asked_voice;
+        self.voice = Some(Voice::Reading { at, id, is_warned: false });
         let model = hub(cx).settings.voice.clone();
         let asked = RUNTIME.spawn(async move {
             let said = match Llm::of(model.as_ref()) {
@@ -145,6 +168,9 @@ impl Workspace {
         cx.spawn_in(window, async move |view, cx| {
             let answered = asked.await;
             let _ = view.update_in(cx, |view, window, cx| {
+                if !matches!(view.voice, Some(Voice::Reading { id: now, .. }) if now == id) {
+                    return;
+                }
                 view.voice = None;
                 match answered {
                     Ok((Ok(said), _)) => view.put_said(&said, at, window, cx),
@@ -162,9 +188,6 @@ impl Workspace {
     }
 
     fn put_said(&mut self, said: &str, at: Target, window: &mut Window, cx: &mut Context<Self>) {
-        if said.is_empty() {
-            return self.fail_voice(None, LlmError::Unheard.to_string(), false, at, cx);
-        }
         // Нового клиента, которому диктовали, уже бросили.
         if at.fresh == 0 && at.attempt != self.attempt {
             return;
@@ -179,8 +202,9 @@ impl Workspace {
         let text = join(&self.composer.read(cx).value());
         self.composer.update(cx, |input, cx| {
             input.set_value(text, window, cx);
-            let end = input.text().offset_to_position(input.text().len());
-            input.set_cursor_position(end, window, cx);
+            // set_cursor_position забрал бы фокус.
+            let end = input.text().len();
+            input.set_selected_range(end..end, cx);
         });
         self.keep_text(cx);
     }
