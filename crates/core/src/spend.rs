@@ -102,7 +102,7 @@ impl Meter {
         let mut meter = Self { store: store.clone(), entry: Entry::default() };
         let tagged = store.edit_chat(chat_id, |chat| {
             if chat.tag.is_empty() {
-                chat.tag = new_id();
+                chat.tag = new_id(chat_id);
             }
             (chat.tag.clone(), chat.client_id)
         });
@@ -132,7 +132,7 @@ impl Meter {
 
     pub(crate) fn charge(&self, kind: Kind, model: &str, service: &str) -> Charge {
         let entry = Entry { kind, model: model.into(), service: service.into(), ..self.entry.clone() };
-        Charge(Some((self.store.clone(), new_id(), entry)))
+        Charge(Some((self.store.clone(), new_id(0), entry)))
     }
 }
 
