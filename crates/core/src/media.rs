@@ -121,11 +121,13 @@ struct Run {
     frames: Receiver<(u64, Frame)>,
     waiting: Option<(u64, Frame)>,
     child: Child,
-    _sound: Sender<()>,
+    sound: Option<Sender<()>>,
 }
 
 impl Drop for Run {
     fn drop(&mut self) {
+        // Сначала звук: смерть ffmpeg будит его поток, и он успел бы открыть колонки.
+        drop(self.sound.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -202,8 +204,9 @@ impl Player {
             .context("Не нашёл ffmpeg: без него ролик не сыграть")?;
         let mut stdout = child.stdout.take().context("нет вывода ffmpeg")?;
         let (send, frames) = sync_channel(FRAMES_AHEAD);
-        let (first, first_frame) = channel::<()>();
+        let (filling, filled) = channel::<()>();
         std::thread::spawn(move || {
+            let mut filling = Some(filling);
             for i in 0.. {
                 let mut bgra = vec![0; (width * height * 4) as usize];
                 let ms = from_ms + i * 1000 / FPS;
@@ -212,8 +215,8 @@ impl Player {
                 {
                     return;
                 }
-                if i == 0 {
-                    let _ = first.send(());
+                if i + 1 == FRAMES_AHEAD as u64 {
+                    drop(filling.take());
                 }
             }
         });
@@ -223,7 +226,7 @@ impl Player {
             frames,
             waiting: None,
             child,
-            _sound: start_sound(self.sound.clone(), from_ms, clock.clone(), first_frame),
+            sound: Some(start_sound(self.sound.clone(), from_ms, clock.clone(), filled)),
             clock,
         });
         Ok(())
@@ -397,13 +400,14 @@ fn start_sound(
     sound: Arc<OnceLock<Vec<f32>>>,
     from_ms: u64,
     clock: Arc<Clock>,
-    first_frame: Receiver<()>,
+    filled: Receiver<()>,
 ) -> Sender<()> {
     let (stop, stopped) = channel::<()>();
     std::thread::spawn(move || {
         let is_silent = sound.wait().is_empty();
-        // ffmpeg отдаёт первый кадр не сразу, без ожидания звук убегает вперёд.
-        if first_frame.recv().is_err() {
+        // Канал закрывается, когда набран запас кадров или ролик кончился. Без запаса звук убегает вперёд.
+        let _ = filled.recv();
+        if stopped.try_recv() == Err(TryRecvError::Disconnected) {
             return;
         }
         let stream = if is_silent { None } else { open_speaker(sound, from_ms, clock.clone()).ok() };
