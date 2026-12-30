@@ -54,8 +54,23 @@ impl Workspace {
                     .group("line")
                     .child(ui::avatar(other, &store, 24.0))
                     .child(div().flex_1().truncate().child(other.name.clone()))
-                    .child(self.trash(Doomed::Client(id), cx))
-                    .when(id == client.id, |item| item.child(ui::icon("check", 16.0, c.ink)))
+                    .child(
+                        // Галочка и корзина делят одно место: в узкой панели на имя иначе не остаётся ширины.
+                        div()
+                            .relative()
+                            .size(px(22.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(id == client.id, |slot| {
+                                slot.child(
+                                    ui::icon("check", 16.0, c.ink)
+                                        .group_hover("line", |style| style.invisible()),
+                                )
+                            })
+                            .child(self.trash(Doomed::Client(id), cx).absolute().top_0().left_0()),
+                    )
                     .on_click(cx.listener(move |view, _, window, cx| view.open_client(id, window, cx)))
                     .into_any_element()
             });
