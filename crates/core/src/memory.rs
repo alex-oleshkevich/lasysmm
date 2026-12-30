@@ -201,7 +201,7 @@ fn heard(chat: &Chat) -> (Vec<String>, usize) {
     let mut said: Vec<(usize, String)> = Vec::new();
     for (at, message) in chat.messages.iter().enumerate().skip(from(chat)) {
         match message {
-            Message::User { text, marks, .. } if !chat.auto.contains(text) => {
+            Message::User { text, marks, .. } if !chat.auto.contains(message) => {
                 if is_forget(text) || marks.iter().any(|mark| is_forget(&mark.text)) {
                     // «Это не запоминай» бывает и следующим сообщением.
                     said.pop();

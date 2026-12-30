@@ -819,7 +819,12 @@ impl Workspace {
             self.send(window, cx);
             // Тему придумала модель: это не слова человека.
             if let Place::Chat(id) = self.place {
-                let _ = hub(cx).store.edit_chat(id, |chat| chat.auto.push(title));
+                let _ = hub(cx).store.edit_chat(id, |chat| {
+                    let is_topic =
+                        |message: &&Message| matches!(message, Message::User { text, .. } if *text == title);
+                    let sent = chat.messages.iter().rev().find(is_topic).cloned();
+                    chat.auto.extend(sent);
+                });
             }
         } else {
             self.keep_text(cx);

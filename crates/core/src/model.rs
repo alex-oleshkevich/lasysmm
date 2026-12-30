@@ -168,7 +168,7 @@ pub struct Chat {
     /// Пост подтверждён к выпуску: разобрать сразу.
     pub is_released: bool,
     /// Отправлено приложением, а не набрано человеком.
-    pub auto: Vec<String>,
+    pub auto: Vec<Message>,
     /// Выписано, но ещё не записано в память.
     pub learned: Option<Learned>,
     pub caption: String,
