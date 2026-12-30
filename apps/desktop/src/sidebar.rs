@@ -156,7 +156,7 @@ impl Workspace {
                 lists.push(
                     row(("chat", id as u64), is_on, cx)
                         .group("line")
-                        .child(div().flex_1().truncate().child(ui::text(chat.title.clone())))
+                        .child(div().flex_1().truncate().child(ui::text(chat.name().to_owned())))
                         .when(chat.busy && !is_on, |row| row.child(ui::spinner(14.0, cx)))
                         .when(status != Status::Scheduled, |row| row.child(self.trash(Doomed::Chat(id), cx)))
                         .on_click(cx.listener(move |view, _, window, cx| {

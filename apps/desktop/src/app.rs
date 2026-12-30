@@ -1205,7 +1205,7 @@ impl Workspace {
         let head = self.client.as_ref().filter(|_| is_split).map(|client| {
             let store = &hub(cx).store;
             let avatar = ui::avatar(client, store, 22.0);
-            let title = self.chat().map(|chat| chat.title.clone()).unwrap_or_default();
+            let title = self.chat().map(|chat| chat.name().to_owned()).unwrap_or_default();
             div()
                 .flex()
                 .items_center()
