@@ -954,6 +954,11 @@ impl Work {
             }
             let before = self.read.load(Ordering::Relaxed);
             *media::lock(&self.seen) = (before, *media::lock(&self.base));
+            // Готовый ответ ложится в чат раньше, чем готовятся вложения дописанного: «Остановить» его не потеряет.
+            let is_kept = reply.calls.is_empty() && self.is_asked_since(before)?;
+            if is_kept {
+                self.answer_before(before, &text)?;
+            }
             let (news, is_asked) = self.news().await?;
             // Пока агент работал, человек мог написать, что делать: тогда со следующего шага собирать можно.
             let asked_with = tools.clone();
@@ -967,7 +972,9 @@ impl Work {
                     self.read.store(before, Ordering::Relaxed);
                     return Ok(text);
                 }
-                self.answer_before(before, &text)?;
+                if !is_kept {
+                    self.answer_before(before, &text)?;
+                }
                 messages.push(json!({ "role": "assistant", "content": text }));
                 messages.extend(news);
                 continue;
@@ -1167,6 +1174,11 @@ impl Work {
                 }
             }
         }
+    }
+
+    fn is_asked_since(&self, read: usize) -> Result<bool> {
+        let chat = self.store.chat(self.chat_id)?;
+        Ok(from_person(&chat).skip(read).any(|message| matches!(message, Message::User { .. })))
     }
 
     /// Что человек дописал, пока агент работал, и ждёт ли он ответа.

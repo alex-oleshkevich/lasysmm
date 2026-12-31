@@ -3628,6 +3628,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "lasysmm-core",
+ "libc",
  "notify-rust",
  "objc2-app-kit 0.3.2",
  "serde_json",

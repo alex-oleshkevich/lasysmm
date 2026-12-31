@@ -206,6 +206,50 @@ pub struct Workspace {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Завершение сигналом не проходит ни через окно, ни через «Выйти».
+fn keep_on_signal(cx: &mut Context<Workspace>) {
+    let heard = [SIGHUP, SIGINT, SIGTERM].into_iter().filter(|signal| !is_ignored(*signal));
+    let mut signals = match Signals::new(heard) {
+        Ok(signals) => signals,
+        Err(error) => return tracing::warn!(error = error.to_string(), "сигналы завершения не слушаются"),
+    };
+    let (ask, asked) = oneshot::channel();
+    std::thread::spawn(move || {
+        let mut signals = signals.forever();
+        let _ = signals.next().map(|_| ask.send(()));
+        let first = Instant::now();
+        // Закрытый терминал шлёт SIGHUP дважды подряд. Без сохранения выходим, только если приложение зависло.
+        for _ in signals {
+            if first.elapsed() > Duration::from_secs(15) {
+                std::process::exit(1);
+            }
+        }
+    });
+    cx.spawn(async move |view, cx| {
+        if asked.await.is_err() || view.update(cx, |view, cx| view.keep_all(cx)).is_err() {
+            return;
+        }
+        // Правка кадра записывается, только когда версия соберётся.
+        for _ in 0..100 {
+            if !view.update(cx, |view, _| view.hand.is_building()).unwrap_or(false) {
+                break;
+            }
+            cx.background_executor().timer(Duration::from_millis(100)).await;
+        }
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
+}
+
+/// Пуск через `nohup` или в фоне оставляет сигнал без действия: так и должно остаться.
+fn is_ignored(signal: i32) -> bool {
+    // SAFETY: все поля `sigaction` допускают нули.
+    let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: без нового действия `sigaction` только читает прежнее.
+    let is_read = unsafe { libc::sigaction(signal, std::ptr::null(), &mut old) } == 0;
+    is_read && old.sa_sigaction == libc::SIG_IGN
+}
+
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let composer = cx.new(|cx| {
@@ -258,30 +302,7 @@ impl Workspace {
                 }
             }),
         ];
-        // Завершение сигналом не проходит ни через окно, ни через «Выйти».
-        match Signals::new([SIGHUP, SIGINT, SIGTERM]) {
-            Ok(mut signals) => {
-                let (ask, asked) = oneshot::channel();
-                std::thread::spawn(move || {
-                    let mut signals = signals.forever();
-                    let _ = signals.next().map(|_| ask.send(()));
-                    // Зависшее приложение завершает второй сигнал.
-                    if signals.next().is_some() {
-                        std::process::exit(1);
-                    }
-                });
-                cx.spawn(async move |view, cx| {
-                    if asked.await.is_ok() {
-                        let _ = view.update(cx, |view: &mut Self, cx| {
-                            view.keep_all(cx);
-                            cx.quit();
-                        });
-                    }
-                })
-                .detach();
-            }
-            Err(error) => tracing::warn!(error = error.to_string(), "сигналы завершения не слушаются"),
-        }
+        keep_on_signal(cx);
         // Закрытое окно исчезает раньше, чем сработает on_app_quit.
         let closing = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
