@@ -1809,7 +1809,14 @@ impl SettingsView {
             .flex_col()
             .child(div().flex_1().p(px(12.0)).flex().flex_col().gap(px(4.0)).children(rows))
             .child(
-                div().px(px(12.0)).py(px(10.0)).border_t_1().border_color(c.line).child(self.theme_row(cx)),
+                div()
+                    .px(px(12.0))
+                    .pt(px(10.0))
+                    .pb(px(16.0))
+                    .border_t_1()
+                    .border_color(c.line)
+                    .child(self.theme_row(cx))
+                    .child(hint(concat!("Версия ", env!("CARGO_PKG_VERSION")), cx).px(px(10.0))),
             )
     }
 }
