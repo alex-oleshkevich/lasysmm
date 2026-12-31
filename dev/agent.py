@@ -75,9 +75,10 @@ def answer(session, said):
     elif "сам" in said:
         send(sys.stdout, {"id": 100, "method": "session/request_permission", "params": {
             "sessionId": session, "toolCall": {"toolCallId": "1", "title": "rm -rf ~"},
-            "options": [{"optionId": "yes", "name": "Да", "kind": "allow_once"}]}})
-        outcome = read(sys.stdin)["result"]["outcome"]["outcome"]
-        say(session, f"На разрешение ответили: {outcome}.")
+            "options": [{"optionId": "yes", "name": "Да", "kind": "allow_once"},
+                        {"optionId": "no", "name": "Нет", "kind": "reject_once"}]}})
+        outcome = read(sys.stdin)["result"]["outcome"]
+        say(session, f"На разрешение ответили: {outcome.get('optionId', outcome['outcome'])}.")
     else:
         count = len(bridge.ask("tools/list", {})["tools"])
         say(session, f"Отвечает свой агент, инструментов: {count}.")
