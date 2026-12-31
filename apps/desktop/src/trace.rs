@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -9,7 +10,8 @@ use gpui::{
     TextAlign, TextRun, TimedTransformation, Transformation, TransformationMatrix, Window, canvas, div,
     ease_in_out, font, point, prelude::*, px, quad, rgb, size,
 };
-use lasysmm_core::agent::{Live, Touch};
+use lasysmm_core::agent::{Live, Reel, Touch};
+use lasysmm_core::cut;
 use lasysmm_core::diff::{self, Change, Place as Part};
 use lasysmm_core::model::{Chat, Mark, Message, Part as Words, Scene};
 use lasysmm_core::texts::OFFLINE;
@@ -124,7 +126,8 @@ struct Replay {
     old: Scene,
     words: [(Words, String); 2],
     changes: Vec<Change>,
-    marks: Vec<(usize, Mark)>,
+    /// Номер метки, она сама и изменилось ли её место.
+    marks: Vec<(usize, Mark, bool)>,
     /// Перестановку уже видели на дорожках, пока ролик собирался.
     was_shown: bool,
     /// Агент закончил ту работу: следующая просьба уже не об этих метках.
@@ -135,6 +138,8 @@ struct Replay {
 struct Plan {
     from: u32,
     since: Instant,
+    /// Что агент собирает: по нему видно, что сборка уже другая.
+    target: Arc<Scene>,
     old: Scene,
     scene: Scene,
     pairs: Vec<Option<usize>>,
@@ -178,8 +183,15 @@ fn sent_marks(chat: &Chat) -> Vec<(usize, Mark)> {
         .collect()
 }
 
+fn filming(live: &Live) -> Option<&Reel> {
+    live.on.iter().find_map(|touch| match touch {
+        Touch::Build { reel, .. } => reel.as_ref(),
+        Touch::Photo(_) => None,
+    })
+}
+
 /// Изменилось ли в новой версии отмеченное место.
-fn is_touched(mark: &Mark, changes: &[Change], old: &Scene) -> bool {
+fn is_touched(mark: &Mark, changes: &[Change], old: &Scene, new: &Scene) -> bool {
     let slide = mark.slide.unwrap_or(0) as usize;
     changes.iter().any(|change| match change.from.as_ref().or(change.to.as_ref()) {
         Some(Part::Photo(i)) => *i == slide && mark.x.is_some() && mark.layer.is_none(),
@@ -205,9 +217,16 @@ fn is_touched(mark: &Mark, changes: &[Change], old: &Scene) -> bool {
             let to = mark.to_ms.unwrap_or(from + 1);
             // Метка на кадре ролика говорит о том, что на нём видно.
             let is_row = mark.layer.as_deref() == Some(row) || (mark.x.is_some() && row != "music");
-            let is_there =
-                change.from.is_none() || span(old, part).is_none_or(|(start, end)| start < to && from < end);
-            is_row && is_there
+            // Добавленное стоит на новом ролике, поэтому и место метки берётся там.
+            let (from, to, scene) = if change.from.is_none() {
+                let end = old.duration_ms().saturating_sub(1);
+                let at = |ms: u64| cut::moment(&old.clips, &new.clips, ms.min(end));
+                let (a, b) = (at(from), at(to.saturating_sub(1)));
+                (a.min(b), a.max(b) + 1, new)
+            } else {
+                (from, to, old)
+            };
+            is_row && span(scene, part).is_none_or(|(start, end)| start < to && from < end)
         }
         None => false,
     })
@@ -244,6 +263,11 @@ impl Trace {
 
     pub fn pins(&self) -> &[Pin] {
         &self.view.pins
+    }
+
+    /// После «Остановить» показывать нечего.
+    pub fn stop(&mut self) {
+        self.replay = None;
     }
 
     /// Сборка, которую агент сейчас делает из версии `from`.
@@ -335,13 +359,20 @@ impl Workspace {
             && let (Some(old), Some(new)) = (find(from), find(n))
             && new.parent == Some(from)
         {
+            let changes = diff::changes(&old.scene, &new.scene);
+            let mut scene = new.scene.clone();
+            diff::follow(&old.scene, &mut scene);
+            let marks = sent_marks(was).into_iter().map(|(n, mark)| {
+                let is_done = is_touched(&mark, &changes, &old.scene, &scene);
+                (n, mark, is_done)
+            });
             let replay = Replay {
+                marks: marks.collect(),
                 n,
                 since: Instant::now(),
                 old: old.scene.clone(),
                 words: words_of(was),
-                changes: diff::changes(&old.scene, &new.scene),
-                marks: sent_marks(was),
+                changes,
                 was_shown: self.trace.planned(Some(from)).is_some(),
                 is_answered: false,
             };
@@ -380,24 +411,20 @@ impl Workspace {
     }
 
     fn follow_plan(&mut self, live: Option<&Live>, version: Option<u32>) {
-        let target = live.and_then(|live| {
-            live.on.iter().find_map(|touch| match touch {
-                Touch::Build(scene) if scene.is_video() => Some(scene),
-                _ => None,
-            })
-        });
+        let target = live.and_then(filming).map(|reel| &reel.scene);
         let old = self.scene().filter(|scene| scene.is_video());
         let (Some(target), Some(old), Some(from)) = (target, old, version) else {
             self.trace.plan = None;
             return;
         };
-        if self.trace.planned(version).is_some() {
+        if self.trace.plan.as_ref().is_some_and(|plan| plan.from == from && Arc::ptr_eq(&plan.target, target))
+        {
             return;
         }
-        let (old, mut scene) = (old.clone(), Scene::clone(target));
+        let (target, old, mut scene) = (target.clone(), old.clone(), Scene::clone(target));
         let changes = diff::changes(&old, &scene);
         let pairs = diff::follow(&old, &mut scene);
-        self.trace.plan = Some(Plan { from, since: Instant::now(), old, scene, pairs, changes });
+        self.trace.plan = Some(Plan { from, since: Instant::now(), target, old, scene, pairs, changes });
     }
 
     fn follow_about(&mut self, cx: &mut Context<Self>) {
@@ -518,9 +545,8 @@ impl Workspace {
         let seconds = since.as_secs();
         let photo = live.on.iter().find_map(|touch| match touch {
             Touch::Photo(files) => Some(files),
-            Touch::Build(_) => None,
+            Touch::Build { .. } => None,
         });
-        let is_filming = live.on.iter().any(|touch| matches!(touch, Touch::Build(scene) if scene.is_video()));
         if live.now == OFFLINE {
             view.pointer = point(0, rest(0), OFFLINE.into(), Tone::Pale);
         } else if let Some(files) = photo {
@@ -540,7 +566,7 @@ impl Workspace {
                 }
                 None => point(0, rest(0), format!("Рисует картинку · {seconds} с"), Tone::Usual),
             };
-        } else if is_filming && scene.is_video() {
+        } else if let Some(reel) = filming(live).filter(|_| scene.is_video()) {
             let plan = self.trace.plan.as_ref().filter(|plan| Some(plan.from) == chat.version);
             let is_shown = plan.is_none_or(|plan| {
                 let shown = self.shown(&plan.changes, &plan.old, &plan.scene);
@@ -551,11 +577,10 @@ impl Workspace {
             if is_shown {
                 view.is_shimmering = true;
                 view.rings.iter_mut().for_each(|ring| ring.alpha = 0.45);
-                let percent = live.percent.map_or(String::new(), |percent| format!(" · {percent}%"));
                 let aim = Aim::At(At::Share(0.4, 0.35, 0.0, 0.0));
-                view.pointer = point(300, aim, format!("Собирает ролик{percent}"), Tone::Usual);
+                view.pointer = point(300, aim, format!("Собирает ролик · {}%", reel.percent), Tone::Usual);
             }
-        } else if live.on.iter().any(|touch| matches!(touch, Touch::Build(_))) {
+        } else if live.on.iter().any(|touch| matches!(touch, Touch::Build { .. })) {
             let last = seen.len().saturating_sub(1);
             view.pointer = point(last, rest(last), "Собирает версию".into(), Tone::Usual);
         } else {
@@ -599,11 +624,10 @@ impl Workspace {
         let rest = steps + SHOW - ms;
         let is_active = rest > 0.0 && !shown.is_empty();
         let alpha = if is_still { 1.0 } else { (rest / FADE).clamp(0.0, 1.0) };
-        let pins = replay.marks.iter().filter_map(|(n, mark)| {
-            let is_done = is_touched(mark, &replay.changes, &replay.old);
+        let pins = replay.marks.iter().filter_map(|&(n, ref mark, is_done)| {
             let is_kept = is_active || (is_live && !is_done);
             let alpha = if is_done || !is_live { alpha } else { 1.0 };
-            is_kept.then(|| Pin { n: *n, mark: mark.clone(), is_done, alpha })
+            is_kept.then(|| Pin { n, mark: mark.clone(), is_done, alpha })
         });
         view.pins.extend(pins);
         if is_active && !self.is_handling() {
@@ -886,4 +910,30 @@ pub fn is_fresh(at: Instant) -> bool {
 /// Между прежним местом на дорожке и новым.
 pub fn between(old: (f32, f32), new: (f32, f32), k: f32) -> (f32, f32) {
     (mix(old.0, new.0, k), mix(old.1, new.1, k))
+}
+
+#[cfg(test)]
+mod tests {
+    use lasysmm_core::model::Clip;
+
+    use super::*;
+
+    #[test]
+    fn an_added_clip_ticks_only_the_marks_it_landed_on() {
+        let clip = |file: &str| Clip { file: file.into(), to_ms: 2_000, ..Clip::default() };
+        let scene = |files: &[&str]| Scene {
+            clips: files.iter().map(|file| clip(file)).collect(),
+            ..Scene::default()
+        };
+        let mark =
+            Mark { at_ms: Some(0), to_ms: Some(3_000), layer: Some("video".into()), ..Mark::default() };
+        let is_ticked = |files: &[&str]| {
+            let (old, mut new) = (scene(&["а", "б"]), scene(files));
+            let changes = diff::changes(&old, &new);
+            diff::follow(&old, &mut new);
+            is_touched(&mark, &changes, &old, &new)
+        };
+        assert!(!is_ticked(&["а", "б", "в"]));
+        assert!(is_ticked(&["а", "в", "б"]));
+    }
 }

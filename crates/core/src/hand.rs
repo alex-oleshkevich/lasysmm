@@ -17,7 +17,7 @@ pub(crate) async fn build(
     client_id: i64,
     mut scene: Scene,
     dir: PathBuf,
-    told: &(dyn Fn(u8) + Send + Sync),
+    told: &reel::Told<'_>,
 ) -> Result<Scene> {
     // Номера кусков даёт только приложение: присланные моделью могли бы склеить разные куски.
     scene.clips.iter_mut().for_each(|clip| clip.id = 0);
@@ -32,7 +32,7 @@ async fn build_over(
     order: Vec<Option<usize>>,
     ready: Vec<Ready>,
     // Процент сборки ждёт только агент; без него это правка руками.
-    told: Option<&(dyn Fn(u8) + Send + Sync)>,
+    told: Option<&reel::Told<'_>>,
 ) -> Result<Scene> {
     scene.part_ids();
     if let Some(problem) = scene.misfit() {

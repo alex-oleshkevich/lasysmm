@@ -34,9 +34,13 @@ fn change(from: Option<Place>, to: Option<Place>, what: &'static str) -> Change 
 /// Кому из прежних соответствует каждый новый. Сначала ищутся самые похожие.
 fn pairs<T>(old: &[T], new: &[T], same: &[fn(&T, &T) -> bool]) -> Vec<Option<usize>> {
     let mut found = vec![None; new.len()];
+    let mut taken = vec![false; old.len()];
     for same in same {
         for (j, item) in new.iter().enumerate().filter(|(j, _)| found[*j].is_none()).collect::<Vec<_>>() {
-            found[j] = (0..old.len()).find(|i| !found.contains(&Some(*i)) && same(&old[*i], item));
+            found[j] = (0..old.len()).find(|i| !taken[*i] && same(&old[*i], item));
+            if let Some(i) = found[j] {
+                taken[i] = true;
+            }
         }
     }
     found

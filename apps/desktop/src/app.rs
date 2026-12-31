@@ -832,6 +832,7 @@ impl Workspace {
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         if let Place::Chat(id) = self.place {
             hub(cx).agents.stop(id);
+            self.trace.stop();
         }
     }
 

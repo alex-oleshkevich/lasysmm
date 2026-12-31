@@ -113,8 +113,10 @@ impl Workspace {
         let bounds = self.track_bounds.clone();
 
         let step = [1, 2, 5, 10, 15].into_iter().find(|s| x(s * 1000) >= 70.0).unwrap_or(30);
-        let ruler =
-            (0..=total / 1000 / step).map(|i| i * step * 1000).filter(|ms| x(*ms) < width - 20.0).map(|ms| {
+        let ruler = (0..=total / 1000 / step)
+            .map(|i| i * step * 1000)
+            .take_while(|ms| x(*ms) < width - 20.0)
+            .map(|ms| {
                 div()
                     .absolute()
                     .top(px(10.0))

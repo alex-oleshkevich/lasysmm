@@ -29,7 +29,7 @@ use crate::release::{Server, local};
 use crate::settings::{AcpKind, ImageKind, Model, Settings};
 use crate::spend::Meter;
 use crate::store::{Store, write_whole};
-use crate::{about, dates, hand, library, media, prompt, render, search, skills, texts};
+use crate::{about, dates, hand, library, media, prompt, reel, render, search, skills, texts};
 
 const MAX_STEPS: usize = 40;
 const MAX_AGENT_TEXT: usize = 8 << 20;
@@ -103,8 +103,24 @@ pub fn open_folder(store: &Store, folder: &Path) -> Result<(i64, bool)> {
 pub enum Touch {
     /// Переделывает эти снимки. Пусто — рисует новый.
     Photo(Vec<PathBuf>),
-    /// Собирает такую версию.
-    Build(Box<Scene>),
+    /// Собирает версию в этой папке. Ролик известен, когда его куски сверены с файлами.
+    Build { dir: PathBuf, reel: Option<Reel> },
+}
+
+/// Ролик, который собирается, и его готовый процент по словам ffmpeg.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reel {
+    pub scene: Arc<Scene>,
+    pub percent: u8,
+}
+
+impl Touch {
+    fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Build { dir, .. }, Self::Build { dir: other, .. }) => dir == other,
+            _ => self == other,
+        }
+    }
 }
 
 /// Ход работы, который видит человек.
@@ -116,8 +132,6 @@ pub struct Live {
     pub now: String,
     pub since: Instant,
     pub on: Vec<Touch>,
-    /// Сколько ролика уже собрано, по словам ffmpeg.
-    pub percent: Option<u8>,
     /// Раздел «О клиенте», который агент только что поменял.
     pub wrote: Option<(String, Instant)>,
 }
@@ -236,7 +250,6 @@ impl Agents {
                 now: "Думаю".into(),
                 since: Instant::now(),
                 on: Vec::new(),
-                percent: None,
                 wrote: None,
             };
             running.insert(chat_id, Running { live, updated: Vec::new(), abort: None, run: *runs });
@@ -797,7 +810,7 @@ impl Work {
         self.edit_live(|live| live.on.push(touch.clone()));
         let done = work.await;
         self.edit_live(|live| {
-            if let Some(at) = live.on.iter().position(|other| *other == touch) {
+            if let Some(at) = live.on.iter().position(|other| other.is_same(&touch)) {
                 live.on.remove(at);
             }
         });
@@ -1959,6 +1972,7 @@ impl Work {
             Ok(new)
         })?;
         if is_changed {
+            self.edit_live(|live| live.wrote = Some((part.into(), Instant::now())));
             let part = short(part);
             let mut running = self.agents.running();
             match running.get_mut(&self.chat_id).filter(|running| running.run == self.run) {
@@ -2013,9 +2027,6 @@ impl Work {
                 }
             })?;
         }
-        if matches!(saved, Ok(true)) {
-            self.edit_live(|live| live.wrote = Some((section.into(), Instant::now())));
-        }
         saved
     }
 
@@ -2055,7 +2066,7 @@ impl Work {
         bail!("перепиши подпись живее: {}", found.join("; "))
     }
 
-    async fn render(&self, scene: Scene, dir: PathBuf, told: &(dyn Fn(u8) + Send + Sync)) -> Result<Scene> {
+    async fn render(&self, scene: Scene, dir: PathBuf, told: &reel::Told<'_>) -> Result<Scene> {
         let client_id = self.store.chat(self.chat_id)?.client_id;
         hand::build(self.store.clone(), client_id, scene, dir, told).await
     }
@@ -2204,7 +2215,7 @@ impl Work {
         for (i, idea) in asked.ideas.into_iter().take(3).enumerate() {
             let dir = format!("ideas-{set}-{}", i + 1);
             let scene = self
-                .render(idea.scene, self.store.chat_dir(self.chat_id).join(&dir), &|_| {})
+                .render(idea.scene, self.store.chat_dir(self.chat_id).join(&dir), &|_, _| {})
                 .await
                 .with_context(|| format!("заход «{}»", idea.title))?;
             ideas.push(Idea { title: idea.title, scene, caption: idea.caption, comment: idea.comment, dir });
@@ -2226,20 +2237,31 @@ impl Work {
         let caption = asked.caption.take().unwrap_or(own.0);
         let comment = asked.comment.take().unwrap_or(own.1);
         self.check_text(&caption, &comment)?;
-        let touch = Touch::Build(Box::new(asked.scene.clone()));
-        self.touching(touch, self.add_build(asked, chat.version, caption, comment)).await
+        let build = self.store.new_build(self.chat_id);
+        let touch = Touch::Build { dir: build.clone(), reel: None };
+        self.touching(touch, self.add_build(asked, build, chat.version, (caption, comment))).await
     }
 
     async fn add_build(
         &self,
         asked: AskedBuild,
+        build: PathBuf,
         parent: Option<u32>,
-        caption: String,
-        comment: String,
+        (caption, comment): (String, String),
     ) -> Result<Done, Failed> {
-        let build = self.store.new_build(self.chat_id);
-        self.edit_live(|live| live.percent = None);
-        let told = |percent| self.edit_live(|live| live.percent = live.percent.max(Some(percent)));
+        let told = |scene: &Scene, now: u8| {
+            self.edit_live(|live| {
+                for touch in &mut live.on {
+                    if let Touch::Build { dir, reel } = touch
+                        && *dir == build
+                    {
+                        let reel =
+                            reel.get_or_insert_with(|| Reel { scene: Arc::new(scene.clone()), percent: now });
+                        reel.percent = reel.percent.max(now);
+                    }
+                }
+            });
+        };
         let scene = self.render(asked.scene, build.clone(), &told).await?;
         let version = Version { parent, note: asked.note.clone(), scene, ..Version::default() };
         // Метки, поставленные во время сборки, относятся к кадрам прежней версии.

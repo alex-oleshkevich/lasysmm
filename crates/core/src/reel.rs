@@ -29,13 +29,16 @@ struct Source {
     info: Option<Info>,
 }
 
+/// Кому говорить, какой ролик вышел после сверки с файлами и сколько процентов готово.
+pub type Told<'a> = dyn Fn(&Scene, u8) + Send + Sync + 'a;
+
 /// Собирает ролик в `dir` и возвращает сборку, какой она вышла: с подрезанными кусками и склейками в такт.
 pub async fn build(
     scene: Scene,
     dir: PathBuf,
     file: impl Fn(&str) -> Result<PathBuf> + Send + 'static,
-    // Кому говорить процент. Без него это правка руками: кусок ставят ровно, и такт его не подвигает.
-    told: Option<&(dyn Fn(u8) + Send + Sync)>,
+    // Без него это правка руками: кусок ставят ровно, и такт его не подвигает.
+    told: Option<&Told<'_>>,
 ) -> Result<Scene> {
     let part = Part(dir.with_extension("part"));
     let _ = fs::remove_dir_all(&part.0);
@@ -53,9 +56,10 @@ pub async fn build(
     let total = scene.duration_ms().max(1);
     let done = |ms: u64| {
         if let Some(told) = told {
-            told((ms * 100 / total).min(99) as u8);
+            told(&scene, (ms * 100 / total).min(99) as u8);
         }
     };
+    done(0);
     ffmpeg(command, done).await?;
 
     let (video, place) = (part.0.join("video.mp4"), part.0.clone());
