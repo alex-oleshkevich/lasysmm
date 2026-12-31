@@ -125,6 +125,8 @@ struct Replay {
     marks: Vec<(usize, Mark)>,
     /// Перестановку уже видели на дорожках, пока ролик собирался.
     was_shown: bool,
+    /// Агент закончил ту работу: следующая просьба уже не об этих метках.
+    is_answered: bool,
 }
 
 /// Ролик, который агент собирает: новый порядок виден до конца сборки.
@@ -335,9 +337,15 @@ impl Workspace {
                 changes: diff::changes(&old.scene, &new.scene),
                 marks: sent_marks(was),
                 was_shown: self.trace.planned(Some(from)).is_some(),
+                is_answered: false,
             };
             self.trace.replay = Some(replay);
             is_new = true;
+        }
+        if live.is_none()
+            && let Some(replay) = &mut self.trace.replay
+        {
+            replay.is_answered = true;
         }
         // Подпись ложится в чат на миг позже версии.
         if let Some(replay) = self.trace.replay.as_mut().filter(|replay| Some(replay.n) == version)
@@ -558,6 +566,7 @@ impl Workspace {
         is_live: bool,
         out: &mut Vec<View>,
     ) -> bool {
+        let is_live = is_live && !replay.is_answered;
         let mut view = View::default();
         let shown = self.shown(&replay.changes, &replay.old, scene);
         let ms = passed(replay.since);
