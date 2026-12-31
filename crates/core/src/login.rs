@@ -20,19 +20,20 @@ const LIMIT: Duration = Duration::from_secs(600);
 const MAX_REQUEST_BYTES: usize = 16 << 10;
 
 /// Ждёт браузер на адресе этого компьютера. Код без `verifier` бесполезен, а он отсюда не уходит.
-#[derive(Debug)]
 pub(crate) struct Callback {
     listener: TcpListener,
+    /// Отказ тоже приходит со `state`. OpenRouter его не возвращает.
+    signs_refusal: bool,
     pub port: u16,
     pub verifier: String,
     pub state: String,
 }
 
 impl Callback {
-    pub async fn listen() -> Result<Self> {
+    pub async fn listen(signs_refusal: bool) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        Ok(Self { listener, port, verifier: secret()?, state: secret()? })
+        Ok(Self { listener, signs_refusal, port, verifier: secret()?, state: secret()? })
     }
 
     pub fn challenge(&self) -> String {
@@ -53,7 +54,7 @@ pub struct Login {
 
 impl Login {
     pub async fn start() -> Result<Self> {
-        let callback = Callback::listen().await?;
+        let callback = Callback::listen(false).await?;
         let service = openrouter();
         let site = service.trim_end_matches("/v1").trim_end_matches("/api");
         let url = Url::parse_with_params(
@@ -96,7 +97,7 @@ impl Callback {
             let Ok(Some(request)) = timeout(Duration::from_secs(2), read_request(&mut stream)).await else {
                 continue;
             };
-            let came = came(&request, &self.state);
+            let came = came(&request, &self.state, self.signs_refusal);
             let text = match &came {
                 Came::Code(_) => "Готово. Вернитесь в lasysmm, это окно можно закрыть.",
                 Came::Refusal(_) => "Вход отменён. Вернитесь в lasysmm.",
@@ -119,7 +120,7 @@ enum Came {
     Other,
 }
 
-fn came(request: &str, state: &str) -> Came {
+fn came(request: &str, state: &str, signs_refusal: bool) -> Came {
     let mut words = request.split(' ');
     let (Some("GET"), Some(path)) = (words.next(), words.next()) else { return Came::Other };
     let Ok(url) = Url::parse("http://localhost").and_then(|base| base.join(path)) else { return Came::Other };
@@ -127,12 +128,10 @@ fn came(request: &str, state: &str) -> Came {
         return Came::Other;
     }
     let mut given: HashMap<_, _> = url.query_pairs().into_owned().collect();
-    // При отказе OpenRouter не возвращает state.
-    if let Some(why) = given.remove("error") {
-        return Came::Refusal(why);
-    }
-    match given.remove("code") {
-        Some(code) if given.get("state").is_some_and(|got| got == state) => Came::Code(code),
+    let is_ours = given.get("state").is_some_and(|got| got == state);
+    match (given.remove("error"), given.remove("code")) {
+        (Some(why), _) if is_ours || !signs_refusal => Came::Refusal(why),
+        (None, Some(code)) if is_ours => Came::Code(code),
         _ => Came::Other,
     }
 }
@@ -175,7 +174,8 @@ mod tests {
 
     #[test]
     fn a_code_counts_only_with_the_state_of_this_login() {
-        let ask = |path: &str| came(&format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"), "mine");
+        let ask =
+            |path: &str| came(&format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"), "mine", false);
         assert_eq!(ask("/callback?code=a%2Bb&state=mine"), Came::Code("a+b".into()));
         for other in
             ["/callback?code=a&state=theirs", "/callback?code=a", "/favicon.ico", "/x?code=a&state=mine"]
@@ -183,6 +183,7 @@ mod tests {
             assert_eq!(ask(other), Came::Other, "{other}");
         }
         assert_eq!(ask("/callback?error=access_denied"), Came::Refusal("access_denied".into()));
-        assert_eq!(came("POST /callback?code=a&state=mine HTTP/1.1\r\n\r\n", "mine"), Came::Other);
+        assert_eq!(came("GET /callback?error=x HTTP/1.1\r\n\r\n", "mine", true), Came::Other);
+        assert_eq!(came("POST /callback?code=a&state=mine HTTP/1.1\r\n\r\n", "mine", false), Came::Other);
     }
 }

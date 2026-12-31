@@ -74,6 +74,10 @@ export class Stand {
     await fetch(`${this.insta}/insta/break`, { method: "POST", body: JSON.stringify({ code: 0, ...how }) });
   }
 
+  async hand(post) {
+    await fetch(`${this.insta}/insta/hand`, { method: "POST", body: JSON.stringify(post) });
+  }
+
   async seen() {
     return (await fetch(`${this.insta}/insta`)).json();
   }
@@ -138,7 +142,7 @@ export class User {
   }
 
   async post(id) {
-    return (await this.ask("GET", "posts")).body.find((one) => one.id === id);
+    return (await this.ask("GET", `posts?ids=${id}`)).body[0];
   }
 
   async settle(id, isDone = (post) => post.status !== "scheduled" && post.comment_status !== "waiting", seconds = 40) {

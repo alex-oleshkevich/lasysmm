@@ -25,7 +25,7 @@ describe("сервер публикации", () => {
   test("чужой ничего не видит и не меняет, а без ключа не войти", async () => {
     const file = await anna.upload("jpg", jpg());
     assert.equal((await anna.put("own", { files: [file], due_at: soon(3600) })).status, 200);
-    assert.deepEqual((await boris.ask("GET", "posts")).body, []);
+    assert.deepEqual((await boris.ask("GET", "posts?ids=own")).body, []);
     assert.deepEqual((await boris.ask("GET", "accounts")).body, []);
     assert.equal((await boris.ask("PATCH", "posts/own", { due_at: soon(0) })).status, 404);
     assert.equal((await boris.ask("POST", "posts/own/retry", {})).status, 409);
@@ -33,7 +33,7 @@ describe("сервер публикации", () => {
     const spare = await anna.upload("jpg", jpg());
     assert.equal((await boris.put("theirs", { files: [spare] })).status, 400);
     assert.equal((await boris.ask("PUT", `uploads/${spare}/1`, jpg())).status, 404);
-    assert.equal((await boris.put("theirs", { files: [await boris.upload("jpg", jpg())] })).body.error, "Аккаунт не подключён для публикации");
+    assert.equal((await boris.upload("jpg", jpg())).body.error, "Аккаунт не подключён для публикации");
     assert.equal((await boris.ask("GET", "insta/petlya.wool")).status, 409);
     assert.equal((await anna.post("own")).status, "scheduled");
     for (const path of ["posts", "accounts", "uploads"]) assert.equal((await fetch(`${stand.url}/${path}`)).status, 401);
@@ -116,17 +116,6 @@ describe("сервер публикации", () => {
     assert.equal((await came("Подпись twice")).length, 1);
   });
 
-  test("сервер не принимает чужих типов, лишнего размера и неполного файла", async () => {
-    assert.equal((await anna.upload("jpg", Buffer.from("<html>это не картинка</html>"))).status, 400);
-    assert.equal((await anna.ask("POST", "uploads", { kind: "html", size: 100 })).status, 400);
-    assert.equal((await anna.ask("POST", "uploads", { kind: "jpg", size: 9 << 20 })).status, 413);
-    const { id } = (await anna.ask("POST", "uploads", { kind: "mp4", size: 20 << 20 })).body;
-    assert.equal((await anna.ask("PUT", `uploads/${id}/1`, mp4(100))).status, 400);
-    assert.equal((await anna.ask("POST", `uploads/${id}`)).status, 400);
-    const crowd = await Promise.all(Array.from({ length: 6 }, () => anna.ask("POST", "uploads", { kind: "mp4", size: 15e6 })));
-    assert.ok(crowd.filter((one) => one.status === 200).length <= 2 && crowd.some((one) => one.status === 507));
-  });
-
   test("вход для разведки не отбирает доступ для публикации", async () => {
     await anna.login(false);
     assert.equal((await anna.ask("GET", "accounts")).body[0].can_publish, true);
@@ -142,5 +131,19 @@ describe("сервер публикации", () => {
       assert.equal((await anna.settle(`no-${code}`)).status, "published");
       assert.equal((await came(`Подпись no-${code}`)).length, 1);
     }
+  });
+
+  test("сервер не принимает чужих типов, лишнего размера и неполного файла", async () => {
+    assert.equal((await anna.upload("jpg", Buffer.from("<html>это не картинка</html>"))).status, 400);
+    assert.equal((await anna.ask("POST", "uploads", { kind: "html", size: 100 })).status, 400);
+    assert.equal((await anna.ask("POST", "uploads", { kind: "jpg", size: 9 << 20 })).status, 413);
+    const { id } = (await anna.ask("POST", "uploads", { kind: "mp4", size: 20 << 20 })).body;
+    assert.equal((await anna.ask("PUT", `uploads/${id}/1`, mp4(100))).status, 400);
+    assert.equal((await anna.ask("POST", `uploads/${id}`)).status, 400);
+    const crowd = await Promise.all(Array.from({ length: 6 }, () => anna.ask("POST", "uploads", { kind: "mp4", size: 15e6 })));
+    assert.ok(crowd.filter((one) => one.status === 200).length <= 2 && crowd.some((one) => one.status === 507));
+    // Маленьких брошенных загрузок тоже не больше предела.
+    const small = await Promise.all(Array.from({ length: 25 }, () => anna.ask("POST", "uploads", { kind: "jpg", size: 100 })));
+    assert.ok(small.filter((one) => one.status === 200).length <= 20);
   });
 });

@@ -7,6 +7,8 @@ const PART = 8 << 20;
 const MAX_VIDEO = 300 << 20;
 const MAX_IMAGE = 8 << 20;
 const MAX_WAITING = 300;
+/** Файлы, у которых ещё нет поста: две карусели сразу. */
+const MAX_LOOSE = 20;
 const MAX_JSON = 64 << 10;
 const LOGIN_SECONDS = 900;
 
@@ -57,7 +59,7 @@ async function route(request: Request, env: Env, context: ExecutionContext): Pro
   if (at === "POST /uploads") return id ? finishUpload(env, user, id) : startUpload(request, env, user);
   if (at === "PUT /uploads") return takePart(request, env, user, id, Number(more));
   if (at === "GET /insta") return insta(env, user, id);
-  if (at === "GET /posts" && !id) return posts(env, user);
+  if (at === "GET /posts" && !id) return posts(url, env, user);
   if (root === "posts" && !/^[\w-]{1,80}$/.test(id)) throw new Failure(400, "Плохой номер поста");
   if (at === "PUT /posts") return putPost(request, env, user, id, context);
   if (at === "PATCH /posts") return movePost(request, env, user, id, context);
@@ -69,9 +71,10 @@ async function route(request: Request, env: Env, context: ExecutionContext): Pro
 
 async function whose(request: Request, env: Env): Promise<string> {
   const key = request.headers.get("Authorization")?.match(/^Bearer ([\w-]{43})$/)?.[1];
-  const found = key && (await env.DB.prepare("SELECT id FROM user WHERE key_hash = ?").bind(await sha256(key)).first<{ id: string }>());
+  const found = key && (await env.DB.prepare("SELECT id, seen_at FROM user WHERE key_hash = ?").bind(await sha256(key)).first<{ id: string; seen_at: number }>());
   if (!found) throw new Failure(401, "Сервер не узнал это приложение. Подключите публикацию заново в настройках");
   if (!(await env.REQUESTS.limit({ key: found.id })).success) throw new Failure(429, "Слишком много запросов, подождите минуту");
+  if (found.seen_at < now() - 86_400) await env.DB.prepare("UPDATE user SET seen_at = ? WHERE id = ?").bind(now(), found.id).run();
   return found.id;
 }
 
@@ -91,23 +94,23 @@ async function signUp(request: Request, env: Env): Promise<Response> {
   const address = request.headers.get("CF-Connecting-IP") ?? "";
   if (!(await env.SIGNUPS.limit({ key: address })).success) throw new Failure(429, "Слишком много попыток, подождите минуту");
   const key = random();
-  await env.DB.prepare("INSERT INTO user (id, key_hash, made_at) VALUES (?, ?, ?)").bind(random(), await sha256(key), now()).run();
+  await env.DB.prepare("INSERT INTO user (id, key_hash, made_at, seen_at) VALUES (?1, ?2, ?3, ?3)").bind(random(), await sha256(key), now()).run();
   return Response.json({ key });
 }
 
-/** «Отключить»: на сервере не остаётся ничего. */
+/** «Отключить»: на сервере не остаётся ничего. О ждущих постах спрашивает приложение, здесь мешает только пост в работе. */
 async function leave(env: Env, user: string, context: ExecutionContext): Promise<Response> {
   const isGone = "NOT EXISTS (SELECT 1 FROM user WHERE id = ?1)";
   const [gone] = await env.DB.batch([
     env.DB.prepare(
       `DELETE FROM user WHERE id = ?1 AND NOT EXISTS (
-           SELECT 1 FROM post WHERE user_id = ?1 AND (status IN ('scheduled', 'unknown') OR wakes_at IS NOT NULL)
+           SELECT 1 FROM post WHERE user_id = ?1 AND (claim_until > ?2 OR status = 'scheduled' AND sent_at > 0)
        )`,
-    ).bind(user),
+    ).bind(user, now()),
     env.DB.prepare(`UPDATE upload SET is_trash = 1 WHERE user_id = ?1 AND ${isGone}`).bind(user),
     ...["post", "account", "login"].map((table) => env.DB.prepare(`DELETE FROM ${table} WHERE user_id = ?1 AND ${isGone}`).bind(user)),
   ]);
-  if (!gone?.meta.changes) throw new Failure(409, "На сервере ещё ждут посты. Сначала уберите их из расписания");
+  if (!gone?.meta.changes) throw new Failure(409, "Пост как раз выходит. Отключите через пару минут");
   context.waitUntil(clean(env));
   return Response.json({ ok: true });
 }
@@ -194,7 +197,8 @@ async function finishLogin(request: Request, env: Env, user: string): Promise<Re
       accounts.map(async ({ id, username, picture, token }) =>
         // Вход для разведки не заменяет доступ, которым публикуют.
         env.DB.prepare(
-          `INSERT INTO account (user_id, id, username, picture, token, can_publish) VALUES (?, ?, ?, ?, ?, ?)
+          `INSERT INTO account (user_id, id, username, picture, token, can_publish) SELECT ?1, ?2, ?3, ?4, ?5, ?6
+           WHERE EXISTS (SELECT 1 FROM user WHERE id = ?1)
            ON CONFLICT (user_id, id) DO UPDATE SET username = excluded.username, picture = excluded.picture,
                token = excluded.token, can_publish = excluded.can_publish
            WHERE excluded.can_publish >= account.can_publish`,
@@ -212,13 +216,15 @@ async function startUpload(request: Request, env: Env, user: string): Promise<Re
     throw new Failure(413, kind === "mp4" ? "Видео больше 300 МБ Инстаграм не примет" : "Картинку больше 8 МБ Инстаграм не примет");
   }
   const id = [...crypto.getRandomValues(new Uint8Array(24))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  const publishes = await env.DB.prepare("SELECT 1 FROM account WHERE user_id = ? AND can_publish = 1 LIMIT 1").bind(user).first();
+  if (!publishes) throw new Failure(409, "Аккаунт не подключён для публикации");
   // Место занимается одним запросом: параллельные загрузки не обойдут предел.
   const kept = await env.DB.prepare(
     `INSERT INTO upload (id, user_id, kind, size, r2_id, made_at) SELECT ?1, ?2, ?3, ?4, '', ?5
-     WHERE (SELECT coalesce(sum(size), 0) FROM upload WHERE user_id = ?2) + ?4 <= ?6
-       AND (SELECT coalesce(sum(size), 0) FROM upload) + ?4 <= ?7`,
+     WHERE (SELECT bytes FROM user WHERE id = ?2) + ?4 <= ?6 AND (SELECT bytes FROM space) + ?4 <= ?7
+       AND (SELECT count(*) FROM upload WHERE user_id = ?2 AND post_id IS NULL) < ?8`,
   )
-    .bind(id, user, kind, size, now(), Number(env.USER_BYTES), Number(env.ALL_BYTES))
+    .bind(id, user, kind, size, now(), Number(env.USER_BYTES), Number(env.ALL_BYTES), MAX_LOOSE)
     .run();
   if (!kept.meta.changes) throw new Failure(507, "На сервере кончилось место. Оно освободится, когда выйдут посты из расписания");
   const { uploadId } = await env.FILES.createMultipartUpload(id, {
@@ -320,11 +326,12 @@ async function media(request: Request, name: string, env: Env): Promise<Response
   return new Response(file.body, { status: 206, headers });
 }
 
-async function posts(env: Env, user: string): Promise<Response> {
+/** Приложение называет посты, которых ждёт: читать каждый раз все вышедшие дорого. */
+async function posts(url: URL, env: Env, user: string): Promise<Response> {
   const { results } = await env.DB.prepare(
-    "SELECT id, rev, status, link, comment_status, error, reason, due_at FROM post WHERE user_id = ? ORDER BY due_at",
+    "SELECT id, rev, status, link, comment_status, error, reason, due_at FROM post WHERE user_id = ? AND id IN (SELECT value FROM json_each(?))",
   )
-    .bind(user)
+    .bind(user, JSON.stringify((url.searchParams.get("ids") ?? "").split(",").slice(0, 100)))
     .all();
   return Response.json(results);
 }
@@ -349,11 +356,15 @@ async function putPost(request: Request, env: Env, user: string, id: string, con
   if (typeof caption !== "string" || typeof comment !== "string" || !Array.isArray(files) || files.length > 10) throw bad;
   if (caption.length > 5000 || comment.length > 5000 || !files.every((file) => typeof file === "string")) throw bad;
 
-  // Ответ на прошлую такую же отправку потерялся.
   const old = await env.DB.prepare("SELECT rev FROM post WHERE user_id = ? AND id = ?").bind(user, id).first<{ rev: string }>();
-  if (old?.rev === rev) return Response.json({ ok: true });
-
   const marks = files.map(() => "?").join(", ");
+  if (old?.rev === rev) {
+    // Ответ на прошлую такую же отправку потерялся, файлы пришли второй раз.
+    if (files.length) {
+      await env.DB.prepare(`UPDATE upload SET is_trash = 1 WHERE user_id = ? AND post_id IS NULL AND id IN (${marks})`).bind(user, ...files).run();
+    }
+    return Response.json({ ok: true });
+  }
   const found = files.length
     ? await env.DB.prepare(
         `SELECT id, kind FROM upload WHERE user_id = ? AND is_done = 1 AND is_trash = 0 AND post_id IS NULL AND id IN (${marks})`,
@@ -455,7 +466,7 @@ async function retry(request: Request, env: Env, user: string, id: string, conte
       `UPDATE post SET ${fresh} status = 'scheduled', due_at = ?1, wakes_at = ?1, attempts = 0, error = '', reason = ''
        ${where} AND (status = 'failed' OR status = 'unknown' AND ?4)`,
     ).bind(at, user, id, again === true ? 1 : 0),
-    env.DB.prepare(`UPDATE post SET status = 'scheduled', wakes_at = ?1, error = '', reason = '' ${where} AND status = 'unknown'`).bind(at, user, id),
+    env.DB.prepare(`UPDATE post SET status = 'scheduled', due_at = ?1, wakes_at = ?1, error = '', reason = '' ${where} AND status = 'unknown'`).bind(at, user, id),
     env.DB.prepare(
       `UPDATE post SET comment_status = 'waiting', wakes_at = ?1, attempts = 0, error = '', reason = ''
        ${where} AND status = 'published' AND comment_status = 'failed'`,

@@ -71,6 +71,9 @@ impl Server {
 
     /// Личный ключ на общем сервере заводится сам. `waits` — сколько постов там уже ждёт под прежним ключом.
     pub async fn join(url: &str, waits: usize) -> Result<()> {
+        // Два входа подряд завели бы два ключа, и второй затёр бы первый.
+        static JOINING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _joining = JOINING.lock().await;
         let name = key_name(url);
         if let Some(key) = keys::read(&name)? {
             match Self::new(url, &key).accounts().await {
@@ -127,7 +130,7 @@ impl Server {
 
     pub async fn start_login(&self, can_publish: bool) -> Result<Login> {
         let mut asked = json!({ "can_publish": can_publish });
-        let callback = if self.is_cloud { Some(Callback::listen().await?) } else { None };
+        let callback = if self.is_cloud { Some(Callback::listen(true).await?) } else { None };
         if let Some(callback) = &callback {
             asked["port"] = callback.port.into();
             asked["state"] = callback.state.clone().into();
@@ -227,16 +230,29 @@ impl Server {
                         tries += 1;
                         tokio::time::sleep(Duration::from_secs(tries * 2)).await;
                     }
-                    sent => break sent?,
-                };
+                    sent => {
+                        sent?;
+                        break;
+                    }
+                }
             }
         }
         self.send(self.request(Method::POST, &format!("uploads/{id}")), Duration::from_secs(120)).await?;
         Ok(id.to_owned())
     }
 
-    async fn posts(&self) -> Result<Vec<Remote>> {
-        Ok(serde_json::from_value(self.quick(self.request(Method::GET, "posts")).await?)?)
+    async fn posts(&self, chats: &[Chat]) -> Result<Vec<Remote>> {
+        if !self.is_cloud {
+            return Ok(serde_json::from_value(self.quick(self.request(Method::GET, "posts")).await?)?);
+        }
+        let ids: Vec<&str> =
+            chats.iter().filter(|chat| is_open(chat)).map(|chat| chat.post_id.as_str()).collect();
+        let mut posts = Vec::new();
+        for ids in ids.chunks(100) {
+            let request = self.request(Method::GET, "posts").query(&[("ids", ids.join(","))]);
+            posts.extend(serde_json::from_value::<Vec<Remote>>(self.quick(request).await?)?);
+        }
+        Ok(posts)
     }
 }
 
@@ -513,7 +529,15 @@ impl Releases {
             }
         } else {
             let request = server.request(Method::POST, &format!("posts/{}/retry", kit.post_id));
-            server.quick(request.json(&json!({ "again": again }))).await?;
+            // Пока сервер не ответил, сверка не вернёт прошлый сбой на экран.
+            self.sending().insert(chat_id, None);
+            let asked = server.quick(request.json(&json!({ "again": again }))).await;
+            self.sending().remove(&chat_id);
+            self.store.touch();
+            asked?;
+            if chat.status != Status::Published {
+                kit.at = Local::now().timestamp();
+            }
         }
         self.store.edit_chat(chat_id, |chat| {
             chat.trouble = None;
@@ -521,6 +545,8 @@ impl Releases {
             chat.kit = Some(kit);
             if chat.status == Status::Failed {
                 chat.status = Status::Scheduled;
+            } else if chat.comment_status == CommentStatus::Failed {
+                chat.comment_status = CommentStatus::Waiting;
             }
         })
     }
@@ -529,9 +555,11 @@ impl Releases {
     pub async fn sync(&self, server: &Server) -> Result<Vec<Chat>> {
         // Чаты читаются раньше ответа сервера: пост, поставленный между ними, не покажется пропавшим.
         let chats = self.store.chats()?;
-        let remote = server.posts().await?;
+        let remote = server.posts(&chats).await?;
         let mut broken = Vec::new();
-        for chat in chats.into_iter().filter(on_server) {
+        for chat in
+            chats.into_iter().filter(|chat| if server.is_cloud { is_open(chat) } else { on_server(chat) })
+        {
             let post = remote.iter().find(|post| post.id == chat.post_id);
             // Отменённая отправка ещё может дойти, минуту ждём её.
             let is_fresh =
@@ -614,9 +642,18 @@ pub fn on_server(chat: &Chat) -> bool {
     chat.sent.is_some() || chat.kit.as_ref().is_some_and(|kit| !kit.is_manual)
 }
 
-/// Выйдет с сервера сам или уже мог туда попасть.
+/// Сервер ещё может сказать о посте новое.
+pub fn is_open(chat: &Chat) -> bool {
+    on_server(chat)
+        && (chat.sent.is_some()
+            || chat.status != Status::Published
+            || chat.comment_status == CommentStatus::Waiting)
+}
+
+/// Выйдет с сервера сам, уже мог туда попасть или уже мог выйти: на другом сервере он вышел бы второй раз.
 pub fn waits_on_server(chat: &Chat) -> bool {
-    on_server(chat) && (chat.sent.is_some() || chat.status == Status::Scheduled)
+    let is_unknown = chat.trouble.as_ref().is_some_and(|trouble| trouble.is_unknown);
+    on_server(chat) && (chat.sent.is_some() || chat.status == Status::Scheduled || is_unknown)
 }
 
 fn lose(chat: &mut Chat) {
@@ -707,6 +744,16 @@ mod tests {
         let error = releases.put_kit(&server, chat, &kit).await.unwrap_err();
         assert!(error.to_string().contains("уже другая"), "{error}");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_post_that_may_be_out_does_not_go_to_another_server() {
+        let trouble = Trouble { is_unknown: true, ..Trouble::default() };
+        let kit = Some(Kit::default());
+        let mut chat = Chat { kit, status: Status::Failed, trouble: Some(trouble), ..Chat::default() };
+        assert!(waits_on_server(&chat) && Store::may_delete(std::slice::from_ref(&chat)).is_err());
+        chat.trouble = Some(Trouble::default());
+        assert!(!waits_on_server(&chat) && Store::may_delete(&[chat]).is_ok());
     }
 
     #[test]

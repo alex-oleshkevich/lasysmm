@@ -57,21 +57,24 @@ export async function drain(env: Env, seconds: number, only?: { user: string; po
   }
 }
 
-const ONLY = "(?2 = '' OR user_id = ?2 AND id = ?3)";
-
+/** Первым идёт тот, кого дольше не обслуживали: сотня постов одного человека не задержит остальных. */
 async function claim(env: Env, only?: { user: string; post: string }): Promise<Post | null> {
-  return env.DB.prepare(
+  const post = await env.DB.prepare(
     `UPDATE post SET claim = ?4, claim_until = ?1 + ?5 WHERE rowid = (
-         SELECT rowid FROM post WHERE wakes_at <= ?1 AND claim_until <= ?1 AND ${ONLY} ORDER BY wakes_at LIMIT 1
+         SELECT post.rowid FROM post JOIN user ON user.id = post.user_id
+         WHERE wakes_at <= ?1 AND claim_until <= ?1 AND (?2 = '' OR user_id = ?2 AND post.id = ?3)
+         ORDER BY served_at, wakes_at LIMIT 1
      ) RETURNING *`,
   )
     .bind(now(), only?.user ?? "", only?.post ?? "", random(), Number(env.LEASE_SECONDS))
     .first<Post>();
+  if (post) await env.DB.prepare("UPDATE user SET served_at = ? WHERE id = ?").bind(Date.now(), post.user_id).run();
+  return post;
 }
 
 async function wakes(env: Env, end: number, only?: { user: string; post: string }): Promise<number | null> {
   const found = await env.DB.prepare(
-    `SELECT min(max(wakes_at, claim_until)) AS at FROM post WHERE wakes_at <= ?1 AND claim_until <= ?1 AND ${ONLY}`,
+    `SELECT min(max(wakes_at, claim_until)) AS at FROM post WHERE wakes_at <= ?1 AND claim_until <= ?1 AND (?2 = '' OR user_id = ?2 AND id = ?3)`,
   )
     .bind(end, only?.user ?? "", only?.post ?? "")
     .first<{ at: number | null }>();
@@ -211,15 +214,20 @@ class Step {
   private async check(account: Account | null): Promise<void> {
     if (!account) return this.unknown("login", "Инстаграм просит войти заново. Вышел ли пост, неизвестно");
     try {
-      const status = await this.meta.status(account, this.post.container);
-      const media = await this.find(account);
-      if (status === "PUBLISHED" || media) return await this.out(account, media);
+      // Правду знает контейнер. Такой же пост в ленте человек мог выложить и сам.
+      const status = await this.meta.status(account, this.post.container).catch((error: unknown) => {
+        if (error instanceof MetaError && error.kind === "refused") return "";
+        throw error;
+      });
+      if (status === "PUBLISHED") return await this.out(account, await this.find(account).catch(() => ""));
       const age = now() - this.post.sent_at;
       const settle = Number(this.env.SETTLE_SECONDS);
       if (status === "FINISHED" && age >= settle && this.post.sends < 2) return await this.publish(account);
       if (["FINISHED", "IN_PROGRESS"].includes(status) && age < settle * 2) {
         return await this.write({ wakes_at: now() + Math.max(3, Math.ceil(settle / 8)) });
       }
+      const media = status ? "" : await this.find(account);
+      if (media) return await this.out(account, media);
     } catch (error) {
       if (!(error instanceof MetaError)) throw error;
       if (error.kind === "login") return this.unknown("login", "Инстаграм просит войти заново. Вышел ли пост, неизвестно");
@@ -234,7 +242,9 @@ class Step {
 
   /** Похожих постов может быть несколько. Комментарий под чужим хуже, чем никакого, поэтому берём только единственный. */
   private async find(account: Account): Promise<string> {
-    const since = this.post.sent_at - 300;
+    // Посты без подписи не различить: сторис среди них все.
+    if (!this.post.caption.trim()) return "";
+    const since = this.post.sent_at - 60;
     const recent = await this.meta.recent(account, this.post.kind === "story");
     const same = recent.filter((one) => one.caption === this.post.caption.trim() && one.at >= since);
     const unknown = [];
@@ -270,7 +280,8 @@ class Step {
       if (!media) {
         media = this.post.sent_at ? await this.find(account) : "";
         if (!media) return await done("failed", "other", "Инстаграм не вернул номер поста, оставьте комментарий сами");
-        await this.write({ media }, false);
+        const link = await this.meta.link(account, media).catch(() => "");
+        await this.write({ media, link }, false);
       }
       if (!(await this.meta.hasComment(account, media, this.post.comment))) {
         await this.meta.comment(account, media, this.post.comment);
@@ -290,15 +301,19 @@ class Step {
 /** Файлы снятых и вышедших постов, брошенные загрузки и старые записи. */
 export async function sweep(env: Env): Promise<void> {
   const day = now() - 86_400;
+  // Приложение полгода не заходило: ключ потерян или его удалили.
+  const isLeft = "user_id IN (SELECT id FROM user WHERE seen_at < ?) AND user_id NOT IN (SELECT user_id FROM post WHERE wakes_at IS NOT NULL)";
+  const long = now() - 180 * 86_400;
   await env.DB.batch([
-    env.DB.prepare("UPDATE upload SET is_trash = 1 WHERE is_trash = 0 AND post_id IS NULL AND made_at < ?").bind(day),
+    env.DB.prepare("UPDATE upload SET is_trash = 1 WHERE is_trash = 0 AND post_id IS NULL AND made_at < ?").bind(now() - 3 * 3600),
     env.DB.prepare(
       `UPDATE upload SET is_trash = 1 WHERE is_trash = 0 AND post_id IS NOT NULL AND NOT EXISTS (
            SELECT 1 FROM post WHERE user_id = upload.user_id AND id = upload.post_id AND status <> 'published'
        )`,
     ),
     env.DB.prepare("DELETE FROM login WHERE made_at < ?").bind(day),
-    env.DB.prepare("DELETE FROM post WHERE status = 'published' AND wakes_at IS NULL AND due_at < ?").bind(now() - 90 * 86_400),
+    env.DB.prepare(`UPDATE upload SET is_trash = 1 WHERE ${isLeft}`).bind(long),
+    env.DB.prepare(`DELETE FROM account WHERE ${isLeft}`).bind(long),
   ]);
   await clean(env);
 }

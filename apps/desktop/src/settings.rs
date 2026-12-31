@@ -240,7 +240,7 @@ async fn leave_old(old: Option<String>, waiting: usize) -> anyhow::Result<()> {
 }
 
 fn still_waits(n: usize) -> String {
-    format!("На прежнем сервере ждут посты: {n}. Сначала уберите их из расписания")
+    format!("На прежнем сервере ждут посты: {n}. Уберите их из расписания или ответьте, вышли ли они")
 }
 
 struct Picking {
@@ -778,8 +778,9 @@ impl SettingsView {
         }
         let waiting = self.waiting(cx);
         if waiting > 0 {
-            self.server_state =
-                Some(Err(format!("На сервере ждут посты: {waiting}. Сначала уберите их из расписания")));
+            self.server_state = Some(Err(format!(
+                "На сервере ждут посты: {waiting}. Уберите их из расписания или ответьте, вышли ли они"
+            )));
             cx.notify();
             return;
         }

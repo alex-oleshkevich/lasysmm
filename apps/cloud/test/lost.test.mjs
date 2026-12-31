@@ -45,7 +45,6 @@ describe("потерянные ответы", () => {
       assert.equal((await anna.put(id, { files: [await anna.upload("jpg", jpg())], rev: "new" })).status, 409);
       assert.equal((await anna.ask("DELETE", `posts/${id}`)).status, 409);
       assert.equal((await anna.ask("PATCH", `posts/${id}`, { due_at: soon(0) })).status, 409);
-      assert.equal((await anna.ask("DELETE", "users/me")).status, 409);
       await anna.ask("POST", `posts/${id}/retry`, {});
       assert.equal((await anna.settle(id)).status, "unknown", "вопрос заново ничего не выкладывает");
       await stand.break();
@@ -55,11 +54,24 @@ describe("потерянные ответы", () => {
     }
   });
 
+  test("похожий пост, выложенный руками, не принимается за наш", async () => {
+    for (const [id, kind, type] of [["story", "story", "STORIES"], ["bare", "post", undefined]]) {
+      await stand.hand({ caption: "", media_type: type, by: "hand" });
+      await stand.break({ cut: 3 });
+      await anna.put(id, { kind, caption: "", files: [await anna.upload("jpg", jpg())], comment: kind === "post" ? "Под своим" : "" });
+      assert.equal((await anna.settle(id)).status, "published");
+      const { posts } = await stand.seen();
+      const same = posts.filter((post) => post.caption !== undefined ? post.caption === "" && post.media_type === type : post.media_type === type);
+      assert.deepEqual(same.map((post) => post.by), ["hand", undefined], id);
+    }
+    const [under] = await comments("Под своим");
+    assert.equal(under.media, (await stand.seen()).posts.at(-1).id);
+    await stand.break();
+  });
+
   test("«Отключить» стирает всё", async () => {
     const file = await anna.upload("jpg", jpg());
     await anna.put("waits", { files: [file], due_at: soon(3600) });
-    assert.equal((await anna.ask("DELETE", "users/me")).status, 409);
-    await anna.ask("DELETE", "posts/waits");
     assert.equal((await anna.ask("DELETE", "users/me")).status, 200);
     assert.equal((await anna.ask("GET", "accounts")).status, 401);
   });

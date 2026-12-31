@@ -1,8 +1,16 @@
 CREATE TABLE user (
     id TEXT PRIMARY KEY,
     key_hash TEXT NOT NULL UNIQUE,
-    made_at INTEGER NOT NULL
+    made_at INTEGER NOT NULL,
+    seen_at INTEGER NOT NULL,
+    -- Когда сервер последний раз работал для этого человека: очередь идёт по людям, а не по постам.
+    served_at INTEGER NOT NULL DEFAULT 0,
+    bytes INTEGER NOT NULL DEFAULT 0
 );
+
+-- Занятое место считают триггеры: складывать все файлы на каждый запрос дорого.
+CREATE TABLE space (bytes INTEGER NOT NULL);
+INSERT INTO space VALUES (0);
 
 CREATE TABLE login (
     state TEXT PRIMARY KEY,
@@ -39,6 +47,16 @@ CREATE TABLE upload (
     made_at INTEGER NOT NULL
 );
 CREATE INDEX upload_user ON upload (user_id, post_id);
+CREATE INDEX upload_trash ON upload (is_trash) WHERE is_trash = 1;
+
+CREATE TRIGGER upload_in AFTER INSERT ON upload BEGIN
+    UPDATE space SET bytes = bytes + new.size;
+    UPDATE user SET bytes = bytes + new.size WHERE id = new.user_id;
+END;
+CREATE TRIGGER upload_out AFTER DELETE ON upload BEGIN
+    UPDATE space SET bytes = bytes - old.size;
+    UPDATE user SET bytes = bytes - old.size WHERE id = old.user_id;
+END;
 
 CREATE TABLE part (
     upload_id TEXT NOT NULL,

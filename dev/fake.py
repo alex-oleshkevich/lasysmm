@@ -602,6 +602,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/v27.0/"):
             self.graph("POST", body)
             return
+        if self.path == "/insta/hand":
+            # Человек выложил пост сам, с телефона.
+            Insta.posts.append(body | {"id": f"m{len(Insta.posts) + 1}", "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime())})
+            self.send_json(200, {})
+            return
         if self.path == "/insta/break":
             Insta.broken, Insta.lost, Insta.mute = body["code"], body.get("lost", False), body.get("mute", False)
             seen = len(Insta.calls)

@@ -9,7 +9,7 @@ use gpui_component::tooltip::Tooltip;
 use lasysmm_core::RUNTIME;
 use lasysmm_core::dates;
 use lasysmm_core::model::{Account, Chat, CommentStatus, Kit, Message, Part, Status, Version};
-use lasysmm_core::release::{CHECKING, NO_ACCOUNT, Server, is_manual, local, on_server};
+use lasysmm_core::release::{CHECKING, NO_ACCOUNT, Server, is_manual, is_open, local, on_server};
 use lasysmm_core::settings::cloud;
 
 use crate::app::{Menu, Place, Workspace};
@@ -125,7 +125,13 @@ pub fn keep_syncing(cx: &mut App) {
                 let is_soon = chats
                     .iter()
                     .any(|chat| chat.release_error.as_deref() == Some(CHECKING) || is_coming_out(chat, now));
-                if is_soon || !is_shared || asked.is_none_or(|at| at.elapsed() >= QUIET) {
+                // Срок прошёл, а ответа нет: такой пост ждут, но уже не у экрана.
+                let is_late = |chat: &Chat| {
+                    chat.status == Status::Scheduled && chat.kit.as_ref().is_some_and(|kit| kit.at <= now)
+                };
+                let quiet = if chats.iter().any(|chat| is_late(chat) && is_open(chat)) { 300 } else { 1800 };
+                let is_time = asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(quiet));
+                if is_soon || !is_shared || is_time {
                     asked = Some(Instant::now());
                     sync(cx);
                 } else {
@@ -140,8 +146,6 @@ pub fn keep_syncing(cx: &mut App) {
     })
     .detach();
 }
-
-const QUIET: Duration = Duration::from_secs(300);
 
 /// Срок пришёл, а итога ещё нет. Через полчаса частые вопросы уже не помогут.
 fn is_coming_out(chat: &Chat, now: i64) -> bool {
@@ -348,6 +352,9 @@ impl Workspace {
     }
 
     fn publish_now(&mut self, cx: &mut Context<Self>) {
+        if !self.settle_hand(cx) || !self.keep_release(cx) {
+            return;
+        }
         self.set_release_at(Local::now().timestamp(), cx);
         self.approve(cx);
     }
