@@ -26,6 +26,8 @@ pub struct Settings {
     pub search: Search,
     /// Кто отвечает в чате вместо модели агента. Темам и памяти модель агента всё равно нужна.
     pub acp: Option<AcpKind>,
+    /// Модель самого агента; нет записи — решает он.
+    pub acp_models: BTreeMap<AcpKind, AcpModel>,
     /// Выключено — в расписании напоминания, посты человек выкладывает сам.
     pub publishes: bool,
     /// Выключено — из разговоров ничего само не запоминается.
@@ -104,7 +106,13 @@ pub enum Theme {
     Dark,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpModel {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AcpKind {
     Claude,

@@ -13,10 +13,10 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     ContentBlock, EnvVariable, ErrorCode, ImageContent, InitializeRequest, McpServer, McpServerStdio,
     NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions, SessionConfigValueId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason,
-    TextContent,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigId,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
+    SessionConfigSelectOptions, SessionConfigValueId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, TextContent,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent as AcpRole, Client, Error};
 use base64::Engine;
@@ -36,7 +36,7 @@ use tokio::sync::{mpsc as events, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::llm::Call;
-use crate::settings::{AcpKind, address};
+use crate::settings::{AcpKind, AcpModel, address};
 
 /// С этим первым аргументом агент запускает приложение, чтобы дотянуться до инструментов.
 pub const TOOLS_ARGUMENT: &str = "agent-tools";
@@ -53,9 +53,15 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const TOOL_TIMEOUT: u64 = 1800;
+/// Первый запуск Claude Code скачивает его через npx.
+const LIST_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_MODELS: usize = 30;
+const MAX_NAME: usize = 60;
+const MAX_ID: usize = 200;
 const NOT_ASKING: &str = "the agent is not in its asking mode";
 const BAD_CONFIG: &str = "cannot check Codex configuration";
 const REFUSED: &str = "the agent gave up after a refusal";
+const NO_MODEL: &str = "the agent does not offer the chosen model";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AcpError {
@@ -73,6 +79,8 @@ pub enum AcpError {
     Refused(&'static str),
     #[error("{0} остановился с ошибкой")]
     Stopped(&'static str),
+    #[error("{0} больше не даёт модель {1}. Выберите другую под полем чата")]
+    NoModel(&'static str, String),
 }
 
 impl AcpError {
@@ -91,37 +99,54 @@ pub(crate) enum Event {
 pub(crate) async fn turn(
     kind: AcpKind,
     folder: &Path,
+    model: Option<&AcpModel>,
     tools: &[Value],
     prompt: Vec<Value>,
     events: events::UnboundedSender<Event>,
 ) -> Result<(), AcpError> {
     std::fs::create_dir_all(folder).map_err(|_| AcpError::Stopped(kind.name()))?;
-    session(kind, folder, tools, prompt, events).await.map_err(|error| {
-        // В тексте ошибки бывает вывод агента: в журнал он не идёт.
-        let data = error.data.as_ref().map(Value::to_string).unwrap_or_default();
-        if data.contains(NOT_ASKING) {
-            AcpError::NotAsking(kind.name())
-        } else if data.contains(REFUSED) {
-            AcpError::Refused(kind.name())
-        } else if data.contains(BAD_CONFIG) {
-            AcpError::Config
-        } else if error.code == ErrorCode::AuthRequired {
-            AcpError::SignIn(kind.name(), kind.sign_in())
-        } else if data.contains("os error 2)") || data.contains("program not found") {
-            AcpError::NoProgram(kind.program())
-        } else {
-            AcpError::Stopped(kind.name())
-        }
-    })
+    let done = session(kind, folder, model, tools, Some(prompt), events).await;
+    done.map(drop).map_err(|error| explain(kind, model, error))
+}
+
+/// Какие модели предлагает агент. Ему ничего не пишут.
+pub async fn models(kind: AcpKind, folder: &Path) -> Result<Vec<AcpModel>, AcpError> {
+    std::fs::create_dir_all(folder).map_err(|_| AcpError::Stopped(kind.name()))?;
+    let (events, _received) = events::unbounded_channel();
+    let listed = session(kind, folder, None, &[], None, events);
+    let listed = tokio::time::timeout(LIST_TIMEOUT, listed).await;
+    let listed = listed.map_err(|_| AcpError::Stopped(kind.name()))?;
+    listed.map_err(|error| explain(kind, None, error))
+}
+
+fn explain(kind: AcpKind, model: Option<&AcpModel>, error: Error) -> AcpError {
+    // В тексте ошибки бывает вывод агента: в журнал он не идёт.
+    let data = error.data.as_ref().map(Value::to_string).unwrap_or_default();
+    if data.contains(NOT_ASKING) {
+        AcpError::NotAsking(kind.name())
+    } else if data.contains(REFUSED) {
+        AcpError::Refused(kind.name())
+    } else if data.contains(BAD_CONFIG) {
+        AcpError::Config
+    } else if let Some(model) = model.filter(|_| data.contains(NO_MODEL)) {
+        AcpError::NoModel(kind.name(), model.name.clone())
+    } else if error.code == ErrorCode::AuthRequired {
+        AcpError::SignIn(kind.name(), kind.sign_in())
+    } else if data.contains("os error 2)") || data.contains("program not found") {
+        AcpError::NoProgram(kind.program())
+    } else {
+        AcpError::Stopped(kind.name())
+    }
 }
 
 async fn session(
     kind: AcpKind,
     folder: &Path,
+    model: Option<&AcpModel>,
     tools: &[Value],
-    prompt: Vec<Value>,
+    prompt: Option<Vec<Value>>,
     events: events::UnboundedSender<Event>,
-) -> Result<(), Error> {
+) -> Result<Vec<AcpModel>, Error> {
     let process = AcpAgent::new(program_config(kind, folder).await?);
     let internal = |error: io::Error| Error::internal_error().data(error.to_string());
     let server = ToolServer::start(tools, events.clone()).await.map_err(internal)?;
@@ -161,6 +186,10 @@ async fn session(
                 .meta(session_options(kind));
             let session = connection.send_request(request).block_task().await?;
             let options = session.config_options.as_deref().unwrap_or_default();
+            let offered = model_option(options);
+            let Some(prompt) = prompt else {
+                return Ok(offered.map(|(_, models)| models).unwrap_or_default());
+            };
             let not_asking = || Error::internal_error().data(NOT_ASKING);
             match kind {
                 // Claude Code может начать в режиме из настроек человека, где он решает сам.
@@ -185,11 +214,19 @@ async fn session(
                     }
                 }
             }
+            if let Some(model) = model {
+                let (id, _) = offered
+                    .filter(|(_, models)| models.iter().any(|offered| offered.id == model.id))
+                    .ok_or_else(|| Error::internal_error().data(NO_MODEL))?;
+                let value = SessionConfigValueId::new(model.id.clone());
+                let ask = SetSessionConfigOptionRequest::new(session.session_id.clone(), id, value);
+                connection.send_request(ask).block_task().await?;
+            }
             let blocks = prompt.iter().filter_map(|part| block(part, takes_images)).collect::<Vec<_>>();
             let request = PromptRequest::new(session.session_id, blocks);
             let response = connection.send_request(request).block_task().await?;
             match response.stop_reason {
-                StopReason::EndTurn => Ok(()),
+                StopReason::EndTurn => Ok(Vec::new()),
                 StopReason::Cancelled => Err(Error::internal_error().data(REFUSED)),
                 _ => Err(Error::internal_error()),
             }
@@ -205,7 +242,7 @@ fn refusal(request: RequestPermissionRequest) -> RequestPermissionOutcome {
     })
 }
 
-fn mode_id(options: &[SessionConfigOption]) -> Option<agent_client_protocol::v1::schema::SessionConfigId> {
+fn mode_id(options: &[SessionConfigOption]) -> Option<SessionConfigId> {
     options
         .iter()
         .find(|option| option.category == Some(SessionConfigOptionCategory::Mode))
@@ -216,6 +253,29 @@ fn mode_option(options: &[SessionConfigOption]) -> Option<(SessionConfigSelectOp
     let option = options.iter().find(|option| option.category == Some(SessionConfigOptionCategory::Mode))?;
     let SessionConfigKind::Select(select) = &option.kind else { return None };
     Some((select.options.clone(), select.current_value.0.to_string()))
+}
+
+// Список приходит от чужой программы: длину и число ограничиваем. «default» — это «как решит агент».
+fn model_option(options: &[SessionConfigOption]) -> Option<(SessionConfigId, Vec<AcpModel>)> {
+    let option = options.iter().find(|option| option.category == Some(SessionConfigOptionCategory::Model))?;
+    let SessionConfigKind::Select(select) = &option.kind else { return None };
+    let listed: Vec<&SessionConfigSelectOption> = match &select.options {
+        SessionConfigSelectOptions::Ungrouped(options) => options.iter().collect(),
+        SessionConfigSelectOptions::Grouped(groups) => {
+            groups.iter().flat_map(|group| &group.options).collect()
+        }
+        _ => Vec::new(),
+    };
+    let models = listed
+        .into_iter()
+        .map(|option| {
+            let name = option.name.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
+            AcpModel { id: option.value.0.to_string(), name }
+        })
+        .filter(|model| model.id != "default" && model.id.len() <= MAX_ID && !model.name.is_empty())
+        .take(MAX_MODELS)
+        .collect();
+    Some((option.id.clone(), models))
 }
 
 /// Часть сообщения в виде OpenAI, как её собирает приложение.

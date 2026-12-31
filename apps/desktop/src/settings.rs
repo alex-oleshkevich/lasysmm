@@ -241,6 +241,7 @@ pub struct SettingsView {
     /// Сервис, у которого открыто меню «⋯».
     service_menu: Option<String>,
     has_theme_menu: bool,
+    has_agent_menu: bool,
     has_kinds: bool,
     picking: Option<Picking>,
     search_key: Entity<InputState>,
@@ -361,6 +362,7 @@ impl SettingsView {
             learning: BTreeMap::new(),
             removing: None,
             service_menu: None,
+            has_agent_menu: false,
             has_theme_menu: false,
             has_kinds: false,
             picking: None,
@@ -1134,6 +1136,7 @@ impl SettingsView {
         self.picking = None;
         self.service_menu = None;
         self.has_theme_menu = false;
+        self.has_agent_menu = false;
         self.removing = None;
         cx.notify();
     }
@@ -1274,25 +1277,105 @@ impl SettingsView {
         div().text_size(px(13.0)).text_color(colors(cx).dim).child(ui::text(note))
     }
 
-    fn chat_choice(&self, cx: &mut Context<Self>) -> Div {
+    /// Кто отвечает в чате: модель сервиса или агент по подписке.
+    fn chat_rows(&self, cx: &mut Context<Self>) -> Div {
+        let c = colors(cx);
         let current = hub(cx).settings.acp;
         let choice = |acp: Option<AcpKind>, label: &'static str, cx: &mut Context<Self>| {
-            ui::segment(label, label, current == acp, cx).flex_1().h(px(30.0)).on_click(cx.listener(
-                move |_, _, _, cx| {
-                    edit_settings(cx, |settings| settings.acp = acp);
+            let is_on = current.is_some() == acp.is_some();
+            ui::segment(label, label, is_on, cx).w(px(90.0)).h(px(30.0)).on_click(cx.listener(
+                move |view, _, _, cx| {
+                    view.picking = None;
+                    if !is_on {
+                        edit_settings(cx, |settings| settings.acp = acp);
+                    }
                     cx.notify();
                 },
             ))
         };
-        let segments = ui::segments(cx)
-            .child(choice(None, "Модель", cx))
-            .child(choice(Some(AcpKind::Claude), "Claude Code", cx))
-            .child(choice(Some(AcpKind::Codex), "Codex", cx));
-        let note = match current {
-            None => "Отвечает модель агента из списка ниже.",
-            Some(_) => "Отвечает по вашей подписке. Поиск, темы и память — на модели агента.",
+        let switch = div()
+            .min_h(px(44.0))
+            .px(px(14.0))
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .border_b_1()
+            .border_color(c.line)
+            .child(div().w(px(118.0)).flex_none().child(ui::text("Чат")))
+            .child(ui::segments(cx).child(choice(None, "Модель", cx)).child(choice(
+                Some(AcpKind::Claude),
+                "Агент",
+                cx,
+            )));
+        let rows = div().child(switch);
+        let Some(current) = current else {
+            return rows.child(self.model_item(Use::Agent, "", cx));
         };
-        div().flex().flex_col().gap(px(10.0)).child(segments).child(hint(note, cx))
+        rows.child(self.agent_item(current, cx)).child(self.model_item(Use::Agent, "Поиск и память", cx))
+    }
+
+    fn agent_item(&self, current: AcpKind, cx: &mut Context<Self>) -> Div {
+        let c = colors(cx);
+        let list = self.has_agent_menu.then(|| {
+            let items = [AcpKind::Claude, AcpKind::Codex].map(|kind| {
+                ui::menu_item(kind.name(), kind.name(), cx)
+                    .child(div().flex_1().child(ui::text(kind.name())))
+                    .children((kind == current).then(|| ui::icon("check", 16.0, c.ink)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.has_agent_menu = false;
+                        edit_settings(cx, |settings| settings.acp = Some(kind));
+                        cx.notify();
+                    }))
+            });
+            let menu = ui::menu(cx)
+                .absolute()
+                .top(relative(1.0))
+                .mt(px(4.0))
+                .left(px(132.0))
+                .right_0()
+                .children(items)
+                .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                    cx.stop_propagation();
+                    view.has_agent_menu = false;
+                    cx.notify();
+                }));
+            deferred(menu).with_priority(1)
+        });
+        div()
+            .relative()
+            .border_b_1()
+            .border_color(c.line)
+            .child(
+                div()
+                    .id("agent")
+                    .min_h(px(44.0))
+                    .px(px(14.0))
+                    .py(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .rounded(px(9.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(c.stage))
+                    .child(div().w(px(118.0)).flex_none())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().font_weight(FontWeight::MEDIUM).child(ui::text(current.name())))
+                            .child(hint(
+                                "Отвечает по вашей подписке. Его модель выбирают под полем чата.",
+                                cx,
+                            )),
+                    )
+                    .child(ui::icon("chevron-down", 16.0, c.ink))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.picking = None;
+                        view.has_agent_menu = !view.has_agent_menu;
+                        cx.notify();
+                    })),
+            )
+            .children(list)
     }
 
     fn memory_switch(&self, cx: &mut Context<Self>) -> Div {
@@ -1323,7 +1406,7 @@ impl SettingsView {
                     .flex_1()
                     .min_w_0()
                     .child(ui::text("Запоминать из разговоров"))
-                    .child(hint("Делает платные запросы к модели агента.", cx)),
+                    .child(hint("Делает платные запросы к модели сервиса.", cx)),
             )
             .child(ui::segments(cx).flex_none().child(choice(false, "Да", cx)).child(choice(true, "Нет", cx)))
     }
@@ -1487,21 +1570,18 @@ impl SettingsView {
     }
 
     fn models_page(&self, cx: &mut Context<Self>) -> Div {
-        let [agent, images, video, music, voice] =
-            MODELS.map(|(kind, label)| self.model_item(kind, label, cx));
-        div()
-            .child(part("Кто отвечает в чате", cx).pt_0())
-            .child(self.chat_choice(cx))
-            .child(part("Модели", cx))
-            .child(
-                card(cx)
-                    .child(agent)
-                    .child(images)
-                    .child(self.kinds(cx))
-                    .child(video)
-                    .child(music)
-                    .child(voice.border_b_0()),
-            )
+        let [_, images, video, music, voice] = MODELS;
+        let [images, video, music, voice] =
+            [images, video, music, voice].map(|(kind, label)| self.model_item(kind, label, cx));
+        div().child(part("Модели", cx).pt_0()).child(
+            card(cx)
+                .child(self.chat_rows(cx))
+                .child(images)
+                .child(self.kinds(cx))
+                .child(video)
+                .child(music)
+                .child(voice.border_b_0()),
+        )
     }
 
     fn connections_page(&self, cx: &mut Context<Self>) -> Div {
@@ -1616,7 +1696,7 @@ impl SettingsView {
 const LABEL: f32 = 124.0;
 
 const MODELS: [(Use, &str); 5] = [
-    (Use::Agent, "Агент"),
+    (Use::Agent, "Чат"),
     (Use::Images, "Картинки"),
     (Use::Video, "Видео"),
     (Use::Music, "Музыка"),

@@ -382,7 +382,7 @@ impl SettingsView {
         let trouble_now = self.known.iter().find_map(|known| known.models.as_ref().err());
         div()
             .child(note("Без картинок и музыки можно начать, без агента нельзя.", cx))
-            .child(self.model_row(Use::Agent, "Агент", cx))
+            .child(self.model_row(Use::Agent, "Чат", cx))
             .child(self.model_row(Use::Images, "Картинки", cx))
             .child(self.model_row(Use::Music, "Музыка", cx))
             .child(self.model_row(Use::Voice, "Голос", cx))

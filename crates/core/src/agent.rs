@@ -1151,7 +1151,8 @@ impl Work {
         let folder = self.store.root().join("acp");
         let (events, mut received) = mpsc::unbounded_channel();
         self.now(&format!("Жду {}", kind.name()));
-        let turn = acp::turn(kind, &folder, &tools, prompt, events);
+        let model = self.settings.acp_models.get(&kind);
+        let turn = acp::turn(kind, &folder, model, &tools, prompt, events);
         tokio::pin!(turn);
         let (mut text, mut calls, mut end) = (String::new(), 0, None);
         loop {
