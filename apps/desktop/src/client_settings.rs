@@ -21,7 +21,8 @@ impl Workspace {
         let (client_id, text) = (client.id, client.instructions.clone());
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(8, 2000)
+                // Выше поле не растёт и прокручивается само: страница за курсором не следит.
+                .auto_grow(8, 14)
                 .placeholder("Например: писать на «вы», без эмодзи, цену только в первом комментарии")
                 .default_value(text)
         });

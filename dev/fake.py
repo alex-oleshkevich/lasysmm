@@ -315,6 +315,8 @@ def answer(messages):
         if not results:
             return "Тёплая гитара, 120 ударов.", [("compose", {"prompt": "warm acoustic guitar, cozy winter, no bells", "bpm": 120, "name": "тёплая",
                                                                    "about": "спокойная гитара для зимы"})]
+        if "lyrics" in text_of(results[-1]):
+            return "Сервис отказал: " + text_of(results[-1]), []
         if "Не вышло" in text_of(results[-1]):
             return "Модели для музыки нет. Выберите её в настройках или положите свой файл в чат.", []
         if len(results) == 1:
@@ -639,6 +641,9 @@ class Handler(BaseHTTPRequestHandler):
         is_music = "audio" in body.get("modalities", [])
         if is_music:
             ORDERS.append(("music", body["model"]))
+            if os.path.exists(os.path.join(PHOTOS, "nomusic")):
+                self.send_json(400, {"error": {"message": "lyrics of a known song are not allowed", "code": 400}})
+                return
         text, calls = ("", []) if is_music else answer(messages)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
