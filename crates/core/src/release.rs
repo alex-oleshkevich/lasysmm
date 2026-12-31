@@ -647,7 +647,7 @@ pub fn is_open(chat: &Chat) -> bool {
     on_server(chat)
         && (chat.sent.is_some()
             || chat.status != Status::Published
-            || chat.comment_status == CommentStatus::Waiting)
+            || matches!(chat.comment_status, CommentStatus::Waiting | CommentStatus::Failed))
 }
 
 /// Выйдет с сервера сам, уже мог туда попасть или уже мог выйти: на другом сервере он вышел бы второй раз.
@@ -679,10 +679,11 @@ fn apply(chat: &mut Chat, post: &Remote) {
         if sent.rev == post.rev {
             chat.kit = chat.sent.take();
             chat.release_error = None;
-        } else if post.status == "published" {
+        } else if matches!(post.status.as_str(), "published" | "unknown") {
             let sent = chat.sent.take();
             chat.kit = chat.kit.take().or(sent);
-            chat.release_error = Some("Вышла прежняя версия: сервер начал выпускать её раньше замены".into());
+            chat.release_error = (post.status == "published")
+                .then(|| "Вышла прежняя версия: сервер начал выпускать её раньше замены".into());
         } else if chat.kit.is_none() {
             chat.release_error = Some("На сервере осталась прошлая отправка этого поста. Повторите".into());
             return;

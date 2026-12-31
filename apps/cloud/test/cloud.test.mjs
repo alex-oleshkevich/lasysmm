@@ -109,6 +109,15 @@ describe("сервер публикации", () => {
     await stand.tick();
     assert.equal((await came("Подпись gone")).length, 0);
 
+    // Две одинаковые отправки сразу: файлы остаются у той, что успела.
+    for (let i = 0; i < 8; i++) {
+      const files = [await anna.upload("jpg", jpg()), await anna.upload("jpg", jpg())];
+      const both = await Promise.all(files.map((file) => anna.put(`pair${i}`, { files: [file] })));
+      assert.deepEqual(both.map((one) => one.status), [200, 200]);
+      assert.equal((await anna.settle(`pair${i}`)).status, "published");
+      assert.equal((await came(`Подпись pair${i}`)).length, 1);
+    }
+
     // Ответ на отправку потерялся, приложение прислало то же самое ещё раз.
     await put("twice", {});
     assert.equal((await put("twice", {})).status, 200);
@@ -142,8 +151,7 @@ describe("сервер публикации", () => {
     assert.equal((await anna.ask("POST", `uploads/${id}`)).status, 400);
     const crowd = await Promise.all(Array.from({ length: 6 }, () => anna.ask("POST", "uploads", { kind: "mp4", size: 15e6 })));
     assert.ok(crowd.filter((one) => one.status === 200).length <= 2 && crowd.some((one) => one.status === 507));
-    // Маленьких брошенных загрузок тоже не больше предела.
-    const small = await Promise.all(Array.from({ length: 25 }, () => anna.ask("POST", "uploads", { kind: "jpg", size: 100 })));
-    assert.ok(small.filter((one) => one.status === 200).length <= 20);
+    // Брошенные загрузки не мешают новым: старые уходят сами.
+    for (let i = 0; i < 45; i++) assert.equal((await anna.ask("POST", "uploads", { kind: "jpg", size: 100 })).status, 200);
   });
 });

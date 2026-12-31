@@ -9,7 +9,8 @@ use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaSta
 use gpui_component::{Root, TitleBar};
 use lasysmm_core::llm::{self, LlmError, ModelInfo};
 use lasysmm_core::memory::{Field, Hold};
-use lasysmm_core::release::{Server, key_name, waits_on_server};
+use lasysmm_core::model::Status;
+use lasysmm_core::release::{NOT_KNOWN, Server, key_name, on_server, waits_on_server};
 use lasysmm_core::settings::{
     AcpKind, ImageKind, Model, Search, Service, Settings, Theme, cloud, openrouter, service_url,
 };
@@ -231,6 +232,17 @@ impl Way {
 
 /// Живой прежний сервер выпустит свои посты сам, на новом они вышли бы второй раз.
 async fn leave_old(old: Option<String>, waiting: usize) -> anyhow::Result<()> {
+    if old.is_some() && old == cloud() {
+        // Общий сервер молчит недолго и потом всё выпустит. Посты пропали, только если он стёр ключ.
+        let answer = match Server::of(old.as_deref()) {
+            Ok(server) => server.accounts().await.map(|_| ()),
+            Err(error) => Err(error),
+        };
+        return match answer {
+            Err(error) if error.to_string() == NOT_KNOWN => Ok(()),
+            _ => Err(anyhow::anyhow!(still_waits(waiting))),
+        };
+    }
     if let Some(old) = old.and_then(|old| Server::of(Some(&old)).ok())
         && old.accounts().await.is_ok()
     {
@@ -798,6 +810,12 @@ impl SettingsView {
                         settings.publishes = false;
                     });
                     let store = hub(cx).store.clone();
+                    // Невышедшие посты сервер стёр: повторить их там уже нельзя.
+                    for chat in store.chats().unwrap_or_default() {
+                        if on_server(&chat) && chat.status != Status::Published {
+                            let _ = hub(cx).releases.forget(chat.id);
+                        }
+                    }
                     for client in store.clients().unwrap_or_default() {
                         if client.account.is_some() {
                             let _ = store.edit_client(client.id, |client| client.account = None);

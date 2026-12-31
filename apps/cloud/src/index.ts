@@ -7,8 +7,8 @@ const PART = 8 << 20;
 const MAX_VIDEO = 300 << 20;
 const MAX_IMAGE = 8 << 20;
 const MAX_WAITING = 300;
-/** Файлы, у которых ещё нет поста: две карусели сразу. */
-const MAX_LOOSE = 20;
+/** Файлы, у которых ещё нет поста: четыре карусели сразу. Лишние старые уходят. */
+const MAX_LOOSE = 40;
 const MAX_JSON = 64 << 10;
 const LOGIN_SECONDS = 900;
 
@@ -218,15 +218,22 @@ async function startUpload(request: Request, env: Env, user: string): Promise<Re
   const id = [...crypto.getRandomValues(new Uint8Array(24))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
   const publishes = await env.DB.prepare("SELECT 1 FROM account WHERE user_id = ? AND can_publish = 1 LIMIT 1").bind(user).first();
   if (!publishes) throw new Failure(409, "Аккаунт не подключён для публикации");
+  await env.DB.prepare(
+    `UPDATE upload SET is_trash = 1 WHERE id IN (
+         SELECT id FROM upload WHERE user_id = ? AND post_id IS NULL AND is_trash = 0 ORDER BY made_at DESC, rowid DESC LIMIT -1 OFFSET ?
+     )`,
+  )
+    .bind(user, MAX_LOOSE - 1)
+    .run();
   // Место занимается одним запросом: параллельные загрузки не обойдут предел.
   const kept = await env.DB.prepare(
     `INSERT INTO upload (id, user_id, kind, size, r2_id, made_at) SELECT ?1, ?2, ?3, ?4, '', ?5
      WHERE (SELECT bytes FROM user WHERE id = ?2) + ?4 <= ?6 AND (SELECT bytes FROM space) + ?4 <= ?7
        AND (SELECT count(*) FROM upload WHERE user_id = ?2 AND post_id IS NULL) < ?8`,
   )
-    .bind(id, user, kind, size, now(), Number(env.USER_BYTES), Number(env.ALL_BYTES), MAX_LOOSE)
+    .bind(id, user, kind, size, now(), Number(env.USER_BYTES), Number(env.ALL_BYTES), MAX_LOOSE * 5)
     .run();
-  if (!kept.meta.changes) throw new Failure(507, "На сервере кончилось место. Оно освободится, когда выйдут посты из расписания");
+  if (!kept.meta.changes) throw new Failure(507, "На сервере кончилось место. Попробуйте позже");
   const { uploadId } = await env.FILES.createMultipartUpload(id, {
     httpMetadata: { contentType: kind === "mp4" ? "video/mp4" : "image/jpeg" },
   });
@@ -358,13 +365,14 @@ async function putPost(request: Request, env: Env, user: string, id: string, con
 
   const old = await env.DB.prepare("SELECT rev FROM post WHERE user_id = ? AND id = ?").bind(user, id).first<{ rev: string }>();
   const marks = files.map(() => "?").join(", ");
-  if (old?.rev === rev) {
-    // Ответ на прошлую такую же отправку потерялся, файлы пришли второй раз.
+  // Ответ на прошлую такую же отправку потерялся, файлы пришли второй раз.
+  const again = async () => {
     if (files.length) {
       await env.DB.prepare(`UPDATE upload SET is_trash = 1 WHERE user_id = ? AND post_id IS NULL AND id IN (${marks})`).bind(user, ...files).run();
     }
     return Response.json({ ok: true });
-  }
+  };
+  if (old?.rev === rev) return again();
   const found = files.length
     ? await env.DB.prepare(
         `SELECT id, kind FROM upload WHERE user_id = ? AND is_done = 1 AND is_trash = 0 AND post_id IS NULL AND id IN (${marks})`,
@@ -391,6 +399,7 @@ async function putPost(request: Request, env: Env, user: string, id: string, con
 
   const list = JSON.stringify(files.map((file, i) => ({ id: file, kind: kinds[i] })));
   const isOurs = "EXISTS (SELECT 1 FROM post WHERE user_id = ?1 AND id = ?2 AND rev = ?3)";
+  const isListed = "upload.id IN (SELECT value ->> '$.id' FROM post, json_each(post.files) WHERE post.user_id = ?1 AND post.id = ?2)";
   const [kept] = await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO post (user_id, id, rev, account, kind, caption, comment, due_at, files, comment_status, wakes_at)
@@ -399,15 +408,19 @@ async function putPost(request: Request, env: Env, user: string, id: string, con
            caption = excluded.caption, comment = excluded.comment, due_at = excluded.due_at, files = excluded.files,
            comment_status = excluded.comment_status, wakes_at = excluded.wakes_at, status = 'scheduled', error = '',
            reason = '', children = '[]', container = '', container_at = 0, sends = 0, attempts = 0, claim = ''
-       WHERE ${IS_FREE}`,
+       WHERE ${IS_FREE} AND post.rev <> excluded.rev`,
     ).bind(now(), user, id, rev, account, kind, caption, comment, due_at, list, comment.trim() ? "waiting" : "none"),
-    env.DB.prepare(`UPDATE upload SET is_trash = 1 WHERE user_id = ?1 AND post_id = ?2 AND ${isOurs}`).bind(user, id, rev),
+    env.DB.prepare(`UPDATE upload SET is_trash = 1 WHERE user_id = ?1 AND post_id = ?2 AND ${isOurs} AND NOT ${isListed}`).bind(user, id, rev),
     env.DB.prepare(
-      `UPDATE upload SET post_id = ?2 WHERE user_id = ?1 AND ${isOurs} AND post_id IS NULL
-         AND id IN (${files.map((_, i) => `?${i + 4}`).join(", ")})`,
-    ).bind(user, id, rev, ...files),
+      `UPDATE upload SET post_id = ?2 WHERE user_id = ?1 AND post_id IS NULL AND ${isOurs} AND ${isListed}`,
+    ).bind(user, id, rev),
   ]);
-  if (!kept?.meta.changes) throw await whyNot(env, user, id);
+  if (!kept?.meta.changes) {
+    // Такая же отправка пришла одновременно и успела раньше.
+    const winner = await env.DB.prepare("SELECT rev FROM post WHERE user_id = ? AND id = ?").bind(user, id).first<{ rev: string }>();
+    if (winner?.rev === rev) return again();
+    throw await whyNot(env, user, id);
+  }
   hurry(env, user, id, due_at, context);
   return Response.json({ ok: true });
 }

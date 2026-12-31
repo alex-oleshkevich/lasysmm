@@ -90,7 +90,11 @@ pub fn sync(cx: &mut App) {
     if hub.settings.server.is_none() || !is_needed {
         return;
     }
-    let Ok(server) = server(cx) else { return };
+    let Ok(server) = server(cx) else {
+        // Ключ пропал: о просроченных постах говорим так же, как при молчащем сервере.
+        let _ = hub.releases.lost_touch();
+        return;
+    };
     RUNTIME.spawn(async move {
         match hub.releases.sync(&server).await {
             Ok(broken) => {
@@ -132,7 +136,16 @@ pub fn keep_syncing(cx: &mut App) {
                 let is_late = |chat: &Chat| {
                     chat.status == Status::Scheduled && chat.kit.as_ref().is_some_and(|kit| kit.at <= now)
                 };
-                let quiet = if chats.iter().any(|chat| is_late(chat) && is_open(chat)) { 300 } else { 1800 };
+                // Неизвестно, дошла ли отправка, или комментарий ещё в пути.
+                let is_unsure = |chat: &Chat| {
+                    chat.sent.is_some()
+                        || chat.status == Status::Published && chat.comment_status == CommentStatus::Waiting
+                };
+                let quiet = match () {
+                    _ if chats.iter().any(|chat| is_unsure(chat) && is_open(chat)) => 30,
+                    _ if chats.iter().any(|chat| is_late(chat) && is_open(chat)) => 300,
+                    _ => 1800,
+                };
                 let is_time = asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(quiet));
                 if is_soon || !is_shared || is_time {
                     asked = Some(Instant::now());
@@ -521,6 +534,8 @@ impl Workspace {
                 if let Err(error) = outcome {
                     view.notice = Some(error.to_string());
                     view.schedule.reply = None;
+                    // Прошлый ответ мог потеряться: сервер знает, чем всё кончилось.
+                    sync(cx);
                 }
                 cx.notify();
             });

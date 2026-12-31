@@ -4,7 +4,8 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
   "workers_dev": true,
-  "observability": { "enabled": true },
+  // Адреса запросов в журнал не пишутся: в `/callback` приходит код входа.
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
   "triggers": { "crons": ["* * * * *"] },
   // Номер базы появится после `wrangler d1 create lasysmm`.
   "d1_databases": [{ "binding": "DB", "database_name": "lasysmm", "database_id": "00000000-0000-0000-0000-000000000000" }],
