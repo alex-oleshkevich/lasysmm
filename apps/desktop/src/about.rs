@@ -179,10 +179,12 @@ impl Workspace {
             return framed(missing);
         }
         let content = match &self.about_edit {
-            Some(edit) => column.child(
+            // Поле прокручивается само и держит курсор на виду: чужая прокрутка за ним не следит.
+            Some(edit) => column.flex_1().min_h_0().child(
                 Textarea::new(&edit.input)
                     .aria_label("О клиенте")
                     .appearance(false)
+                    .h_full()
                     .mx(px(-10.0))
                     .text_size(px(15.0))
                     .line_height(px(25.0)),
@@ -214,8 +216,7 @@ impl Workspace {
     fn edit_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client_id) = self.client.as_ref().map(|client| client.id) else { return };
         let base = hub(cx).store.about(client_id);
-        let input =
-            cx.new(|cx| TextareaState::new(window, cx).auto_grow(12, 2000).default_value(base.clone()));
+        let input = cx.new(|cx| TextareaState::new(window, cx).default_value(base.clone()));
         input.update(cx, |input, cx| input.focus(window, cx));
         let listen = cx.subscribe(&input, |view, _, event, cx| match event {
             InputEvent::Blur => view.save_about(cx),

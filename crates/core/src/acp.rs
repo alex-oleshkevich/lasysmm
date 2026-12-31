@@ -231,24 +231,25 @@ fn data_url(url: &str) -> Option<(&str, &str)> {
     url.strip_prefix("data:")?.split_once(";base64,")
 }
 
-// Инструменты Claude Code, настройки человека, хуки, CLAUDE.md и его MCP-серверы остаются снаружи.
-// Переписку клиента агент у себя не хранит. Без ephemeral Codex ещё и придумывает ходу заголовок отдельным
-// разговором, где наших запретов нет.
+// Инструменты Claude Code, настройки человека, хуки, CLAUDE.md и его MCP-серверы остаются снаружи, а переписку
+// клиента агент у себя не хранит. Без ephemeral Codex придумывает ходу заголовок разговором без наших запретов,
+// без title Claude пишет свой заголовок из переписки в ~/.claude/sessions.
 fn session_options(kind: AcpKind) -> Map<String, Value> {
     let meta = match kind {
         AcpKind::Codex => json!({ "codex": { "ephemeral": true } }),
         AcpKind::Claude => json!({
-        "claudeCode": {
-            "options": {
-                "tools": [],
-                "allowedTools": [format!("mcp__{SERVER_NAME}")],
-                "settingSources": [],
-                "strictMcpConfig": true,
-                "allowDangerouslySkipPermissions": false,
-                "settings": { "disableAllHooks": true, "autoMemoryEnabled": false },
-                "persistSession": false,
+            "claudeCode": {
+                "options": {
+                    "tools": [],
+                    "allowedTools": [format!("mcp__{SERVER_NAME}")],
+                    "settingSources": [],
+                    "strictMcpConfig": true,
+                    "allowDangerouslySkipPermissions": false,
+                    "settings": { "disableAllHooks": true, "autoMemoryEnabled": false },
+                    "persistSession": false,
+                    "title": SERVER_NAME,
+                }
             }
-        }
         }),
     };
     meta.as_object().cloned().unwrap_or_default()
