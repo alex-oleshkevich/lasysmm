@@ -66,6 +66,10 @@ pub struct Reel {
 }
 
 impl Reel {
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some() || self.lift.is_some()
+    }
+
     pub fn let_go(&mut self) {
         self.picked = None;
         self.drag = None;
@@ -151,7 +155,12 @@ impl Workspace {
     pub fn reel_scene(&self) -> Option<Scene> {
         match &self.hand.reel.drag {
             Some(drag) if drag.is_moving => Some(dragged(drag, &self.hand.reel.lengths)),
-            _ => self.hand_scene(),
+            // Новый порядок от агента виден, пока ролик ещё собирается.
+            _ => self
+                .trace
+                .planned(self.chat().and_then(|chat| chat.version))
+                .cloned()
+                .or_else(|| self.hand_scene()),
         }
     }
 

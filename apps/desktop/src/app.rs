@@ -39,6 +39,7 @@ use crate::schedule::Schedule;
 use crate::settings::{SettingsView, Use, Welcomed};
 use crate::theme::{self, colors};
 use crate::timeline::{Pull, Track};
+use crate::trace::Trace;
 use crate::ui;
 use crate::voice::{Target, Trouble, Voice};
 
@@ -154,6 +155,8 @@ pub struct Workspace {
     /// Открытый кадр карусели.
     pub slide: usize,
     pub hand: Hand,
+    /// Работа агента, как она видна на посте.
+    pub trace: Trace,
     pub notice: Option<String>,
     /// Почему окно не закрылось: видно на любом экране, в отличие от notice.
     pub close_warning: Option<String>,
@@ -365,6 +368,7 @@ impl Workspace {
             pull: None,
             slide: 0,
             hand: Hand::default(),
+            trace: Trace::default(),
             notice: None,
             close_warning: None,
             voice: None,
@@ -443,6 +447,7 @@ impl Workspace {
         if self.place == Place::Library {
             self.refresh_library(cx);
         }
+        self.follow_agent(&before, cx);
         self.refresh_stage(window, cx);
         self.refresh_release(window, cx);
         let (messages, lines) = self.lines(cx);
@@ -653,6 +658,7 @@ impl Workspace {
         self.copied = None;
         self.is_caption_open = false;
         self.hand.let_go();
+        self.trace = Trace::default();
         self.place = place;
         self.tab = Tab::Work;
         self.menu = None;
@@ -825,6 +831,7 @@ impl Workspace {
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         if let Place::Chat(id) = self.place {
             hub(cx).agents.stop(id);
+            self.trace.stop();
         }
     }
 
