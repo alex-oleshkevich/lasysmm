@@ -315,6 +315,7 @@ impl Workspace {
             )
         } else {
             let or = |words: String, empty: &str| if words.is_empty() { empty.to_owned() } else { words };
+            let has_caption = !chat.caption.trim().is_empty();
             let caption = or(one_line(&chat.caption), ADD_CAPTION);
             let comment = or(one_line(&chat.comment), ADD_COMMENT);
             over.child(div().absolute().bottom_0().w_full().h(px(height * 0.36)).bg(shade(true)))
@@ -332,7 +333,8 @@ impl Workspace {
                             self.text_row("caption", Part::Caption, cx)
                                 .block_mouse_except_scroll()
                                 .child(div().min_w_0().truncate().child(ui::text(caption)))
-                                .child(ui::icon("pencil", 14.0, white).flex_none()),
+                                // Без подписи карандаш лишний: на узком кадре он обрезал бы приглашение.
+                                .children(has_caption.then(|| ui::icon("pencil", 14.0, white).flex_none())),
                         )
                         .child(
                             self.text_row("comment", Part::Comment, cx)
