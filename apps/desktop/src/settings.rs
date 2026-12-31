@@ -1287,7 +1287,10 @@ impl SettingsView {
                 move |view, _, _, cx| {
                     view.picking = None;
                     if !is_on {
-                        edit_settings(cx, |settings| settings.acp = acp);
+                        edit_settings(cx, |settings| {
+                            settings.last_acp = settings.acp.or(settings.last_acp);
+                            settings.acp = acp.and(settings.last_acp.or(acp));
+                        });
                     }
                     cx.notify();
                 },

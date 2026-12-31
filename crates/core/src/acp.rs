@@ -61,7 +61,7 @@ const MAX_ID: usize = 200;
 const NOT_ASKING: &str = "the agent is not in its asking mode";
 const BAD_CONFIG: &str = "cannot check Codex configuration";
 const REFUSED: &str = "the agent gave up after a refusal";
-const NO_MODEL: &str = "the agent does not offer the chosen model";
+const NO_MODEL: &str = "the agent did not take the chosen model";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AcpError {
@@ -79,8 +79,10 @@ pub enum AcpError {
     Refused(&'static str),
     #[error("{0} остановился с ошибкой")]
     Stopped(&'static str),
-    #[error("{0} больше не даёт модель {1}. Выберите другую под полем чата")]
+    #[error("{0} не включил модель {1}. Выберите другую под полем чата")]
     NoModel(&'static str, String),
+    #[error("{0} не ответил за три минуты")]
+    Slow(&'static str),
 }
 
 impl AcpError {
@@ -115,7 +117,7 @@ pub async fn models(kind: AcpKind, folder: &Path) -> Result<Vec<AcpModel>, AcpEr
     let (events, _received) = events::unbounded_channel();
     let listed = session(kind, folder, None, &[], None, events);
     let listed = tokio::time::timeout(LIST_TIMEOUT, listed).await;
-    let listed = listed.map_err(|_| AcpError::Stopped(kind.name()))?;
+    let listed = listed.map_err(|_| AcpError::Slow(kind.name()))?;
     listed.map_err(|error| explain(kind, None, error))
 }
 
@@ -220,7 +222,11 @@ async fn session(
                     .ok_or_else(|| Error::internal_error().data(NO_MODEL))?;
                 let value = SessionConfigValueId::new(model.id.clone());
                 let ask = SetSessionConfigOptionRequest::new(session.session_id.clone(), id, value);
-                connection.send_request(ask).block_task().await?;
+                // Claude Code отказывает и в модели из своего списка.
+                connection.send_request(ask).block_task().await.map_err(|error| match error.code {
+                    ErrorCode::AuthRequired => error,
+                    _ => Error::internal_error().data(NO_MODEL),
+                })?;
             }
             let blocks = prompt.iter().filter_map(|part| block(part, takes_images)).collect::<Vec<_>>();
             let request = PromptRequest::new(session.session_id, blocks);
@@ -269,13 +275,19 @@ fn model_option(options: &[SessionConfigOption]) -> Option<(SessionConfigId, Vec
     let models = listed
         .into_iter()
         .map(|option| {
-            let name = option.name.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
+            let name = option.name.chars().filter(|c| is_printable(*c)).take(MAX_NAME).collect();
             AcpModel { id: option.value.0.to_string(), name }
         })
         .filter(|model| model.id != "default" && model.id.len() <= MAX_ID && !model.name.is_empty())
         .take(MAX_MODELS)
         .collect();
     Some((option.id.clone(), models))
+}
+
+// Знаки направления текста переворачивают название на глазах.
+fn is_printable(c: char) -> bool {
+    !c.is_control()
+        && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Часть сообщения в виде OpenAI, как её собирает приложение.

@@ -52,6 +52,8 @@ pub struct Catalog {
     failed: Vec<(String, String)>,
     /// Модели агентов или почему их не узнать.
     agents: BTreeMap<AcpKind, Result<Vec<AcpModel>, String>>,
+    /// Ответ поверх показанного списка ждёт следующего открытия.
+    fresh_agents: BTreeMap<AcpKind, Result<Vec<AcpModel>, String>>,
     asking_agents: BTreeSet<AcpKind>,
 }
 
@@ -66,6 +68,7 @@ impl Catalog {
             asking: Vec::new(),
             failed: Vec::new(),
             agents: BTreeMap::new(),
+            fresh_agents: BTreeMap::new(),
             asking_agents: BTreeSet::new(),
         }
     }
@@ -86,8 +89,19 @@ impl Workspace {
             }
         }
         self.ask_catalog(cx);
-        self.ask_agent(cx);
+        self.catalog.agents.append(&mut self.catalog.fresh_agents);
+        if !is_reel {
+            self.ask_agent(cx);
+        }
         cx.notify();
+    }
+
+    /// Агента сменили при открытом меню: его модели ещё не спрашивали.
+    pub fn ask_missing_agent(&mut self, cx: &mut Context<Self>) {
+        let is_shown = matches!(self.menu, Some(Menu::Models(Use::Agent)));
+        if is_shown && hub(cx).settings.acp.is_some_and(|kind| !self.catalog.agents.contains_key(&kind)) {
+            self.ask_agent(cx);
+        }
     }
 
     fn ask_agent(&mut self, cx: &mut Context<Self>) {
@@ -108,7 +122,10 @@ impl Workspace {
             };
             let _ = view.update(cx, |view: &mut Self, cx| {
                 view.catalog.asking_agents.remove(&kind);
-                view.catalog.agents.insert(kind, models);
+                // Строки не переезжают под курсором.
+                let shown = matches!(view.catalog.agents.get(&kind), Some(Ok(_)));
+                let lists = if shown { &mut view.catalog.fresh_agents } else { &mut view.catalog.agents };
+                lists.insert(kind, models);
                 cx.notify();
             });
         })
@@ -206,6 +223,9 @@ impl Workspace {
             ui::segment(label, label, tab == kind, cx).flex_1().px(px(4.0)).on_click(cx.listener(
                 move |view, _, window, cx| {
                     view.menu = Some(Menu::Models(tab));
+                    if tab == Use::Agent {
+                        view.ask_agent(cx);
+                    }
                     view.catalog.filter.update(cx, |input, cx| input.focus(window, cx));
                     cx.notify();
                 },

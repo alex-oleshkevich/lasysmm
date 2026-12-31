@@ -423,6 +423,7 @@ impl Workspace {
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hub = hub(cx).clone();
         self.catalog.known.retain(|known| hub.settings.services.contains(&known.service));
+        self.ask_missing_agent(cx);
         self.clients = hub.store.clients().unwrap_or_default();
         let before = std::mem::replace(&mut self.chats, hub.store.chats().unwrap_or_default());
         if self.tab == Tab::Schedule {
