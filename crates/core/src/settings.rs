@@ -24,6 +24,8 @@ pub struct Settings {
     /// Разбирает надиктованное.
     pub voice: Option<Model>,
     pub search: Search,
+    /// Кто отвечает в чате вместо модели агента. Темам и памяти модель агента всё равно нужна.
+    pub acp: Option<AcpKind>,
     /// Выключено — в расписании напоминания, посты человек выкладывает сам.
     pub publishes: bool,
     /// Выключено — из разговоров ничего само не запоминается.
@@ -100,6 +102,36 @@ pub enum Theme {
     System,
     Light,
     Dark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpKind {
+    Claude,
+    Codex,
+}
+
+impl AcpKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+        }
+    }
+
+    pub(crate) fn program(self) -> &'static str {
+        match self {
+            Self::Claude => "npx",
+            Self::Codex => "codex-acp",
+        }
+    }
+
+    pub(crate) fn sign_in(self) -> &'static str {
+        match self {
+            Self::Claude => "claude auth login",
+            Self::Codex => "npx -y @openai/codex login",
+        }
+    }
 }
 
 impl Settings {

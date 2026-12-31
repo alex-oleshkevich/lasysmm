@@ -28,6 +28,7 @@ use gpui::{
 };
 use gpui_component::input::{Copy, Cut, Paste, SelectAll};
 use gpui_component::{Root, TitleBar};
+use lasysmm_core::acp;
 use lasysmm_core::agent::Agents;
 use lasysmm_core::planner::Planner;
 use lasysmm_core::release::Releases;
@@ -45,6 +46,14 @@ macro_rules! chord {
 }
 
 fn main() {
+    // До всего остального: в stdout идёт только протокол инструментов.
+    if std::env::args().nth(1).is_some_and(|argument| argument == acp::TOOLS_ARGUMENT) {
+        if let Err(error) = acp::run_tools_bridge() {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 

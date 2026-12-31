@@ -8,7 +8,9 @@ use gpui_component::{Root, TitleBar};
 use lasysmm_core::llm::{self, ModelInfo};
 use lasysmm_core::memory::{Field, Hold};
 use lasysmm_core::release::{Server, key_name, waits_on_server};
-use lasysmm_core::settings::{ImageKind, Model, Search, Service, Settings, Theme, openrouter, service_url};
+use lasysmm_core::settings::{
+    AcpKind, ImageKind, Model, Search, Service, Settings, Theme, openrouter, service_url,
+};
 use lasysmm_core::{RUNTIME, keys};
 
 use crate::app::{CloseSettings, Escape, titlebar};
@@ -824,6 +826,32 @@ impl SettingsView {
         div().text_size(px(13.0)).text_color(colors(cx).dim).child(ui::text(note))
     }
 
+    fn chat_choice(&self, cx: &mut Context<Self>) -> Div {
+        let current = hub(cx).settings.acp;
+        let choice = |acp: Option<AcpKind>, label: &'static str, cx: &mut Context<Self>| {
+            ui::segment(label, label, current == acp, cx).h(px(30.0)).on_click(cx.listener(
+                move |_, _, _, cx| {
+                    edit_settings(cx, |settings| settings.acp = acp);
+                    cx.notify();
+                },
+            ))
+        };
+        let segments = ui::segments(cx)
+            .child(choice(None, "Модель", cx))
+            .child(choice(Some(AcpKind::Claude), "Claude Code", cx))
+            .child(choice(Some(AcpKind::Codex), "Codex", cx));
+        div().flex().flex_col().gap(px(10.0)).child(div().flex().child(segments)).when(
+            current.is_some(),
+            |part| {
+                part.child(
+                    div().text_size(px(13.0)).text_color(colors(cx).dim).child(ui::text(
+                        "Отвечает по вашей подписке. Поиск, темы и память — на модели агента.",
+                    )),
+                )
+            },
+        )
+    }
+
     fn memory_switch(&self, cx: &mut Context<Self>) -> Div {
         let forgets = hub(cx).settings.forgets;
         let choice = |value: bool, label: &'static str, cx: &mut Context<Self>| {
@@ -928,6 +956,8 @@ impl SettingsView {
             .flex_col()
             .child(part("Сервисы").pt_0())
             .child(self.services(cx))
+            .child(part("Кто отвечает в чате"))
+            .child(self.chat_choice(cx))
             .child(part("Модели"))
             .child(
                 div()
