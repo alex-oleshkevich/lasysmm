@@ -137,6 +137,7 @@ def restart(data="new"):
     # Новые клиенты ложатся в «Документы» этой папки.
     env = {"HOME": str(LIVE / "home"), "LASYSMM_DATA": str(folder), "LASYSMM_KEYS_FILE": str(folder / "keys.json"), "LASYSMM_LOCAL_PAGES": "1",
            "LASYSMM_OPENROUTER_URL": f"{FAKE}/v1", "LASYSMM_BRAVE_URL": FAKE, "LASYSMM_EXA_URL": FAKE,
+           "LASYSMM_ACP_PROGRAM": str(ROOT / "dev/agent.py"),
            "PATH": f"{LIVE}/bin:{os.environ['PATH']}", "RUST_LOG": "warn,lasysmm=debug,lasysmm_core=debug",
            "RUST_BACKTRACE": "1"}
     app = json.loads(ask("app_launch", {"argv": [str(ROOT / "target/debug/lasysmm")], "cwd": str(ROOT), "env": env,

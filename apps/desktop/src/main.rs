@@ -28,6 +28,7 @@ use gpui::{
 };
 use gpui_component::input::{Copy, Cut, Paste, SelectAll};
 use gpui_component::{Root, TitleBar};
+use lasysmm_core::acp;
 use lasysmm_core::agent::Agents;
 use lasysmm_core::planner::Planner;
 use lasysmm_core::release::Releases;
@@ -45,6 +46,14 @@ macro_rules! chord {
 }
 
 fn main() {
+    // До всего остального: в stdout идёт только протокол инструментов.
+    if std::env::args().nth(1).is_some_and(|argument| argument == acp::TOOLS_ARGUMENT) {
+        if let Err(error) = acp::run_tools_bridge() {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if lasysmm_core::documents::serve() {
         return;
     }
@@ -180,7 +189,8 @@ fn start(cx: &mut App) -> Result<()> {
     .detach();
     release::keep_syncing(cx);
     settings::fill_models(cx);
-    if shared.settings.agent.is_none() && !shared.store.clients()?.is_empty() {
+    let no_answerer = shared.settings.agent.is_none() && shared.settings.acp.is_none();
+    if no_answerer && !shared.store.clients()?.is_empty() {
         settings::open(cx);
     }
     cx.activate(true);

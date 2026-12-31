@@ -51,11 +51,16 @@ pub enum LlmError {
     Unheard,
     #[error("{0}")]
     Keychain(String),
+    #[error(transparent)]
+    Acp(#[from] crate::acp::AcpError),
 }
 
 impl LlmError {
     pub fn needs_settings(&self) -> bool {
-        matches!(self, Self::NoModel | Self::Key | Self::Money | Self::Keychain(_))
+        match self {
+            Self::Acp(error) => error.needs_settings(),
+            _ => matches!(self, Self::NoModel | Self::Key | Self::Money | Self::Keychain(_)),
+        }
     }
 
     /// Заказ не приняли: денег он точно не стоил, и «Повторить» может отправить тот же самый.

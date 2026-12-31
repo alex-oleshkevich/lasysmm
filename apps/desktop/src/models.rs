@@ -4,7 +4,7 @@ use gpui::{
 use gpui_component::input::{Input, InputState};
 use lasysmm_core::RUNTIME;
 use lasysmm_core::llm::ModelInfo;
-use lasysmm_core::settings::{Model, Models, Service};
+use lasysmm_core::settings::{AcpKind, Model, Models, Service};
 
 use crate::app::{Menu, Workspace};
 use crate::hub::hub;
@@ -141,8 +141,8 @@ impl Workspace {
         let changed = TABS[1..].iter().filter(|(kind, _)| kind.of(&own) != kind.of(settings));
         let names: Vec<&str> = changed
             .filter_map(|(kind, _)| kind.of(&own))
-            .chain(own.agent.as_ref())
             .map(|model| model.name.as_str())
+            .chain(own.acp.map(AcpKind::name).or(own.agent.as_ref().map(|model| model.name.as_str())))
             .collect();
         let label = if names.is_empty() { "Выбрать модель".into() } else { names.join(" · ") };
         let is_open = matches!(self.menu, Some(Menu::Models(_)));
@@ -172,13 +172,15 @@ impl Workspace {
         let menu = ui::menu(cx)
             .w(px(width))
             .child(ui::segments(cx).m(px(3.0)).children(tabs))
-            .child(
-                div()
-                    .border_b_1()
-                    .border_color(c.line)
-                    .mb(px(4.0))
-                    .child(Input::new(&self.catalog.filter).aria_label("Найти модель").appearance(false)),
-            )
+            .child({
+                let filter = Input::new(&self.catalog.filter).aria_label("Найти модель").appearance(false);
+                // Свой агент отвечает: искать нечего, но поле держит фокус, иначе буквы и Backspace попадут в пост.
+                if kind == Use::Agent && hub(cx).settings.acp.is_some() {
+                    div().h_0().overflow_hidden().opacity(0.0).child(filter)
+                } else {
+                    div().border_b_1().border_color(c.line).mb(px(4.0)).child(filter)
+                }
+            })
             .child(
                 div().id("model-list").h(px(208.0)).overflow_y_scroll().children(self.model_rows(kind, cx)),
             )
@@ -200,6 +202,12 @@ impl Workspace {
     fn model_rows(&self, kind: Use, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let c = colors(cx);
         let settings = &hub(cx).settings;
+        if kind == Use::Agent
+            && let Some(acp) = settings.acp
+        {
+            let text = format!("Отвечает {}. Сменить можно в настройках.", acp.name());
+            return vec![div().p(px(10.0)).text_color(c.dim).child(ui::text(text)).into_any_element()];
+        }
         let words = self.catalog.filter.read(cx).value().to_lowercase();
         let own = settings.with(&self.draft().models);
         // Модель убранного сервиса не работает, галочка у неё обманула бы.

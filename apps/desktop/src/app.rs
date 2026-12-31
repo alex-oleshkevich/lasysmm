@@ -405,7 +405,8 @@ impl Workspace {
             _subscriptions: subscriptions,
         };
         view.arrive(Place::New, window, cx);
-        if view.clients.is_empty() && hub(cx).settings.agent.is_none() {
+        let settings = &hub(cx).settings;
+        if view.clients.is_empty() && settings.agent.is_none() && settings.acp.is_none() {
             let welcome = cx.new(|cx| SettingsView::welcome(window, cx));
             cx.subscribe_in(&welcome, window, |view, _, _: &Welcomed, window, cx| {
                 view.welcome = None;
