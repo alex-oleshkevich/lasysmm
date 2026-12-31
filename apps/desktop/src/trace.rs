@@ -566,7 +566,7 @@ impl Workspace {
                 }
                 None => point(0, rest(0), format!("Рисует картинку · {seconds} с"), Tone::Usual),
             };
-        } else if let Some(reel) = filming(live).filter(|_| scene.is_video()) {
+        } else if let Some(reel) = filming(&live).filter(|_| scene.is_video()) {
             let plan = self.trace.plan.as_ref().filter(|plan| Some(plan.from) == chat.version);
             let is_shown = plan.is_none_or(|plan| {
                 let shown = self.shown(&plan.changes, &plan.old, &plan.scene);
