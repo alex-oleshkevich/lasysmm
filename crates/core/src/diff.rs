@@ -3,6 +3,9 @@ use crate::{cut, render};
 
 pub const MOVED: &str = "Кусок переставлен";
 
+/// Меньше кадра: столько куски теряют и прибавляют, когда склейки встают в такт.
+const BLINK: u64 = 34;
+
 /// Место в посте. Номера — той версии, к которой место относится.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Place {
@@ -99,7 +102,6 @@ pub fn changes(old: &Scene, new: &Scene) -> Vec<Change> {
     let (mut old, mut new) = (old.clone(), new.clone());
     old.part_ids();
     new.part_ids();
-    follow(&old, &mut new);
     if new.is_video() { reel(&old, &new) } else { slides(&old, &new) }
 }
 
@@ -185,12 +187,18 @@ fn reel(old: &Scene, new: &Scene) -> Vec<Change> {
             found.push(change(None, Some(Place::Clip(j)), "Новый кусок"));
             continue;
         };
-        let (was, now) = (old.clips[i].length_ms(), clip.length_ms());
+        let was = &old.clips[i];
+        let is_near = was.from_ms.abs_diff(clip.from_ms) < BLINK && was.to_ms.abs_diff(clip.to_ms) < BLINK;
+        let same = Clip { id: clip.id, from_ms: clip.from_ms, to_ms: clip.to_ms, ..was.clone() };
         let what = if moved.contains(&j) {
             MOVED
-        } else if was != now {
-            if now < was { "Кусок короче" } else { "Кусок длиннее" }
-        } else if (Clip { id: clip.id, ..old.clips[i].clone() }) != *clip {
+        } else if was.length_ms().abs_diff(clip.length_ms()) >= BLINK {
+            if clip.length_ms() < was.length_ms() {
+                "Кусок короче"
+            } else {
+                "Кусок длиннее"
+            }
+        } else if !is_near || same != *clip {
             "Кусок поправлен"
         } else {
             continue;
@@ -203,9 +211,6 @@ fn reel(old: &Scene, new: &Scene) -> Vec<Change> {
     let same: [fn(&Subtitle, &Subtitle) -> bool; 3] =
         [|a, b| a == b, |a, b| a.text == b.text, |a, b| a.from_ms < b.to_ms && b.from_ms < a.to_ms];
     let lines = pairs(&old.subtitles, &new.subtitles, &same);
-    let is_near = |line: &Subtitle, (from, to): (u64, u64)| {
-        line.from_ms.abs_diff(from) < cut::MIN_MS && line.to_ms.abs_diff(to) < cut::MIN_MS
-    };
     for (j, line) in new.subtitles.iter().enumerate() {
         match lines[j] {
             None => found.push(change(None, Some(Place::Line(j)), "Новая фраза")),
@@ -213,10 +218,12 @@ fn reel(old: &Scene, new: &Scene) -> Vec<Change> {
                 found.push(change(Some(Place::Line(i)), Some(Place::Line(j)), "Другие слова"));
             }
             Some(i) => {
-                let was = (old.subtitles[i].from_ms, old.subtitles[i].to_ms);
-                let carried = cut::span(&old.clips, &new.clips, was.0, was.1);
-                if !is_near(line, was) && !carried.is_some_and(|carried| is_near(line, carried)) {
-                    found.push(change(Some(Place::Line(i)), Some(Place::Line(j)), "Фраза сдвинута"));
+                // Время на ролике не в счёт: фраза ездит вместе со своим куском.
+                let length = |line: &Subtitle| line.to_ms.saturating_sub(line.from_ms);
+                let (was, now) = (length(&old.subtitles[i]), length(line));
+                if was.abs_diff(now) >= cut::MIN_MS {
+                    let what = if now < was { "Фраза короче" } else { "Фраза дольше" };
+                    found.push(change(Some(Place::Line(i)), Some(Place::Line(j)), what));
                 }
             }
         }
@@ -269,7 +276,7 @@ mod tests {
         longer.subtitles[0].to_ms = 1_800;
         assert_eq!(
             changes(&old, &longer),
-            [change(Some(Place::Line(0)), Some(Place::Line(0)), "Фраза сдвинута")]
+            [change(Some(Place::Line(0)), Some(Place::Line(0)), "Фраза дольше")]
         );
     }
 }
