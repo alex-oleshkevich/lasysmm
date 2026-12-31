@@ -33,6 +33,7 @@ use crate::hub::{Hub, edit_settings, hub};
 use crate::library::Library;
 use crate::models::Catalog;
 use crate::player::PlayerView;
+use crate::providers::Providers;
 use crate::release::Download;
 use crate::release::{Login, ReleaseForm};
 use crate::schedule::Schedule;
@@ -317,6 +318,7 @@ impl Workspace {
                 cx.quit();
             }
         });
+        cx.observe_global::<Providers>(|_, cx| cx.notify()).detach();
         let mut changes = hub(cx).store.watch();
         let watch = cx.spawn_in(window, async move |view, cx| {
             while changes.changed().await.is_ok() {

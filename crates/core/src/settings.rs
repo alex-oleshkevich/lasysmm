@@ -24,8 +24,10 @@ pub struct Settings {
     /// Разбирает надиктованное.
     pub voice: Option<Model>,
     pub search: Search,
-    /// Кто отвечает в чате вместо модели агента. Темам и памяти модель агента всё равно нужна.
+    /// Агент, который отвечает в чате. Поиск, темы и память всё равно делает `agent`.
     pub acp: Option<AcpKind>,
+    /// Модель самого агента; нет записи — решает он.
+    pub acp_models: BTreeMap<AcpKind, AcpModel>,
     /// Выключено — в расписании напоминания, посты человек выкладывает сам.
     pub publishes: bool,
     /// Выключено — из разговоров ничего само не запоминается.
@@ -57,7 +59,6 @@ pub struct Model {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Models {
-    pub agent: Option<Model>,
     pub images: Option<Model>,
     /// Та же, что для картинок, если она принимает фото.
     pub edit: Option<Model>,
@@ -104,7 +105,13 @@ pub enum Theme {
     Dark,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpModel {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AcpKind {
     Claude,
@@ -123,13 +130,6 @@ impl AcpKind {
         match self {
             Self::Claude => "npx",
             Self::Codex => "codex-acp",
-        }
-    }
-
-    pub(crate) fn sign_in(self) -> &'static str {
-        match self {
-            Self::Claude => "claude auth login",
-            Self::Codex => "npx -y @openai/codex login",
         }
     }
 }
@@ -178,7 +178,6 @@ impl Settings {
             model.clone().filter(|model| self.services.iter().any(|service| service.url == model.service))
         };
         let mut settings = self.clone();
-        settings.agent = own(&chosen.agent).or(settings.agent);
         settings.video = own(&chosen.video).or(settings.video);
         settings.music = own(&chosen.music).or(settings.music);
         if let Some(images) = own(&chosen.images) {

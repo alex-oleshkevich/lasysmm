@@ -1,19 +1,31 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui::{
     Anchor, AnyElement, Context, Entity, SharedString, Window, anchored, deferred, div, point, prelude::*, px,
 };
 use gpui_component::input::{Input, InputState};
 use lasysmm_core::RUNTIME;
 use lasysmm_core::llm::ModelInfo;
-use lasysmm_core::settings::{AcpKind, Model, Models, Service};
+use lasysmm_core::settings::{Model, Models, Service};
 
 use crate::app::{Menu, Workspace};
 use crate::hub::hub;
+use crate::providers::{self, Layout, Pick, chat_rows};
 use crate::settings::{Known, Page, Use, ask_models, found};
 use crate::theme::colors;
 use crate::ui;
 
+fn search_hint(kind: Use) -> &'static str {
+    if kind == Use::Agent {
+        "Найти модель или провайдера"
+    } else {
+        "Найти модель"
+    }
+}
+
 const TABS: [(Use, &str); 4] =
-    [(Use::Agent, "Агент"), (Use::Images, "Картинки"), (Use::Video, "Видео"), (Use::Music, "Музыка")];
+    [(Use::Agent, "Чат"), (Use::Images, "Картинки"), (Use::Video, "Видео"), (Use::Music, "Музыка")];
 
 impl Use {
     fn chosen(self, models: &Models) -> Option<&Model> {
@@ -21,7 +33,8 @@ impl Use {
             Self::Images => models.images.as_ref(),
             Self::Video => models.video.as_ref(),
             Self::Music => models.music.as_ref(),
-            _ => models.agent.as_ref(),
+            // Модель чата общая, в чате она не хранится.
+            _ => None,
         }
     }
 
@@ -33,7 +46,7 @@ impl Use {
             }
             Self::Video => models.video = model,
             Self::Music => models.music = model,
-            _ => models.agent = model,
+            _ => {}
         }
     }
 }
@@ -47,21 +60,35 @@ pub struct Catalog {
     asking: Vec<String>,
     /// Адрес сервиса и почему его список не обновился.
     failed: Vec<(String, String)>,
+    /// Адрес сервиса, у которого в чате показаны все модели.
+    all: Option<String>,
+    /// Что стоит в открытом меню чата.
+    layout: Rc<RefCell<Layout>>,
 }
 
 impl Catalog {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Найти модель"));
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
-        Self { filter, known: Vec::new(), fresh: Vec::new(), asking: Vec::new(), failed: Vec::new() }
+        Self {
+            filter,
+            layout: Rc::default(),
+            known: Vec::new(),
+            fresh: Vec::new(),
+            asking: Vec::new(),
+            failed: Vec::new(),
+            all: None,
+        }
     }
 }
 
 impl Workspace {
     fn open_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_reel = self.scene().is_some_and(|scene| scene.is_video());
-        self.menu = Some(Menu::Models(if is_reel { Use::Video } else { Use::Agent }));
+        let tab = if is_reel { Use::Video } else { Use::Agent };
+        self.menu = Some(Menu::Models(tab));
         self.catalog.filter.update(cx, |input, cx| {
+            input.set_placeholder(search_hint(tab), window, cx);
             input.set_value("", window, cx);
             input.focus(window, cx);
         });
@@ -72,6 +99,11 @@ impl Workspace {
             }
         }
         self.ask_catalog(cx);
+        self.catalog.all = None;
+        *self.catalog.layout.borrow_mut() = Layout::default();
+        if !is_reel {
+            providers::ask(cx);
+        }
         cx.notify();
     }
 
@@ -139,10 +171,15 @@ impl Workspace {
         let settings = &hub(cx).settings;
         let own = settings.with(&self.draft().models);
         let changed = TABS[1..].iter().filter(|(kind, _)| kind.of(&own) != kind.of(settings));
-        let names: Vec<&str> = changed
+        let chat = match providers::chosen(settings) {
+            (Some(agent), Some(model)) if settings.acp.is_some() => Some(format!("{agent} · {model}")),
+            (agent, None) => agent,
+            (_, model) => model,
+        };
+        let names: Vec<String> = changed
             .filter_map(|(kind, _)| kind.of(&own))
-            .map(|model| model.name.as_str())
-            .chain(own.acp.map(AcpKind::name).or(own.agent.as_ref().map(|model| model.name.as_str())))
+            .map(|model| model.name.clone())
+            .chain(chat)
             .collect();
         let label = if names.is_empty() { "Выбрать модель".into() } else { names.join(" · ") };
         let is_open = matches!(self.menu, Some(Menu::Models(_)));
@@ -159,7 +196,13 @@ impl Workspace {
             ui::segment(label, label, tab == kind, cx).flex_1().px(px(4.0)).on_click(cx.listener(
                 move |view, _, window, cx| {
                     view.menu = Some(Menu::Models(tab));
-                    view.catalog.filter.update(cx, |input, cx| input.focus(window, cx));
+                    if tab == Use::Agent {
+                        providers::ask(cx);
+                    }
+                    view.catalog.filter.update(cx, |input, cx| {
+                        input.set_placeholder(search_hint(tab), window, cx);
+                        input.focus(window, cx);
+                    });
                     cx.notify();
                 },
             ))
@@ -172,17 +215,20 @@ impl Workspace {
         let menu = ui::menu(cx)
             .w(px(width))
             .child(ui::segments(cx).m(px(3.0)).children(tabs))
-            .child({
-                let filter = Input::new(&self.catalog.filter).aria_label("Найти модель").appearance(false);
-                // Свой агент отвечает: искать нечего, но поле держит фокус, иначе буквы и Backspace попадут в пост.
-                if kind == Use::Agent && hub(cx).settings.acp.is_some() {
-                    div().h_0().overflow_hidden().opacity(0.0).child(filter)
-                } else {
-                    div().border_b_1().border_color(c.line).mb(px(4.0)).child(filter)
-                }
-            })
             .child(
-                div().id("model-list").h(px(208.0)).overflow_y_scroll().children(self.model_rows(kind, cx)),
+                div()
+                    .border_b_1()
+                    .border_color(c.line)
+                    .mb(px(4.0))
+                    .child(Input::new(&self.catalog.filter).aria_label("Найти модель").appearance(false)),
+            )
+            .child(
+                div()
+                    .id("model-list")
+                    // Группам провайдеров нужно больше места, чем одному списку.
+                    .h(px(if kind == Use::Agent { 240.0 } else { 208.0 }))
+                    .overflow_y_scroll()
+                    .children(self.model_rows(kind, cx)),
             )
             .on_mouse_down_out(cx.listener(|view, _, window, cx| {
                 // Нажатие, что закрыло список, до кнопки не доходит: иначе она открыла бы его снова.
@@ -200,14 +246,37 @@ impl Workspace {
     }
 
     fn model_rows(&self, kind: Use, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if kind == Use::Agent {
+            let words = self.catalog.filter.read(cx).value();
+            let pick = |view: &mut Self, pick: Pick, window: &mut Window, cx: &mut Context<Self>| {
+                if let Pick::All(url) = pick {
+                    view.catalog.all = Some(url);
+                    return cx.notify();
+                }
+                // После «Войти» меню остаётся: в нём появятся модели.
+                if matches!(pick, Pick::Retry) {
+                    view.ask_catalog(cx);
+                    return cx.notify();
+                }
+                let is_stay = matches!(pick, Pick::SignIn(_) | Pick::CancelSignIn(_));
+                providers::choose(pick, cx);
+                if !is_stay {
+                    view.close_models(window, cx);
+                }
+            };
+            let catalog = &self.catalog;
+            return chat_rows(
+                &catalog.known,
+                &catalog.failed,
+                &words,
+                catalog.all.as_deref(),
+                &catalog.layout,
+                pick,
+                cx,
+            );
+        }
         let c = colors(cx);
         let settings = &hub(cx).settings;
-        if kind == Use::Agent
-            && let Some(acp) = settings.acp
-        {
-            let text = format!("Отвечает {}. Сменить можно в настройках.", acp.name());
-            return vec![div().p(px(10.0)).text_color(c.dim).child(ui::text(text)).into_any_element()];
-        }
         let words = self.catalog.filter.read(cx).value().to_lowercase();
         let own = settings.with(&self.draft().models);
         // Модель убранного сервиса не работает, галочка у неё обманула бы.

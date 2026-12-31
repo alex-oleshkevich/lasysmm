@@ -34,6 +34,8 @@ use crate::{about, dates, hand, library, media, prompt, reel, render, search, sk
 const MAX_STEPS: usize = 40;
 const MAX_AGENT_TEXT: usize = 8 << 20;
 const MAX_TITLE: usize = 40;
+/// Дольше агент запускается, только когда качается заново или что-то не так.
+const SLOW_START: std::time::Duration = std::time::Duration::from_secs(15);
 const MAX_ADDRESSES: usize = 1000;
 const MAX_TEXT_FIXES: u32 = 2;
 /// Начало строки о видео, которое заказано, но ещё не получено.
@@ -1204,8 +1206,12 @@ impl Work {
         }
         let folder = self.store.root().join("acp");
         let (events, mut received) = mpsc::unbounded_channel();
-        self.now(&format!("Жду {}", kind.name()));
-        let turn = acp::turn(kind, &folder, &tools, prompt, events);
+        self.now(&format!("Запускаю {}", kind.name()));
+        let slow = tokio::time::sleep(SLOW_START);
+        tokio::pin!(slow);
+        let mut is_waiting = true;
+        let model = self.settings.acp_models.get(&kind);
+        let turn = acp::turn(kind, &folder, model, &tools, prompt, events);
         tokio::pin!(turn);
         let (mut text, mut calls, mut end) = (String::new(), 0, None);
         loop {
@@ -1217,9 +1223,21 @@ impl Work {
                     end = Some(done);
                     continue;
                 }
+                () = &mut slow, if is_waiting && end.is_none() => {
+                    is_waiting = false;
+                    self.now(&match kind {
+                        AcpKind::Claude => format!("Запускаю {}, впервые это долго", kind.name()),
+                        AcpKind::Codex => format!("{} запускается дольше обычного", kind.name()),
+                    });
+                    continue;
+                }
                 else => break,
             };
             match event {
+                acp::Event::Started => {
+                    is_waiting = false;
+                    self.now(&format!("Жду {}", kind.name()));
+                }
                 acp::Event::Text(more) => {
                     text += &more;
                     if text.len() > MAX_AGENT_TEXT {

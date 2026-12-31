@@ -4,17 +4,18 @@ use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, EnvVariable, ErrorCode, ImageContent, InitializeRequest, McpServer, McpServerStdio,
-    NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions, SessionConfigValueId,
+    AuthAccount, AuthState, AuthStatusRequest, AuthenticateRequest, ContentBlock, EnvVariable, ErrorCode,
+    ImageContent, InitializeRequest, McpServer, McpServerStdio, NewSessionRequest, PermissionOptionKind,
+    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionConfigId, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOption, SessionConfigSelectOptions, SessionConfigValueId,
     SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason,
     TextContent,
 };
@@ -36,7 +37,7 @@ use tokio::sync::{mpsc as events, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::llm::Call;
-use crate::settings::{AcpKind, address};
+use crate::settings::{AcpKind, AcpModel, address};
 
 /// С этим первым аргументом агент запускает приложение, чтобы дотянуться до инструментов.
 pub const TOOLS_ARGUMENT: &str = "agent-tools";
@@ -53,9 +54,17 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const TOOL_TIMEOUT: u64 = 1800;
+/// Первый запуск Claude Code скачивает его через npx.
+const LIST_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_MODELS: usize = 30;
+const MAX_NAME: usize = 60;
+const MAX_ID: usize = 200;
+/// Столько ждём, пока человек входит в браузере.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
 const NOT_ASKING: &str = "the agent is not in its asking mode";
 const BAD_CONFIG: &str = "cannot check Codex configuration";
 const REFUSED: &str = "the agent gave up after a refusal";
+const NO_MODEL: &str = "the agent did not take the chosen model";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AcpError {
@@ -63,8 +72,8 @@ pub enum AcpError {
         "Нет программы {0}. Для Claude Code нужен Node.js, для Codex — «npm install -g @agentclientprotocol/codex-acp»"
     )]
     NoProgram(&'static str),
-    #[error("Войдите в {0}: в терминале «{1}»")]
-    SignIn(&'static str, &'static str),
+    #[error("Войдите в {0}: настройки, раздел «Подключения»")]
+    SignIn(&'static str),
     #[error("{0} не перешёл в режим, где он спрашивает. Приложение ему ничего не послало")]
     NotAsking(&'static str),
     #[error("Не получилось проверить настройки Codex")]
@@ -73,15 +82,25 @@ pub enum AcpError {
     Refused(&'static str),
     #[error("{0} остановился с ошибкой")]
     Stopped(&'static str),
+    #[error("{0} не включил модель {1}. Выберите другую под полем чата")]
+    NoModel(&'static str, String),
+    #[error("{0} не ответил за три минуты")]
+    Slow(&'static str),
+    #[error("Войти в {0} не получилось")]
+    Login(&'static str),
+    #[error("Вход в {0} не завершён за десять минут")]
+    LoginTimeout(&'static str),
 }
 
 impl AcpError {
     pub fn needs_settings(&self) -> bool {
-        matches!(self, Self::NoProgram(_) | Self::SignIn(..) | Self::NotAsking(_))
+        matches!(self, Self::NoProgram(_) | Self::SignIn(_) | Self::NotAsking(_))
     }
 }
 
 pub(crate) enum Event {
+    /// Программа агента запустилась и ответила.
+    Started,
     Text(String),
     /// Ответ: вышло ли и что прочитать, в виде частей сообщения.
     Call(Call, oneshot::Sender<(bool, Vec<Value>)>),
@@ -91,37 +110,187 @@ pub(crate) enum Event {
 pub(crate) async fn turn(
     kind: AcpKind,
     folder: &Path,
+    model: Option<&AcpModel>,
     tools: &[Value],
     prompt: Vec<Value>,
     events: events::UnboundedSender<Event>,
 ) -> Result<(), AcpError> {
     std::fs::create_dir_all(folder).map_err(|_| AcpError::Stopped(kind.name()))?;
-    session(kind, folder, tools, prompt, events).await.map_err(|error| {
-        // В тексте ошибки бывает вывод агента: в журнал он не идёт.
-        let data = error.data.as_ref().map(Value::to_string).unwrap_or_default();
-        if data.contains(NOT_ASKING) {
-            AcpError::NotAsking(kind.name())
-        } else if data.contains(REFUSED) {
-            AcpError::Refused(kind.name())
-        } else if data.contains(BAD_CONFIG) {
-            AcpError::Config
-        } else if error.code == ErrorCode::AuthRequired {
-            AcpError::SignIn(kind.name(), kind.sign_in())
-        } else if data.contains("os error 2)") || data.contains("program not found") {
-            AcpError::NoProgram(kind.program())
-        } else {
-            AcpError::Stopped(kind.name())
+    let done = session(kind, folder, model, tools, Some(prompt), events).await;
+    let done = done.map(drop).map_err(|error| explain(kind, model, error));
+    match done {
+        Ok(()) => set_refused(kind, false),
+        Err(AcpError::SignIn(_)) => set_refused(kind, true),
+        Err(_) => {}
+    }
+    done
+}
+
+/// Кому ход отказал во входе: новый процесс агента об этом не знает и отвечает, что вход есть.
+static SIGNED_OUT: Mutex<Vec<AcpKind>> = Mutex::new(Vec::new());
+
+fn set_refused(kind: AcpKind, is_refused: bool) {
+    let mut refused = SIGNED_OUT.lock().unwrap_or_else(PoisonError::into_inner);
+    refused.retain(|other| *other != kind);
+    if is_refused {
+        refused.push(kind);
+    }
+}
+
+/// Что с агентом на этом компьютере.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AgentState {
+    NotInstalled,
+    SignedOut,
+    Ready { account: Option<String>, models: Vec<AcpModel> },
+}
+
+/// Узнаёт про агента, ничего ему не написав.
+pub async fn probe(kind: AcpKind, folder: &Path) -> Result<AgentState, AcpError> {
+    let program = address("LASYSMM_ACP_PROGRAM", kind.program());
+    if !tokio::task::spawn_blocking(move || is_installed(&program)).await.unwrap_or(false) {
+        return Ok(AgentState::NotInstalled);
+    }
+    if SIGNED_OUT.lock().unwrap_or_else(PoisonError::into_inner).contains(&kind) {
+        return Ok(AgentState::SignedOut);
+    }
+    std::fs::create_dir_all(folder).map_err(|_| AcpError::Stopped(kind.name()))?;
+    let (events, _received) = events::unbounded_channel();
+    let listed = session(kind, folder, None, &[], None, events);
+    let listed = tokio::time::timeout(LIST_TIMEOUT, listed).await;
+    match listed.map_err(|_| AcpError::Slow(kind.name()))? {
+        Ok((account, models)) => Ok(AgentState::Ready { account, models }),
+        Err(error) if error.code == ErrorCode::AuthRequired => Ok(AgentState::SignedOut),
+        Err(error) => Err(explain(kind, None, error)),
+    }
+}
+
+/// Открывает вход в браузере и ждёт, пока человек войдёт.
+pub async fn sign_in(kind: AcpKind, folder: &Path) -> Result<(), AcpError> {
+    std::fs::create_dir_all(folder).map_err(|_| AcpError::Login(kind.name()))?;
+    let done = tokio::time::timeout(LOGIN_TIMEOUT, log_in(kind)).await;
+    let done = done.map_err(|_| AcpError::LoginTimeout(kind.name()))?;
+    done.map_err(|error| match explain(kind, None, error) {
+        missing @ AcpError::NoProgram(_) => missing,
+        _ => AcpError::Login(kind.name()),
+    })?;
+    set_refused(kind, false);
+    Ok(())
+}
+
+async fn log_in(kind: AcpKind) -> Result<(), Error> {
+    let path = tokio::task::spawn_blocking(login_path).await.ok().flatten();
+    let mut launch = AcpAgentConfig::new(address("LASYSMM_ACP_PROGRAM", kind.program()));
+    if let Some(path) = path {
+        launch = launch.env("PATH", path);
+    }
+    match kind {
+        // Адаптер запускает вход самого Claude Code, по ACP это сделать нельзя.
+        AcpKind::Claude => {
+            let mut command = tokio::process::Command::new(launch.command());
+            command
+                .args(["-y", CLAUDE_PACKAGE, "--cli", "auth", "login", "--claudeai"])
+                .envs(launch.environment())
+                // Открытый ввод: закрытый программа принимает за отказ от входа.
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .kill_on_drop(true);
+            let mut child =
+                command.spawn().map_err(|error| Error::internal_error().data(error.to_string()))?;
+            // Объявлен после `child`: при отмене сработает раньше него.
+            let _login = child.id().map(Login::new);
+            // `wait` закрыл бы ввод сам: держим его у себя.
+            let _input = child.stdin.take();
+            let status = child.wait().await;
+            status.ok().filter(|status| status.success()).map(drop).ok_or_else(Error::internal_error)
         }
-    })
+        // Вход пишется в обычную папку Codex, откуда приложение берёт только его.
+        AcpKind::Codex => {
+            Client
+                .v1()
+                .on_close(async |_connection| Err(Error::internal_error()))
+                .connect_with(AcpAgent::new(launch), async |connection: ConnectionTo<AcpRole>| {
+                    let hello = InitializeRequest::new(ProtocolVersion::V1);
+                    connection.send_request(hello).block_task().await?;
+                    connection.send_request(AuthenticateRequest::new("chat-gpt")).block_task().await?;
+                    Ok(())
+                })
+                .await
+        }
+    }
+}
+
+/// Группы идущих входов: при выходе из приложения их некому бросить.
+static LOGINS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+struct Login(u32);
+
+impl Login {
+    fn new(group: u32) -> Self {
+        LOGINS.lock().unwrap_or_else(PoisonError::into_inner).push(group);
+        Self(group)
+    }
+}
+
+impl Drop for Login {
+    fn drop(&mut self) {
+        LOGINS.lock().unwrap_or_else(PoisonError::into_inner).retain(|group| *group != self.0);
+        stop_login(self.0);
+    }
+}
+
+/// `npx` потомков не завершает, а в его группе и браузер: гасим только процессы с `auth login`.
+fn stop_login(group: u32) {
+    let group = group.to_string();
+    if let Err(error) = Command::new("pkill").args(["-KILL", "-g", &group, "-f", "auth login"]).status() {
+        tracing::warn!(error = error.to_string(), "вход не остановился");
+    }
+}
+
+pub fn stop_sign_ins() {
+    for group in LOGINS.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+        stop_login(*group);
+    }
+}
+
+fn is_installed(program: &str) -> bool {
+    if program.contains('/') {
+        return Path::new(program).is_file();
+    }
+    let path = login_path().map(Into::into).or_else(|| std::env::var_os("PATH"));
+    path.is_some_and(|path| std::env::split_paths(&path).any(|folder| folder.join(program).is_file()))
+}
+
+fn explain(kind: AcpKind, model: Option<&AcpModel>, error: Error) -> AcpError {
+    // В тексте ошибки бывает вывод агента: в журнал он не идёт.
+    let data = error.data.as_ref().map(Value::to_string).unwrap_or_default();
+    if data.contains(NOT_ASKING) {
+        AcpError::NotAsking(kind.name())
+    } else if data.contains(REFUSED) {
+        AcpError::Refused(kind.name())
+    } else if data.contains(BAD_CONFIG) {
+        AcpError::Config
+    } else if let Some(model) = model.filter(|_| data.contains(NO_MODEL)) {
+        AcpError::NoModel(kind.name(), model.name.clone())
+    } else if error.code == ErrorCode::AuthRequired {
+        AcpError::SignIn(kind.name())
+    } else if data.contains("os error 2)") || data.contains("program not found") {
+        AcpError::NoProgram(kind.program())
+    } else {
+        AcpError::Stopped(kind.name())
+    }
 }
 
 async fn session(
     kind: AcpKind,
     folder: &Path,
+    model: Option<&AcpModel>,
     tools: &[Value],
-    prompt: Vec<Value>,
+    prompt: Option<Vec<Value>>,
     events: events::UnboundedSender<Event>,
-) -> Result<(), Error> {
+) -> Result<(Option<String>, Vec<AcpModel>), Error> {
     let process = AcpAgent::new(program_config(kind, folder).await?);
     let internal = |error: io::Error| Error::internal_error().data(error.to_string());
     let server = ToolServer::start(tools, events.clone()).await.map_err(internal)?;
@@ -131,6 +300,7 @@ async fn session(
         EnvVariable::new(TOKEN_VARIABLE, server.token.clone()),
     ]);
     let folder = folder.to_owned();
+    let started = events.clone();
     Client
         .v1()
         .on_receive_notification(
@@ -156,11 +326,26 @@ async fn session(
             let initialized =
                 connection.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
             let takes_images = initialized.agent_capabilities.prompt_capabilities.image;
+            let _ = started.send(Event::Started);
+            let mut account = None;
+            if prompt.is_none() {
+                // Не все отвечают на этот вопрос: тогда про вход скажет сама сессия.
+                if let Ok(status) = connection.send_request(AuthStatusRequest::new()).block_task().await {
+                    if status.state == AuthState::Unauthenticated {
+                        return Err(Error::auth_required());
+                    }
+                    account = status.accounts.first().and_then(account_name);
+                }
+            }
             let request = NewSessionRequest::new(folder)
                 .mcp_servers(vec![McpServer::Stdio(bridge)])
                 .meta(session_options(kind));
             let session = connection.send_request(request).block_task().await?;
             let options = session.config_options.as_deref().unwrap_or_default();
+            let offered = model_option(options);
+            let Some(prompt) = prompt else {
+                return Ok((account, offered.map(|(_, models)| models).unwrap_or_default()));
+            };
             let not_asking = || Error::internal_error().data(NOT_ASKING);
             match kind {
                 // Claude Code может начать в режиме из настроек человека, где он решает сам.
@@ -185,11 +370,23 @@ async fn session(
                     }
                 }
             }
+            if let Some(model) = model {
+                let (id, _) = offered
+                    .filter(|(_, models)| models.iter().any(|offered| offered.id == model.id))
+                    .ok_or_else(|| Error::internal_error().data(NO_MODEL))?;
+                let value = SessionConfigValueId::new(model.id.clone());
+                let ask = SetSessionConfigOptionRequest::new(session.session_id.clone(), id, value);
+                // Claude Code отказывает и в модели из своего списка.
+                connection.send_request(ask).block_task().await.map_err(|error| {
+                    let is_signed_out = error.code == ErrorCode::AuthRequired;
+                    if is_signed_out { error } else { Error::internal_error().data(NO_MODEL) }
+                })?;
+            }
             let blocks = prompt.iter().filter_map(|part| block(part, takes_images)).collect::<Vec<_>>();
             let request = PromptRequest::new(session.session_id, blocks);
             let response = connection.send_request(request).block_task().await?;
             match response.stop_reason {
-                StopReason::EndTurn => Ok(()),
+                StopReason::EndTurn => Ok((None, Vec::new())),
                 StopReason::Cancelled => Err(Error::internal_error().data(REFUSED)),
                 _ => Err(Error::internal_error()),
             }
@@ -205,7 +402,7 @@ fn refusal(request: RequestPermissionRequest) -> RequestPermissionOutcome {
     })
 }
 
-fn mode_id(options: &[SessionConfigOption]) -> Option<agent_client_protocol::v1::schema::SessionConfigId> {
+fn mode_id(options: &[SessionConfigOption]) -> Option<SessionConfigId> {
     options
         .iter()
         .find(|option| option.category == Some(SessionConfigOptionCategory::Mode))
@@ -216,6 +413,42 @@ fn mode_option(options: &[SessionConfigOption]) -> Option<(SessionConfigSelectOp
     let option = options.iter().find(|option| option.category == Some(SessionConfigOptionCategory::Mode))?;
     let SessionConfigKind::Select(select) = &option.kind else { return None };
     Some((select.options.clone(), select.current_value.0.to_string()))
+}
+
+// Почта, а у ключа без почты — его название.
+fn account_name(account: &AuthAccount) -> Option<String> {
+    let name = account.email.as_deref().unwrap_or(&account.label);
+    let name: String = name.chars().filter(|c| is_printable(*c)).take(MAX_NAME).collect();
+    (!name.is_empty()).then_some(name)
+}
+
+// Список приходит от чужой программы: длину и число ограничиваем. «default» — это «как решит агент».
+fn model_option(options: &[SessionConfigOption]) -> Option<(SessionConfigId, Vec<AcpModel>)> {
+    let option = options.iter().find(|option| option.category == Some(SessionConfigOptionCategory::Model))?;
+    let SessionConfigKind::Select(select) = &option.kind else { return None };
+    let listed: Vec<&SessionConfigSelectOption> = match &select.options {
+        SessionConfigSelectOptions::Ungrouped(options) => options.iter().collect(),
+        SessionConfigSelectOptions::Grouped(groups) => {
+            groups.iter().flat_map(|group| &group.options).collect()
+        }
+        _ => Vec::new(),
+    };
+    let models = listed
+        .into_iter()
+        .map(|option| {
+            let name = option.name.chars().filter(|c| is_printable(*c)).take(MAX_NAME).collect();
+            AcpModel { id: option.value.0.to_string(), name }
+        })
+        .filter(|model| model.id != "default" && model.id.len() <= MAX_ID && !model.name.is_empty())
+        .take(MAX_MODELS)
+        .collect();
+    Some((option.id.clone(), models))
+}
+
+// Знаки направления текста переворачивают название на глазах.
+fn is_printable(c: char) -> bool {
+    !c.is_control()
+        && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Часть сообщения в виде OpenAI, как её собирает приложение.

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Свой агент для стенда вместо Claude Code и Codex: ACP по stdio, инструменты приложения по MCP.
 Слова сообщения выбирают ответ: «нарисуй» — заказ картинки, «собери» — версия, «сам» — просит разрешение
-на свой инструмент, «долго» — молчит минуту, «не вошёл» — отказ входа."""
+на свой инструмент, «долго» — молчит минуту, «не вошёл» — отказ входа.
+Пока есть файл /tmp/stand-agent-logged-out, вход не выполнен; «Войти» его убирает."""
 import json, os, subprocess, sys, time
 
 # Так приложение спрашивает Codex о чужих MCP-серверах перед запуском.
@@ -9,7 +10,30 @@ if "mcp" in sys.argv[1:]:
     print("[]")
     sys.exit()
 
+LOGGED_OUT = "/tmp/stand-agent-logged-out"
+# Пока есть этот файл, программа стартует 30 секунд, как при первом скачивании.
+SLOW = "/tmp/stand-agent-slow"
+
+
+def log_in():
+    time.sleep(3)
+    if os.path.exists(LOGGED_OUT):
+        os.remove(LOGGED_OUT)
+
+
+if "--cli" in sys.argv[1:]:
+    log_in()
+    sys.exit()
+
 bridge = None
+model = "default"
+MODELS = [("default", "Default (recommended)"), ("opus", "Opus 5.6"), ("sonnet", "Sonnet 5.6"),
+          ("haiku", "Haiku 5.5")]
+
+
+def config():
+    return [{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": model,
+             "options": [{"value": value, "name": name} for value, name in MODELS]}]
 
 
 def send(out, message):
@@ -81,19 +105,35 @@ def answer(session, said):
         say(session, f"На разрешение ответили: {outcome.get('optionId', outcome['outcome'])}.")
     else:
         count = len(bridge.ask("tools/list", {})["tools"])
-        say(session, f"Отвечает свой агент, инструментов: {count}.")
+        say(session, f"Отвечает свой агент, модель: {model}, инструментов: {count}.")
 
 
 while True:
     message = read(sys.stdin)
     method, params, id = message.get("method"), message.get("params", {}), message.get("id")
     if method == "initialize":
+        if os.path.exists(SLOW):
+            time.sleep(30)
         send(sys.stdout, {"id": id, "result": {"protocolVersion": 1, "agentCapabilities": {
             "promptCapabilities": {"image": True}}, "authMethods": []}})
+    elif method == "auth/status":
+        state = {"state": "unauthenticated"} if os.path.exists(LOGGED_OUT) else {
+            "state": "authenticated", "accounts": [{"label": "Max", "email": "stand@example.com"}]}
+        send(sys.stdout, {"id": id, "result": state})
+    elif method == "authenticate":
+        log_in()
+        send(sys.stdout, {"id": id, "result": {}})
     elif method == "session/new":
+        if os.path.exists(LOGGED_OUT):
+            send(sys.stdout, {"id": id, "error": {"code": -32000, "message": "Authentication required"}})
+            continue
+        model = "default"
         bridge = Tools(params["mcpServers"][0])
-        send(sys.stdout, {"id": id, "result": {"sessionId": "stand", "modes": {
+        send(sys.stdout, {"id": id, "result": {"sessionId": "stand", "configOptions": config(), "modes": {
             "currentModeId": "read-only", "availableModes": [{"id": "read-only", "name": "Read only"}]}}})
+    elif method == "session/set_config_option":
+        model = params["value"]
+        send(sys.stdout, {"id": id, "result": {"configOptions": config()}})
     elif method == "session/set_mode":
         send(sys.stdout, {"id": id, "result": {}})
     elif method == "session/prompt":
