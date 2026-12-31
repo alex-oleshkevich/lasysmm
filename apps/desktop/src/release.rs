@@ -459,6 +459,10 @@ impl Workspace {
                 client.account = Some(account);
             }
         });
+        // Карточка вырастет на строку, а кнопки в ней должны остаться на виду.
+        if self.scroll.max_offset().y + self.scroll.offset().y < px(8.0) {
+            self.scroll.scroll_to_bottom();
+        }
         for chat in self.chats.iter().filter(|chat| chat.client_id == client && needs_account(chat)) {
             let _ = hub.store.edit_chat(chat.id, |chat| chat.release_error = None);
         }
@@ -833,13 +837,17 @@ impl Workspace {
                 } else {
                     "Поставить в расписание"
                 };
-                let now = (status == Status::Draft && chat.kit.is_none()).then(|| {
+                let is_new = status == Status::Draft && chat.kit.is_none();
+                // В узкой карточке кнопки встают друг под другом и тянутся на всю ширину.
+                let now = is_new.then(|| {
                     ui::outlined("publish-now", "Опубликовать сейчас", cx)
+                        .flex_grow()
                         .on_click(cx.listener(|view, _, _, cx| view.publish_now(cx)))
                 });
                 row.child(
-                    div().flex().flex_wrap().justify_end().gap(px(8.0)).children(now).child(
+                    div().flex_grow().flex().flex_wrap().justify_end().gap(px(8.0)).children(now).child(
                         ui::primary("approve", label, cx)
+                            .when(is_new, |button| button.flex_grow())
                             .on_click(cx.listener(|view, _, _, cx| view.approve(cx))),
                     ),
                 )
