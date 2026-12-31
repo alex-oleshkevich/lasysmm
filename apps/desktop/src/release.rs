@@ -837,7 +837,7 @@ impl Workspace {
                 } else {
                     "Поставить в расписание"
                 };
-                let is_new = status == Status::Draft && chat.kit.is_none();
+                let is_new = status == Status::Draft && chat.kit.is_none() && chat.release_error.is_none();
                 // В узкой карточке кнопки встают друг под другом и тянутся на всю ширину.
                 let now = is_new.then(|| {
                     ui::outlined("publish-now", "Опубликовать сейчас", cx)
