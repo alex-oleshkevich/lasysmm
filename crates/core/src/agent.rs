@@ -95,6 +95,15 @@ pub fn open_folder(store: &Store, folder: &Path) -> Result<(i64, bool)> {
     Ok((id, is_new))
 }
 
+/// Что агент сейчас делает с самим постом.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Touch {
+    /// Переделывает эти снимки. Пусто — рисует новый.
+    Photo(Vec<PathBuf>),
+    /// Собирает такую версию.
+    Build(Box<Scene>),
+}
+
 /// Ход работы, который видит человек.
 #[derive(Clone, Debug)]
 pub struct Live {
@@ -103,6 +112,11 @@ pub struct Live {
     pub lines: Vec<Line>,
     pub now: String,
     pub since: Instant,
+    pub on: Vec<Touch>,
+    /// Сколько ролика уже собрано, по словам ffmpeg.
+    pub percent: Option<u8>,
+    /// Раздел «О клиенте», который агент только что поменял.
+    pub wrote: Option<(String, Instant)>,
 }
 
 struct Running {
@@ -213,8 +227,15 @@ impl Agents {
             }
             let mut runs = self.runs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             *runs += 1;
-            let live =
-                Live { run: *runs, lines: Vec::new(), now: "Думаю".into(), since: Instant::now() };
+            let live = Live {
+                run: *runs,
+                lines: Vec::new(),
+                now: "Думаю".into(),
+                since: Instant::now(),
+                on: Vec::new(),
+                percent: None,
+                wrote: None,
+            };
             running.insert(chat_id, Running { live, updated: Vec::new(), abort: None, run: *runs });
             *runs
         };
@@ -755,6 +776,18 @@ impl Work {
         });
     }
 
+    /// Пока идёт `work`, окно показывает его на самом посте.
+    async fn touching<T>(&self, touch: Touch, work: impl Future<Output = T>) -> T {
+        self.edit_live(|live| live.on.push(touch.clone()));
+        let done = work.await;
+        self.edit_live(|live| {
+            if let Some(at) = live.on.iter().position(|other| *other == touch) {
+                live.on.remove(at);
+            }
+        });
+        done
+    }
+
     /// Сделанное остаётся в чате строкой: следующее действие её не затирает.
     fn did(&self, (doing, done): (String, String), result: &Result<Done, Failed>) {
         let line = match result {
@@ -1166,7 +1199,7 @@ impl Work {
         loop {
             match llm.chat(messages, tools, |_| {}).await {
                 Err(LlmError::Offline) => {
-                    self.now("Нет связи, жду");
+                    self.now(texts::OFFLINE);
                     sleep(Duration::from_secs(10)).await;
                 }
                 answer => {
@@ -1847,6 +1880,9 @@ impl Work {
                 }
             })?;
         }
+        if matches!(saved, Ok(true)) {
+            self.edit_live(|live| live.wrote = Some((section.into(), Instant::now())));
+        }
         saved
     }
 
@@ -1883,9 +1919,9 @@ impl Work {
         bail!("перепиши подпись живее: {}", found.join("; "))
     }
 
-    async fn render(&self, scene: Scene, dir: std::path::PathBuf) -> Result<Scene> {
+    async fn render(&self, scene: Scene, dir: PathBuf, told: &(dyn Fn(u8) + Send + Sync)) -> Result<Scene> {
         let client_id = self.store.chat(self.chat_id)?.client_id;
-        hand::build(self.store.clone(), client_id, scene, dir).await
+        hand::build(self.store.clone(), client_id, scene, dir, told).await
     }
 
     async fn listen(&self, asked: Listen) -> Result<Done, Failed> {
@@ -2032,7 +2068,7 @@ impl Work {
         for (i, idea) in asked.ideas.into_iter().take(3).enumerate() {
             let dir = format!("ideas-{set}-{}", i + 1);
             let scene = self
-                .render(idea.scene, self.store.chat_dir(self.chat_id).join(&dir))
+                .render(idea.scene, self.store.chat_dir(self.chat_id).join(&dir), &|_| {})
                 .await
                 .with_context(|| format!("заход «{}»", idea.title))?;
             ideas.push(Idea { title: idea.title, scene, caption: idea.caption, comment: idea.comment, dir });
@@ -2044,9 +2080,16 @@ impl Work {
 
     async fn build(&self, asked: AskedBuild) -> Result<Done, Failed> {
         self.check_text(&asked.caption, &asked.comment)?;
+        let touch = Touch::Build(Box::new(asked.scene.clone()));
+        self.touching(touch, self.add_build(asked)).await
+    }
+
+    async fn add_build(&self, asked: AskedBuild) -> Result<Done, Failed> {
         let parent = self.store.chat(self.chat_id)?.version;
         let build = self.store.new_build(self.chat_id);
-        let scene = self.render(asked.scene, build.clone()).await?;
+        self.edit_live(|live| live.percent = None);
+        let told = |percent| self.edit_live(|live| live.percent = live.percent.max(Some(percent)));
+        let scene = self.render(asked.scene, build.clone(), &told).await?;
         let version = Version { parent, note: asked.note.clone(), scene, ..Version::default() };
         // Метки, поставленные во время сборки, относятся к кадрам прежней версии.
         self.store.edit_chat(self.chat_id, Chat::park_marks)?;
@@ -2091,6 +2134,10 @@ impl Work {
         let client_id = self.store.chat(self.chat_id)?.client_id;
         let paths: Result<Vec<_>> =
             asked.references.iter().take(4).map(|name| self.store.file(client_id, name)).collect();
+        let redrawn = match &paths {
+            Ok(paths) if asked.kind == ImageKind::Edit => paths.clone(),
+            _ => Vec::new(),
+        };
         let references = spawn_blocking(move || {
             paths?.iter().map(|path| render::small_jpeg(path, 1536)).collect::<Result<Vec<_>>>()
         })
@@ -2122,7 +2169,8 @@ impl Work {
             if asked.kind == ImageKind::Edit { texts::EDIT_QUESTION } else { texts::IMAGE_QUESTION };
         let ask = order_of(call, &llm, question, &references);
         let llm = self.for_order(&llm, &ask);
-        let Some(drawn) = self.paid(&ask, llm.image(&asked.prompt, &references, aspect)).await? else {
+        let drawing = self.touching(Touch::Photo(redrawn), llm.image(&asked.prompt, &references, aspect));
+        let Some(drawn) = self.paid(&ask, drawing).await? else {
             return Ok(Done::Ask(ask));
         };
         let drawn = drawn.map_err(refused)?;

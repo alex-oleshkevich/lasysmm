@@ -18,6 +18,7 @@ use crate::hub::hub;
 use crate::release::Download;
 use crate::theme::colors;
 use crate::timeline::PANEL;
+use crate::trace::Spot;
 use crate::ui;
 
 pub const FIELD: f32 = 250.0;
@@ -51,6 +52,7 @@ impl Workspace {
         }
         let is_carousel = scene.format == Format::Carousel;
         self.hand_tidy(window, cx);
+        self.look_at_agent(cx);
 
         // Лента карусели стоит между кнопками, а если не помещается — над ними.
         let is_replacing = self.chat().is_some_and(|chat| {
@@ -126,6 +128,7 @@ impl Workspace {
             .children(self.cut_bar(bottom, cx))
             .children(self.photo_picker(cx))
             .children(self.slide_menu(cx))
+            .child(self.agent_layer())
             .into_any_element()
     }
 
@@ -327,6 +330,7 @@ impl Workspace {
                                 .truncate()
                                 .cursor_pointer()
                                 .child(ui::text(words))
+                                .child(self.trace.measure(Spot::Caption))
                                 .block_mouse_except_scroll()
                                 .on_click(cx.listener(|view, _, window, cx| view.open_caption(window, cx))),
                         ),
@@ -378,6 +382,7 @@ impl Workspace {
                 .border_color(if i == self.slide { c.ink } else { gpui::transparent_black() })
                 .cursor_pointer()
                 .child(ui::photo(picture.clone()).w(px(72.0)).h(px(90.0)).rounded(px(4.0)))
+                .child(self.trace.measure(Spot::Slide(i)))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.save_field(cx);
                     view.finish_writing(cx);
@@ -509,7 +514,7 @@ impl Workspace {
     }
 
     /// Метка с кадра видна только там, где её поставили.
-    fn is_here(&self, mark: &Mark, cx: &Context<Self>) -> bool {
+    pub fn is_here(&self, mark: &Mark, cx: &Context<Self>) -> bool {
         let is_now = self.player.as_ref().is_none_or(|player| {
             let player = player.read(cx);
             !player.is_playing() && mark.at_ms.is_some_and(|at| at.abs_diff(player.position_ms()) < 400)
@@ -597,6 +602,11 @@ impl Workspace {
                 )
             })
             .collect::<Vec<_>>();
+        let sent = self.trace.pins().iter().filter(|pin| self.is_here(&pin.mark, cx)).filter_map(|pin| {
+            let (left, top) = pin_place(&pin.mark, width, height)?;
+            Some(ui::sent_pin(pin.n, pin.is_done).absolute().left(px(left)).top(px(top)).opacity(pin.alpha))
+        });
+        let sent = sent.collect::<Vec<_>>();
         let field = self.field.as_ref().and_then(|field| {
             let (left, top) = pin_place(&field.mark, width, height)?;
             let edge = (room_w - width) / 2.0;
@@ -647,8 +657,10 @@ impl Workspace {
                 }),
             )
             .on_scroll(cx.listener(|view, event, window, cx| view.crop_wheel(event, window, cx)))
+            .children(self.shimmer(width, height, cx))
             .children(boxes)
             .children(over)
+            .children(sent)
             .children(pins)
             .children(field)
     }
@@ -865,7 +877,9 @@ impl Workspace {
         div()
             .id("caption")
             .cursor_pointer()
+            .relative()
             .child(caption(name, text, room.saturating_sub(name.chars().count() + 17).max(16), cx))
+            .child(self.trace.measure(Spot::Caption))
             .on_click(cx.listener(|view, _, window, cx| view.open_caption(window, cx)))
     }
 }

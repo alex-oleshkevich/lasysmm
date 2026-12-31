@@ -26,6 +26,15 @@ pub fn section(text: &str, name: &str) -> Option<String> {
     Some(body.join("\n").trim().to_owned())
 }
 
+/// Документ в три части: до раздела, сам раздел с заголовком и после него.
+pub fn around(text: &str, name: &str) -> Option<(String, String, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.iter().position(|line| heading(line).is_some_and(|h| is_same(h, name)))?;
+    let rest = &lines[start + 1..];
+    let end = start + 1 + rest.iter().position(|line| heading(line).is_some()).unwrap_or(rest.len());
+    Some((lines[..start].join("\n"), lines[start..end].join("\n"), lines[end..].join("\n")))
+}
+
 /// Из пустого раздела возвращать нечего.
 pub fn is_empty(body: &str) -> bool {
     let body = body.trim().trim_end_matches('.');

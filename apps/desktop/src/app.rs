@@ -39,6 +39,7 @@ use crate::schedule::Schedule;
 use crate::settings::{SettingsView, Use, Welcomed};
 use crate::theme::{self, colors};
 use crate::timeline::{Pull, Track};
+use crate::trace::Trace;
 use crate::ui;
 use crate::voice::{Target, Trouble, Voice};
 
@@ -154,6 +155,8 @@ pub struct Workspace {
     /// Открытый кадр карусели.
     pub slide: usize,
     pub hand: Hand,
+    /// Работа агента, как она видна на посте.
+    pub trace: Trace,
     pub notice: Option<String>,
     /// Почему окно не закрылось: видно на любом экране, в отличие от notice.
     pub close_warning: Option<String>,
@@ -365,6 +368,7 @@ impl Workspace {
             pull: None,
             slide: 0,
             hand: Hand::default(),
+            trace: Trace::default(),
             notice: None,
             close_warning: None,
             voice: None,
@@ -433,6 +437,7 @@ impl Workspace {
         let wanted = self.client.as_ref().map(|client| client.id).or(hub.settings.last_client);
         self.client =
             self.clients.iter().find(|client| Some(client.id) == wanted).or(self.clients.first()).cloned();
+        let known = self.versions.iter().map(|version| version.n).max().unwrap_or(0);
         self.versions = match self.place {
             Place::Chat(id) => hub.store.versions(id).unwrap_or_default(),
             _ => Vec::new(),
@@ -442,6 +447,7 @@ impl Workspace {
         if self.place == Place::Library {
             self.refresh_library(cx);
         }
+        self.follow_agent(&before, known, cx);
         self.refresh_stage(window, cx);
         self.refresh_release(window, cx);
         let (messages, lines) = self.lines(cx);
@@ -652,6 +658,7 @@ impl Workspace {
         self.copied = None;
         self.is_caption_open = false;
         self.hand.let_go();
+        self.trace = Trace::default();
         self.place = place;
         self.tab = Tab::Work;
         self.menu = None;

@@ -35,6 +35,10 @@ pub fn mark_line() -> Hsla {
     rgb(0xa88d00).into()
 }
 
+pub fn mark_edge() -> Hsla {
+    rgb(0xe3c100).into()
+}
+
 pub fn mark_ink() -> Hsla {
     rgb(0x1c1e20).into()
 }

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::task::spawn_blocking;
 
@@ -33,14 +34,14 @@ pub async fn build(
     scene: Scene,
     dir: PathBuf,
     file: impl Fn(&str) -> Result<PathBuf> + Send + 'static,
-    // Руками кусок ставят ровно, и такт его не подвигает.
-    is_by_hand: bool,
+    // Кому говорить процент. Без него это правка руками: кусок ставят ровно, и такт его не подвигает.
+    told: Option<&(dyn Fn(u8) + Send + Sync)>,
 ) -> Result<Scene> {
     let part = Part(dir.with_extension("part"));
     let _ = fs::remove_dir_all(&part.0);
     fs::create_dir_all(&part.0)?;
 
-    let place = part.0.clone();
+    let (place, is_by_hand) = (part.0.clone(), told.is_none());
     let (scene, command) = spawn_blocking(move || {
         let sources = scene.clips.iter().map(|clip| open(&file(&clip.file)?)).collect::<Result<Vec<_>>>()?;
         let music = scene.music.as_ref().map(|music| file(&music.file)).transpose()?;
@@ -49,10 +50,16 @@ pub async fn build(
         anyhow::Ok((scene, command))
     })
     .await??;
-    ffmpeg(command).await?;
+    let total = scene.duration_ms().max(1);
+    let done = |ms: u64| {
+        if let Some(told) = told {
+            told((ms * 100 / total).min(99) as u8);
+        }
+    };
+    ffmpeg(command, done).await?;
 
     let (video, place) = (part.0.join("video.mp4"), part.0.clone());
-    ffmpeg(thumbs(&video, &place)).await?;
+    ffmpeg(thumbs(&video, &place), |_| {}).await?;
     let has_music = scene.music.is_some();
     spawn_blocking(move || {
         render::jpeg(&media::still(&video, 0, WIDTH)?.into_rgb8(), 90)
@@ -176,7 +183,7 @@ fn to_beat(scene: &mut Scene, beat: f64, limits: &[u64]) {
 
 fn prepare(scene: &Scene, sources: &[Source], music: Option<&Path>, dir: &Path) -> Result<Command> {
     let mut command = Command::new(tool("ffmpeg"));
-    command.args(["-v", "error", "-nostdin", "-y"]);
+    command.args(["-v", "error", "-nostdin", "-y", "-progress", "pipe:1"]);
     let mut graph = String::new();
     let mut joined = String::new();
     let mut end_ms = 0;
@@ -347,14 +354,26 @@ fn thumbs(video: &Path, dir: &Path) -> Command {
     command
 }
 
-/// «Остановить» роняет задачу вместе с процессом ffmpeg.
-async fn ffmpeg(mut command: Command) -> Result<()> {
-    let output = command
+/// «Остановить» роняет задачу вместе с процессом ffmpeg. `done` слышит, до какого места ролик готов.
+async fn ffmpeg(mut command: Command, done: impl Fn(u64)) -> Result<()> {
+    let mut child = command
         .kill_on_drop(true)
         .stdin(Stdio::null())
-        .output()
-        .await
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("Не нашёл ffmpeg: без него ролик не собрать")?;
+    let said = child.stdout.take().context("ffmpeg запустился без вывода")?;
+    let listen = async {
+        let mut lines = BufReader::new(said).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(us) = line.strip_prefix("out_time_us=").and_then(|us| us.parse::<u64>().ok()) {
+                done(us / 1000);
+            }
+        }
+    };
+    let (output, ()) = tokio::join!(child.wait_with_output(), listen);
+    let output = output?;
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr);
         tracing::warn!(%said, "ffmpeg");

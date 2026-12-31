@@ -10,7 +10,7 @@ use lasysmm_core::model::Message;
 use crate::app::{Menu, Place, Workspace};
 use crate::hub::hub;
 use crate::theme::colors;
-use crate::ui;
+use crate::{trace, ui};
 
 /// Открытая правка документа. `base` — что было в файле, когда её начали.
 pub struct AboutEdit {
@@ -189,14 +189,30 @@ impl Workspace {
                     .text_size(px(15.0))
                     .line_height(px(25.0)),
             ),
-            None => column.child(
-                ui::markdown(("about", id as u64), store.about(id))
-                    .image_source(move |uri| match store.file(id, uri) {
-                        Ok(path) => ui::file(path),
-                        Err(_) => ImageSource::from(std::path::PathBuf::new()),
-                    })
-                    .style(style()),
-            ),
+            None => {
+                let text = store.about(id);
+                let part = |name: &'static str, text: String| {
+                    let store = store.clone();
+                    ui::markdown((name, id as u64), text)
+                        .image_source(move |uri| match store.file(id, uri) {
+                            Ok(path) => ui::file(path),
+                            Err(_) => ImageSource::from(std::path::PathBuf::new()),
+                        })
+                        .style(style())
+                };
+                let fresh = self.trace.wrote.as_ref().filter(|(_, at)| trace::is_fresh(*at));
+                let split = fresh.and_then(|(name, at)| Some((name, *at, about::around(&text, name)?)));
+                match split {
+                    Some((name, at, (before, body, after))) => column
+                        .flex()
+                        .flex_col()
+                        .gap(rems(0.6))
+                        .child(part("about-before", before))
+                        .child(trace::written(name, at, part("about-fresh", body), cx))
+                        .child(part("about-after", after)),
+                    None => column.child(part("about", text)),
+                }
+            }
         };
         let page = div()
             .id("about")

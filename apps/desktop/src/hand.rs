@@ -155,6 +155,15 @@ impl Hand {
         !self.working.is_empty()
     }
 
+    pub fn is_held(&self) -> bool {
+        self.picked.is_some()
+            || self.writing.is_some()
+            || self.crop.is_some()
+            || self.drag.is_some()
+            || self.picker.is_some()
+            || self.reel.is_dragging()
+    }
+
     pub fn let_go(&mut self) {
         self.picked = None;
         self.writing = None;

@@ -13,6 +13,7 @@ use crate::chat::clock;
 use crate::editor::FIELD;
 use crate::hand::Part;
 use crate::theme::{self, colors};
+use crate::trace::{Spot, between};
 use crate::ui;
 
 pub const PANEL: f32 = 188.0;
@@ -23,7 +24,7 @@ const GAP: f32 = 3.0;
 const SNAP: f32 = 7.0;
 
 /// Верх и высота каждой дорожки внутри панели.
-const ROWS: [(&str, &str, f32, f32); 3] =
+pub const ROWS: [(&str, &str, f32, f32); 3] =
     [("video", "Видео", 35.0, 52.0), ("subtitles", "Субтитры", 94.0, 32.0), ("music", "Музыка", 133.0, 36.0)];
 
 /// Открытый ролик: что в нём и где лежат кадры для ленты.
@@ -136,7 +137,7 @@ impl Workspace {
                 .overflow_hidden()
         };
         let mut start = 0;
-        let clips = scene
+        let mut clips = scene
             .clips
             .iter()
             .enumerate()
@@ -152,16 +153,41 @@ impl Workspace {
                     let picture = picture.map(|(ms, from, to)| ui::photo(track.thumb(ms, from, to)));
                     div().flex_none().w(px(THUMB)).h_full().children(picture.map(|p| p.size_full()))
                 });
-                row(0, x(from), room)
+                // Кусок, который переставил агент, приподнят и едет поверх остальных.
+                let drift = self.trace.drift(n, cx);
+                let (left, room, lift) = match drift {
+                    Some((k, old, is_moved)) => {
+                        let old = (old.0 * width, (old.1 - old.0) * width - GAP);
+                        let (left, room) = between(old, (x(from), room), k);
+                        (left, room, if is_moved { 8.0 * (k * std::f32::consts::PI).sin() } else { 0.0 })
+                    }
+                    None => (x(from), room, 0.0),
+                };
+                let is_over = drift.is_some_and(|(_, _, is_moved)| is_moved);
+                let piece = row(0, left, room)
+                    .top(px(ROWS[0].2 - lift))
                     .flex()
                     .bg(c.track)
                     .cursor_pointer()
                     .children(pictures)
-                    .when(picked == Some(Part::Clip(n)), |row| row.child(handles(c.ink)))
+                    .child(self.trace.measure(Spot::Clip(n)))
+                    .when(picked == Some(Part::Clip(n)), |row| row.child(handles(c.ink)));
+                (is_over, piece)
             })
             .collect::<Vec<_>>();
+        clips.sort_by_key(|(is_over, _)| *is_over);
+        let clips = clips.into_iter().map(|(_, piece)| piece);
         let subtitles = scene.subtitles.iter().enumerate().map(|(n, line)| {
-            row(1, x(line.from_ms), x(line.to_ms) - x(line.from_ms) - GAP)
+            let new = (x(line.from_ms), x(line.to_ms) - x(line.from_ms) - GAP);
+            let ((left, room), alpha) = match self.trace.drift_line(&line.text, cx) {
+                Some((k, Some(old))) => {
+                    (between((old.0 * width, (old.1 - old.0) * width - GAP), new, k), 1.0)
+                }
+                Some((k, None)) => (new, k),
+                None => (new, 1.0),
+            };
+            row(1, left, room)
+                .opacity(alpha)
                 .border_1()
                 .border_color(c.border)
                 .bg(c.paper)
@@ -171,6 +197,7 @@ impl Workspace {
                 .text_size(px(12.0))
                 .child(div().min_w_0().truncate().child(line.text.replace('\n', " ")))
                 .cursor_pointer()
+                .child(self.trace.measure(Spot::Line(n)))
                 .when(picked == Some(Part::Line(n)), |row| row.child(handles(c.ink)))
         });
         let has_music = scene.music.is_some();
@@ -198,6 +225,28 @@ impl Workspace {
                 if is_open { None } else { self.range(mark, i, x, cx) }
             })
             .collect::<Vec<_>>();
+        let sent = self.trace.pins().iter().filter_map(|pin| {
+            let (from, to) = self.span_on_tracks(pin.mark.at_ms?, pin.mark.to_ms?)?;
+            let (_, _, top, height) = row_of(&pin.mark);
+            Some(
+                div()
+                    .absolute()
+                    .top(px(top - 1.0))
+                    .left(px(x(from)))
+                    .w(px((x(to) - x(from) - GAP).max(6.0)))
+                    .h(px(height + 2.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(theme::mark_edge())
+                    .bg(gpui::white().opacity(0.45))
+                    .opacity(pin.alpha)
+                    .flex()
+                    .items_center()
+                    .pl(px(4.0))
+                    .child(ui::sent_pin(pin.n, pin.is_done)),
+            )
+        });
+        let sent = sent.collect::<Vec<_>>();
         let open = self.field.as_ref().and_then(|field| {
             let n = field.index.unwrap_or(self.draft().marks.len());
             let range = self.range(&field.mark, n, x, cx)?;
@@ -271,6 +320,7 @@ impl Workspace {
                         .children(clips)
                         .children(subtitles)
                         .child(music)
+                        .children(sent)
                         .children(ranges)
                         .children(pulled)
                         .children(open)
