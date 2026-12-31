@@ -65,6 +65,8 @@ struct Ring {
     to: Option<At>,
     /// Сколько пройдено от прежнего места к новому.
     grow: f32,
+    /// Место само едет по дорожке, и рамка держится за него.
+    is_riding: bool,
     alpha: f32,
 }
 
@@ -299,7 +301,7 @@ fn walk(shown: &[Shown], ms: f32, step: f32, is_still: bool, key: usize, view: &
         } else {
             (0.0, 0.0)
         };
-        view.rings.push(Ring { from: *from, to: *to, grow, alpha });
+        view.rings.push(Ring { from: *from, to: *to, grow, is_riding: false, alpha });
     }
     if !is_over {
         view.is_moving = true;
@@ -526,7 +528,13 @@ impl Workspace {
             view.is_shimmering = matches!(at, Some(At::Frame));
             view.pointer = match at {
                 Some(at) => {
-                    view.rings.push(Ring { from: None, to: Some(at), grow: 1.0, alpha: 1.0 });
+                    view.rings.push(Ring {
+                        from: None,
+                        to: Some(at),
+                        grow: 1.0,
+                        is_riding: false,
+                        alpha: 1.0,
+                    });
                     let aim = Aim::Ring(view.rings.len() - 1);
                     point(100, aim, format!("Перерисовывает фото · {seconds} с"), Tone::Usual)
                 }
@@ -536,7 +544,9 @@ impl Workspace {
             let plan = self.trace.plan.as_ref().filter(|plan| Some(plan.from) == chat.version);
             let is_shown = plan.is_none_or(|plan| {
                 let shown = self.shown(&plan.changes, &plan.old, &plan.scene);
-                walk(&shown, passed(plan.since), MOVE, is_still, 200, &mut view)
+                let is_over = walk(&shown, passed(plan.since), MOVE, is_still, 200, &mut view);
+                view.rings.iter_mut().for_each(|ring| ring.is_riding = true);
+                is_over
             });
             if is_shown {
                 view.is_shimmering = true;
@@ -753,7 +763,7 @@ fn paint_ring(
     }
     let (at, alpha) = match (from, to) {
         (Some(from), Some(to)) => {
-            let k = ring.grow;
+            let k = if ring.is_riding { 1.0 } else { ring.grow };
             let mixed = |a: Pixels, b: Pixels| a + (b - a) * k;
             let origin = point(mixed(from.origin.x, to.origin.x), mixed(from.origin.y, to.origin.y));
             let side = size(mixed(from.size.width, to.size.width), mixed(from.size.height, to.size.height));
