@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use futures::channel::oneshot;
 use gpui::{
     AnimationExt, AnyElement, App, Axis, Bounds, Context, Div, DragMoveEvent, Entity, ExternalPaths,
     FocusHandle, FontWeight, Hsla, MouseButton, Pixels, ScrollHandle, SpringAnimation, SpringConfig,
@@ -21,6 +22,8 @@ use lasysmm_core::model::{Asked, Chat, ChatKind, Client, Draft, Mark, Message, V
 use lasysmm_core::spend::{self, Entry, Kind};
 use lasysmm_core::store::Store;
 use lasysmm_core::{media, render, search};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
 
 use crate::about::AboutEdit;
 use crate::client_settings::Instructions;
@@ -255,6 +258,30 @@ impl Workspace {
                 }
             }),
         ];
+        // Завершение сигналом не проходит ни через окно, ни через «Выйти».
+        match Signals::new([SIGHUP, SIGINT, SIGTERM]) {
+            Ok(mut signals) => {
+                let (ask, asked) = oneshot::channel();
+                std::thread::spawn(move || {
+                    let mut signals = signals.forever();
+                    let _ = signals.next().map(|_| ask.send(()));
+                    // Зависшее приложение завершает второй сигнал.
+                    if signals.next().is_some() {
+                        std::process::exit(1);
+                    }
+                });
+                cx.spawn(async move |view, cx| {
+                    if asked.await.is_ok() {
+                        let _ = view.update(cx, |view: &mut Self, cx| {
+                            view.keep_all(cx);
+                            cx.quit();
+                        });
+                    }
+                })
+                .detach();
+            }
+            Err(error) => tracing::warn!(error = error.to_string(), "сигналы завершения не слушаются"),
+        }
         // Закрытое окно исчезает раньше, чем сработает on_app_quit.
         let closing = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
@@ -659,11 +686,6 @@ impl Workspace {
         }
         // «Да», набранное до вопроса, могло уйти, едва он появился: так быстро его не прочитать.
         let is_long = |since: Instant| since.elapsed() > Duration::from_millis(500);
-        let painted = self
-            .painted
-            .borrow()
-            .clone()
-            .filter(|(id, _, since)| self.place == Place::Chat(*id) && since.is_some_and(is_long));
         self.notice = None;
         // Агент взял бы кадр без последней правки.
         if !self.settle_hand(cx) {
@@ -693,6 +715,11 @@ impl Workspace {
             return;
         }
         let hub = hub(cx).clone();
+        // Забираем: тот же вопрос, заданный заново до следующего кадра, не унаследует время показа.
+        let painted = self
+            .painted
+            .take()
+            .filter(|(id, _, since)| self.place == Place::Chat(*id) && since.is_some_and(is_long));
         let sent = (|| -> anyhow::Result<i64> {
             let id = match (self.place, &self.client) {
                 (Place::Chat(id), _) => id,
@@ -933,6 +960,8 @@ impl Workspace {
     }
 
     pub fn ask_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Оставшись на кнопке, Enter открыл бы выбор ещё раз вместо отправки.
+        self.composer.update(cx, |input, cx| input.focus(window, cx));
         self.pick_folder(DROP_FOLDER, window, cx, Self::choose_folder);
     }
 
@@ -1080,6 +1109,7 @@ impl Workspace {
     }
 
     pub fn ask_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |input, cx| input.focus(window, cx));
         let asked = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,

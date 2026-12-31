@@ -90,11 +90,11 @@ pub fn agrees_to_pay(said: &str, question: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{IMAGE_QUESTION, MUSIC_QUESTION, VIDEO_QUESTION, agrees_to_pay, problems};
+    use super::{EDIT_QUESTION, IMAGE_QUESTION, MUSIC_QUESTION, VIDEO_QUESTION, agrees_to_pay, problems};
 
     #[test]
     fn a_paid_order_needs_a_plain_yes_to_the_apps_question() {
-        for question in [VIDEO_QUESTION, IMAGE_QUESTION, MUSIC_QUESTION] {
+        for question in [VIDEO_QUESTION, IMAGE_QUESTION, EDIT_QUESTION, MUSIC_QUESTION] {
             assert!(agrees_to_pay("Да, давай!", question));
         }
         for (said, question) in [

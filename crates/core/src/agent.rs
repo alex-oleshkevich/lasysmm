@@ -664,7 +664,8 @@ impl Consent for OrderConsent {
     fn give_back(&self) -> bool {
         let Some(taken) = media::lock(&self.taken).take() else { return false };
         let given = self.store.edit_chat(self.chat_id, |chat| {
-            let is_kept = is_agreed(chat, &taken);
+            // «Остановить» могли нажать, пока сервис отвечал: вопрос уже снят.
+            let is_kept = chat.busy && is_agreed(chat, &taken);
             if is_kept {
                 chat.asked = Some(taken);
             } else {
@@ -677,8 +678,12 @@ impl Consent for OrderConsent {
 }
 
 fn push_steps(chat: &mut Chat, lines: Vec<Line>) {
+    push_steps_to(&mut chat.messages, lines);
+}
+
+fn push_steps_to(messages: &mut Vec<Message>, lines: Vec<Line>) {
     if !lines.is_empty() {
-        chat.messages.push(Message::Steps { lines });
+        messages.push(Message::Steps { lines });
     }
 }
 
@@ -820,7 +825,10 @@ impl Work {
                 (late, chat.messages) = std::mem::take(&mut chat.messages).into_iter().partition(|message| {
                     let is_own = is_from_person(message);
                     seen += usize::from(is_own);
-                    let is_late = is_own && seen > read;
+                    // «Заказа не было» отвечает на дописанное и остаётся под ним.
+                    let is_answer_to_late =
+                        matches!(message, Message::Agent { text } if text == texts::NOT_ORDERED);
+                    let is_late = (is_own || is_answer_to_late) && seen > read;
                     for (passed, bound) in passed.iter_mut().zip(bounds) {
                         *passed += usize::from(is_late && at < bound);
                     }
@@ -959,6 +967,7 @@ impl Work {
                     self.read.store(before, Ordering::Relaxed);
                     return Ok(text);
                 }
+                self.answer_before(before, &text)?;
                 messages.push(json!({ "role": "assistant", "content": text }));
                 messages.extend(news);
                 continue;
@@ -1066,6 +1075,30 @@ impl Work {
             self.now("Думаю");
         }
         Err(anyhow!("слишком много шагов, остановился").into())
+    }
+
+    /// Ответ на прочитанное встаёт в чат над дописанным, вместе с шагами и карточками этой части работы.
+    fn answer_before(&self, read: usize, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let mut lines = Vec::new();
+        self.edit_live(|live| lines = std::mem::take(&mut live.lines));
+        let mut said = Vec::new();
+        push_steps_to(&mut said, lines);
+        said.push(Message::Agent { text: text.into() });
+        said.append(&mut self.shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        self.store.edit_chat(self.chat_id, |chat| {
+            let mut own = chat.messages.iter().enumerate().filter(|(_, message)| is_from_person(message));
+            let at = own.nth(read).map_or(chat.messages.len(), |(at, _)| at);
+            // Границы памяти считают сообщения от начала: вставленное выше их сдвигает.
+            for bound in [&mut chat.noted, &mut chat.noting] {
+                if *bound > at {
+                    *bound += said.len();
+                }
+            }
+            chat.messages.splice(at..at, said);
+        })
     }
 
     fn learn(&self, text: &str) -> Result<()> {
@@ -1897,7 +1930,7 @@ impl Work {
                 let Some(sound) = self.paid(&ask, llm.music(&prompt)).await? else {
                     return Ok(Done::Ask(ask));
                 };
-                let sound = sound?;
+                let sound = sound.map_err(refused)?;
                 let ext = if sound.starts_with(b"RIFF") { "wav" } else { "mp3" };
                 let name = self.store.save_file(client_id, &format!("{}.{ext}", asked.name), &sound)?;
                 self.remember_made(format!("музыка «{name}»{order}"))?;
@@ -2229,8 +2262,10 @@ fn has_open_order(chat: &Chat) -> bool {
 fn find_made(made: &[String], kind: &str, is_same: impl Fn(&str) -> bool) -> Option<String> {
     // Похожих может быть два, когда исходник пропал: нужен последний оплаченный.
     made.iter().rev().find_map(|made| {
-        let (name, about) = made.strip_prefix(kind)?.strip_prefix(" «")?.split_once('»')?;
-        is_same(about).then(|| name.to_owned())
+        let rest = made.strip_prefix(kind)?.strip_prefix(" «")?;
+        // В самом имени тоже бывают «»: конец имени — тот, за которым идёт этот заказ.
+        let mut ends = rest.match_indices('»');
+        ends.find_map(|(at, end)| is_same(&rest[at + end.len()..]).then(|| rest[..at].to_owned()))
     })
 }
 
@@ -2905,6 +2940,11 @@ mod tests {
         let two = ["а", "б"].map(|name| format!("картинка «{name}»{made}"));
         let found = find_made(&two, "картинка", |made| is_drawn(made, head, None, same));
         assert_eq!(found.as_deref(), Some("б"));
+        let quoted = [format!("картинка «Шарф «Зима»»{made}"), "музыка «Вальс «Снег»», bpm 90: тихо".into()];
+        let found = find_made(&quoted, "картинка", |made| is_drawn(made, head, None, same));
+        assert_eq!(found.as_deref(), Some("Шарф «Зима»"));
+        let found = find_made(&quoted, "музыка", |made| made == ", bpm 90: тихо");
+        assert_eq!(found.as_deref(), Some("Вальс «Снег»"));
     }
 
     #[tokio::test]
@@ -3040,6 +3080,7 @@ mod tests {
         };
         let agree = || {
             let agree = |chat: &mut Chat| {
+                chat.busy = true;
                 chat.asked = Some(Asked { agreed_at: Some(users(chat).count()), ..asked.clone() });
             };
             agents.store.edit_chat(chat, agree).unwrap();
@@ -3050,12 +3091,7 @@ mod tests {
         agree();
         assert!(first.take() && first.give_back());
         // Сервис просит подождать: согласие снова в чате, и «нет» его снимает.
-        let refused = agents.store.edit_chat(chat, |chat| {
-            chat.busy = true;
-            let is_refused = hear(chat, &no, None);
-            chat.busy = false;
-            is_refused
-        });
+        let refused = agents.store.edit_chat(chat, |chat| hear(chat, &no, None));
         assert!(refused.unwrap() && !first.take());
         // «Нет» пришло, пока запрос был в пути, а сервис его не принял.
         agree();
