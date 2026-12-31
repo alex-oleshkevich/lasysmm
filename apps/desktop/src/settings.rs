@@ -1614,7 +1614,7 @@ impl SettingsView {
                     .border_t_1()
                     .border_color(c.line)
                     .child(self.theme_row(cx))
-                    .child(hint(concat!("Версия ", env!("CARGO_PKG_VERSION")), cx).mt(px(7.0)).px(px(10.0))),
+                    .child(hint(concat!("Версия ", env!("CARGO_PKG_VERSION")), cx).px(px(10.0))),
             )
     }
 }
