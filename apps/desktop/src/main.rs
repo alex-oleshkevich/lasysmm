@@ -17,6 +17,7 @@ mod settings;
 mod sidebar;
 mod theme;
 mod timeline;
+mod trace;
 mod ui;
 mod voice;
 

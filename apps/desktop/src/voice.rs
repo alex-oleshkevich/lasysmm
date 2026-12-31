@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, Context, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Div, Stateful, Window, div, prelude::*, px};
 use lasysmm_core::RUNTIME;
 use lasysmm_core::llm::{Llm, LlmError};
 use lasysmm_core::model::Fix;
@@ -340,33 +340,14 @@ impl Workspace {
     /// Оплаченный текст, который не записался: ждёт «Сохранить» или крестика.
     pub fn voice_unsaved(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (_, said) = self.unsaved.get(&self.draft_key())?;
-        let c = colors(cx);
-        let card = div()
-            .p(px(10.0))
-            .rounded(px(12.0))
-            .bg(c.bad_soft)
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(c.bad)
-                    .child(ui::text(format!("Не сохранилось: «{said}»"))),
-            )
-            .child(
-                ui::outlined("voice-save", "Сохранить", cx)
-                    .on_click(cx.listener(|view, _, window, cx| view.save_said(window, cx))),
-            )
-            .child(ui::icon_button("voice-forget", "close", "Убрать", cx).on_click(cx.listener(
-                |view, _, _, cx| {
-                    view.unsaved.remove(&view.draft_key());
-                    cx.notify();
-                },
-            )));
-        Some(card.into_any_element())
+        let close =
+            ui::icon_button("voice-forget", "close", "Убрать", cx).on_click(cx.listener(|view, _, _, cx| {
+                view.unsaved.remove(&view.draft_key());
+                cx.notify();
+            }));
+        let save = ui::outlined("voice-save", "Сохранить", cx)
+            .on_click(cx.listener(|view, _, window, cx| view.save_said(window, cx)));
+        Some(trouble_card(format!("Не сохранилось: «{said}»"), close, vec![save], cx))
     }
 
     /// Микрофон рядом с «Отправить».
@@ -404,36 +385,50 @@ impl Workspace {
 
     pub fn voice_trouble(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let trouble = self.troubles.get(&self.draft_key())?;
-        let c = colors(cx);
         let (text, has_wav, page) = (trouble.text.clone(), trouble.wav.is_some(), page_of(trouble.fix));
-        let card = div()
-            .p(px(10.0))
-            .rounded(px(12.0))
-            .bg(c.bad_soft)
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.0))
-            .child(div().flex_1().min_w_0().text_color(c.bad).child(ui::text(text)))
-            .when(page.is_some(), |card| {
-                card.child(
-                    ui::outlined("voice-settings", "Открыть настройки", cx)
-                        .on_click(move |_, _, cx| crate::settings::open(page, cx)),
-                )
-            })
-            .when(has_wav, |card| {
-                card.child(
-                    ui::outlined("voice-retry", "Повторить", cx)
-                        .on_click(cx.listener(|view, _, window, cx| view.retry_voice(window, cx))),
-                )
-            })
-            .child(ui::icon_button("voice-dismiss", "close", "Убрать", cx).on_click(cx.listener(
-                |view, _, _, cx| {
-                    view.troubles.remove(&view.draft_key());
-                    view.notice = None;
-                    cx.notify();
-                },
-            )));
-        Some(card.into_any_element())
+        let close = ui::icon_button("voice-dismiss", "close", "Убрать", cx).on_click(cx.listener(
+            |view, _, _, cx| {
+                view.troubles.remove(&view.draft_key());
+                view.notice = None;
+                cx.notify();
+            },
+        ));
+        let mut buttons = Vec::new();
+        if page.is_some() {
+            buttons.push(
+                ui::outlined("voice-settings", "Открыть настройки", cx)
+                    .on_click(move |_, _, cx| crate::settings::open(page, cx)),
+            );
+        }
+        if has_wav {
+            buttons.push(
+                ui::outlined("voice-retry", "Повторить", cx)
+                    .on_click(cx.listener(|view, _, window, cx| view.retry_voice(window, cx))),
+            );
+        }
+        Some(trouble_card(text, close, buttons, cx))
     }
+}
+
+/// Кнопки под текстом: рядом с ними он сжимался бы в узкую колонку.
+fn trouble_card(text: String, close: Stateful<Div>, buttons: Vec<Stateful<Div>>, cx: &App) -> AnyElement {
+    let c = colors(cx);
+    let has_buttons = !buttons.is_empty();
+    div()
+        .p(px(10.0))
+        .rounded(px(12.0))
+        .bg(c.bad_soft)
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().flex_1().min_w_0().text_color(c.bad).child(ui::text(text)))
+                .child(close),
+        )
+        .when(has_buttons, |card| card.child(div().flex().flex_wrap().gap(px(8.0)).children(buttons)))
+        .into_any_element()
 }

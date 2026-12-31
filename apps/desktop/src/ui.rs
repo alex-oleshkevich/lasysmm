@@ -585,6 +585,26 @@ pub fn tile(client_id: i64, name: &str, size: f32, store: &Store, cx: &App) -> O
     })
 }
 
+/// Отправленная метка: белая, пока место прежнее, и жёлтая с галочкой, когда оно изменилось.
+pub fn sent_pin(n: usize, is_done: bool) -> Div {
+    let pin = pin(n).border_color(theme::mark_edge());
+    if !is_done {
+        return pin.bg(gpui::white());
+    }
+    let tick = div()
+        .absolute()
+        .top(px(-7.0))
+        .right(px(-7.0))
+        .size(px(16.0))
+        .rounded_full()
+        .bg(theme::mark_ink())
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon("check", 12.0, theme::mark()));
+    pin.relative().child(tick)
+}
+
 /// Жёлтая капля с номером: остриё внизу слева показывает на место.
 pub fn pin(n: usize) -> Div {
     let size: Pixels = px(28.0);

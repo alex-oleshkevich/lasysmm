@@ -154,6 +154,12 @@ pub(crate) fn address(name: &str, real: &str) -> String {
     if cfg!(debug_assertions) { std::env::var(name).unwrap_or_else(|_| real.into()) } else { real.into() }
 }
 
+/// Общий сервер публикации. Пусто — сборка сделана без него, и такого выбора в настройках нет.
+pub fn cloud() -> Option<String> {
+    let url = address("LASYSMM_CLOUD_URL", option_env!("LASYSMM_CLOUD_URL").unwrap_or_default());
+    (!url.is_empty()).then_some(url)
+}
+
 pub fn openrouter() -> String {
     address("LASYSMM_OPENROUTER_URL", "https://openrouter.ai/api/v1")
 }

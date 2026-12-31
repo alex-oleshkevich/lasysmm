@@ -3,6 +3,7 @@ pub mod acp;
 pub mod agent;
 pub mod cut;
 pub mod dates;
+pub mod diff;
 pub mod documents;
 pub mod hand;
 pub mod keys;

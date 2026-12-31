@@ -1,15 +1,17 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Days, Local, Timelike};
 use gpui::{
-    AnyElement, App, Context, Div, Entity, FontWeight, Subscription, Window, deferred, div, prelude::*, px,
+    AnyElement, App, Context, Div, Entity, FontWeight, ScrollHandle, Subscription, Window, deferred, div,
+    prelude::*, px,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::tooltip::Tooltip;
 use lasysmm_core::RUNTIME;
 use lasysmm_core::dates;
 use lasysmm_core::model::{Account, Chat, CommentStatus, Kit, Message, Part, Status, Version};
-use lasysmm_core::release::{CHECKING, NO_ACCOUNT, Server, is_manual, local, on_server};
+use lasysmm_core::release::{CHECKING, NO_ACCOUNT, Server, is_manual, is_open, local, on_server};
+use lasysmm_core::settings::cloud;
 
 use crate::app::{Menu, Place, Workspace};
 use crate::hub::hub;
@@ -32,6 +34,7 @@ pub struct ReleaseForm {
     /// Подпись и комментарий, с которых поля начались. Поле, которое не меняли, правку агента не затирает.
     seen: [String; 2],
     wants_comment: bool,
+    scroll: ScrollHandle,
     _listen: Vec<Subscription>,
 }
 
@@ -68,10 +71,8 @@ pub fn notify_updated(client: &str, sections: &str) {
     notify(format!("Документ о клиенте «{client}» обновлён"), sections.into());
 }
 
-/// Сверка с сервером публикации. Он выкладывает и без нас, здесь только узнаём итог.
-pub fn sync(cx: &mut App) {
-    let hub = hub(cx).clone();
-    if let Ok(due) = hub.releases.due() {
+fn remind(cx: &App) {
+    if let Ok(due) = hub(cx).releases.due() {
         for chat in due {
             notify(
                 format!("Пора выложить «{}»", chat.title),
@@ -79,13 +80,23 @@ pub fn sync(cx: &mut App) {
             );
         }
     }
+}
+
+/// Сверка с сервером публикации. Он выкладывает и без нас, здесь только узнаём итог.
+pub fn sync(cx: &mut App) {
+    remind(cx);
+    let hub = hub(cx).clone();
     // Посты, которые уже на сервере, выйдут и после выключения публикации: за ними следим дальше.
     let is_needed =
         hub.settings.publishes || hub.store.chats().is_ok_and(|chats| chats.iter().any(on_server));
     if hub.settings.server.is_none() || !is_needed {
         return;
     }
-    let Ok(server) = server(cx) else { return };
+    let Ok(server) = server(cx) else {
+        // Ключ пропал: о просроченных постах говорим так же, как при молчащем сервере.
+        let _ = hub.releases.lost_touch();
+        return;
+    };
     RUNTIME.spawn(async move {
         match hub.releases.sync(&server).await {
             Ok(broken) => {
@@ -95,6 +106,9 @@ pub fn sync(cx: &mut App) {
                             format!("«{}» вышел без комментария", chat.title)
                         }
                         Some(trouble) if trouble.is_lost => format!("«{}» не в расписании", chat.title),
+                        Some(trouble) if trouble.is_unknown => {
+                            format!("Вышел ли «{}», неизвестно", chat.title)
+                        }
                         _ => format!("«{}» не вышел", chat.title),
                     };
                     notify(title, chat.trouble.map(|trouble| trouble.text).unwrap_or_default());
@@ -110,21 +124,76 @@ pub fn sync(cx: &mut App) {
 
 pub fn keep_syncing(cx: &mut App) {
     cx.spawn(async move |cx| {
+        let mut asked: Option<Instant> = None;
         loop {
             let is_soon = cx.update(|cx| {
-                sync(cx);
+                // Общий сервер один на всех: без дела спрашиваем его реже.
+                let is_shared = cloud().is_some() && hub(cx).settings.server == cloud();
                 let now = Local::now().timestamp();
                 let chats = hub(cx).store.chats().unwrap_or_default();
-                chats.iter().any(|chat| {
-                    chat.release_error.as_deref() == Some(CHECKING)
-                        || chat.status == Status::Scheduled
-                            && on_server(chat)
-                            && chat.kit.as_ref().is_some_and(|kit| kit.at <= now)
-                })
+                let is_soon = chats
+                    .iter()
+                    .any(|chat| chat.release_error.as_deref() == Some(CHECKING) || is_coming_out(chat, now));
+                // Срок прошёл, а ответа нет: такой пост ждут, но уже не у экрана.
+                let is_late = |chat: &Chat| {
+                    chat.status == Status::Scheduled && chat.kit.as_ref().is_some_and(|kit| kit.at <= now)
+                };
+                // Неизвестно, дошла ли отправка, или комментарий ещё в пути.
+                let is_unsure = |chat: &Chat| {
+                    chat.sent.is_some()
+                        || chat.status == Status::Published && chat.comment_status == CommentStatus::Waiting
+                };
+                let quiet = match () {
+                    _ if chats.iter().any(|chat| is_unsure(chat) && is_open(chat)) => 30,
+                    _ if chats.iter().any(|chat| is_late(chat) && is_open(chat)) => 300,
+                    _ => 1800,
+                };
+                let is_time = asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(quiet));
+                if is_soon || !is_shared || is_time {
+                    asked = Some(Instant::now());
+                    sync(cx);
+                } else {
+                    remind(cx);
+                }
+                is_soon
             });
             // Пост выходит прямо сейчас: ответ сервера ждут на экране.
             let pause = if is_soon { 4 } else { 30 };
             cx.background_executor().timer(Duration::from_secs(pause)).await;
+        }
+    })
+    .detach();
+}
+
+/// Срок пришёл, а итога ещё нет. Через полчаса частые вопросы уже не помогут.
+fn is_coming_out(chat: &Chat, now: i64) -> bool {
+    chat.status == Status::Scheduled
+        && chat.trouble.is_none()
+        && on_server(chat)
+        && chat.kit.as_ref().is_some_and(|kit| kit.at <= now && kit.at > now - 1800)
+}
+
+/// Человек только что нажал и ждёт итога на экране.
+fn follow(chat_id: i64, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        for _ in 0..40 {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let is_going = cx.update(|cx| {
+                let hub = hub(cx);
+                let is_sending = hub.releases.is_sending(chat_id);
+                let now = Local::now().timestamp();
+                let is_going = hub.store.chat(chat_id).is_ok_and(|chat| {
+                    let waits_comment = on_server(&chat) && chat.comment_status == CommentStatus::Waiting;
+                    is_coming_out(&chat, now) || chat.status == Status::Published && waits_comment
+                });
+                if is_going && !is_sending {
+                    sync(cx);
+                }
+                is_going || is_sending
+            });
+            if !is_going {
+                return;
+            }
         }
     })
     .detach();
@@ -174,6 +243,7 @@ impl Workspace {
             comment,
             wants_comment: !chat.comment.is_empty(),
             seen,
+            scroll: ScrollHandle::new(),
             _listen: listen,
         });
     }
@@ -206,10 +276,16 @@ impl Workspace {
         true
     }
 
-    pub fn open_caption(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_caption(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) {
         self.save_field(cx);
         if let Some(form) = &self.release {
-            form.caption.update(cx, |input, cx| input.focus(window, cx));
+            let (at, field) = match part {
+                Part::Caption => (0, &form.caption),
+                Part::Comment => (1, &form.comment),
+            };
+            // Под длинной подписью поле комментария иначе осталось бы за краем.
+            form.scroll.scroll_to_top_of_item(at);
+            field.update(cx, |input, cx| input.focus(window, cx));
             self.is_caption_open = true;
         }
         cx.notify();
@@ -249,12 +325,13 @@ impl Workspace {
                     .id("caption-fields")
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&form.scroll)
                     .px(px(14.0))
                     .mx(px(-14.0))
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
-                    .child(text_field("Подпись", &form.caption, false, cx).flex_none())
+                    .child(text_field("Подпись и хештеги", &form.caption, false, cx).flex_none())
                     .child(text_field("Первый комментарий", &form.comment, false, cx).flex_none()),
             )
             .child(div().flex_none().flex().justify_end().child(
@@ -295,8 +372,17 @@ impl Workspace {
         }
         if let Place::Chat(id) = self.place {
             hub(cx).releases.approve(server(cx), hub(cx).settings.publishes, id);
+            follow(id, cx);
         }
         cx.notify();
+    }
+
+    fn publish_now(&mut self, cx: &mut Context<Self>) {
+        if !self.settle_hand(cx) || !self.keep_release(cx) {
+            return;
+        }
+        self.set_release_at(Local::now().timestamp(), cx);
+        self.approve(cx);
     }
 
     fn set_release_at(&mut self, at: i64, cx: &mut Context<Self>) {
@@ -352,8 +438,8 @@ impl Workspace {
                 }
             }
             let login = server.start_login(asks_publishing).await?;
-            let _ = link.send(login.url);
-            server.wait_login(&login.state).await
+            let _ = link.send(login.url.clone());
+            server.wait_login(login).await
         });
         cx.spawn(async move |view, cx| {
             if let Ok(url) = opened.await {
@@ -399,6 +485,10 @@ impl Workspace {
                 client.account = Some(account);
             }
         });
+        // Карточка вырастет на строку, а кнопки в ней должны остаться на виду.
+        if self.scroll.max_offset().y + self.scroll.offset().y < px(8.0) {
+            self.scroll.scroll_to_bottom();
+        }
         for chat in self.chats.iter().filter(|chat| chat.client_id == client && needs_account(chat)) {
             let _ = hub.store.edit_chat(chat.id, |chat| chat.release_error = None);
         }
@@ -425,7 +515,15 @@ impl Workspace {
     }
 
     pub fn retry_release(&mut self, chat_id: i64, cx: &mut Context<Self>) {
-        self.on_server(cx, move |hub, server| async move { hub.releases.retry(&server, chat_id).await });
+        self.repeat(chat_id, false, cx);
+    }
+
+    fn repeat(&mut self, chat_id: i64, again: bool, cx: &mut Context<Self>) {
+        self.on_server(
+            cx,
+            move |hub, server| async move { hub.releases.retry(&server, chat_id, again).await },
+        );
+        follow(chat_id, cx);
     }
 
     /// Действие на сервере публикации; ошибка появляется над полем ввода.
@@ -446,6 +544,8 @@ impl Workspace {
                 if let Err(error) = outcome {
                     view.notice = Some(error.to_string());
                     view.schedule.reply = None;
+                    // Прошлый ответ мог потеряться: сервер знает, чем всё кончилось.
+                    sync(cx);
                 }
                 cx.notify();
             });
@@ -487,7 +587,7 @@ impl Workspace {
             .rounded(px(12.0))
             .border_1()
             .border_color(c.border)
-            .when(has_caption, |card| card.child(part("Подпись", &form.caption)).child(comment))
+            .when(has_caption, |card| card.child(part("Подпись и хештеги", &form.caption)).child(comment))
             .child(self.when_line(chat, cx))
             .child(self.account_line(chat, client.account.as_ref(), cx))
             .children(
@@ -665,8 +765,10 @@ impl Workspace {
                         Some(LoginState::Failed(error)) => error.clone(),
                         _ => String::new(),
                     };
-                    row.child(div().flex_1().text_color(c.bad).child(ui::text(error))).children(keep).child(
+                    let error = div().max_w_full().text_color(c.bad).child(ui::text(error));
+                    row.child(error).children(keep).child(
                         ui::primary("login", "Войти в Инстаграм", cx)
+                            .ml_auto()
                             .on_click(cx.listener(|view, _, _, cx| view.login(true, None, cx))),
                     )
                 }
@@ -740,16 +842,15 @@ impl Workspace {
                         .as_ref()
                         .is_some_and(|kit| !kit.is_manual && is_same(chat, kit, &self.versions)) =>
             {
-                row.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .pr(px(8.0))
+                let state = div().flex().items_center().gap(px(6.0)).pr(px(8.0));
+                row.child(if is_coming_out(chat, Local::now().timestamp()) {
+                    state.child(ui::spinner(16.0, cx)).child(ui::text("Публикую…"))
+                } else {
+                    state
                         .text_color(c.ok)
                         .child(ui::icon("check", 18.0, c.ok))
-                        .child(ui::text("В расписании")),
-                )
+                        .child(ui::text("В расписании"))
+                })
             }
             _ if chat.trouble.is_some()
                 && chat.kit.as_ref().is_some_and(|kit| is_same(chat, kit, &self.versions)) =>
@@ -766,9 +867,19 @@ impl Workspace {
                 } else {
                     "Поставить в расписание"
                 };
+                let is_new = status == Status::Draft && chat.kit.is_none() && chat.release_error.is_none();
+                // В узкой карточке кнопки встают друг под другом и тянутся на всю ширину.
+                let now = is_new.then(|| {
+                    ui::outlined("publish-now", "Опубликовать сейчас", cx)
+                        .flex_grow(1.0)
+                        .on_click(cx.listener(|view, _, _, cx| view.publish_now(cx)))
+                });
                 row.child(
-                    ui::primary("approve", label, cx)
-                        .on_click(cx.listener(|view, _, _, cx| view.approve(cx))),
+                    div().flex_grow(1.0).flex().flex_wrap().justify_end().gap(px(8.0)).children(now).child(
+                        ui::primary("approve", label, cx)
+                            .when(is_new, |button| button.flex_grow(1.0))
+                            .on_click(cx.listener(|view, _, _, cx| view.approve(cx))),
+                    ),
                 )
             }
         }
@@ -1026,6 +1137,8 @@ impl Workspace {
         let is_silent = trouble.is_silent;
         let label = match (trouble.needs_login, is_comment, trouble.is_late) {
             _ if is_silent => "Проверить снова",
+            (false, ..) if trouble.is_unknown => "Выложить ещё раз",
+            (true, ..) if trouble.is_unknown => "Войти и проверить",
             (false, ..) if trouble.is_lost && !is_past => "Поставить снова",
             (false, ..) if trouble.is_lost => "Выложить сейчас",
             (true, false, _) => "Войти и выложить",
@@ -1035,12 +1148,56 @@ impl Workspace {
             _ => "Повторить",
         };
         let needs_login = trouble.needs_login;
+        let is_unknown = trouble.is_unknown;
         let login = self.login_of(chat.client_id);
         let is_waiting = needs_login && matches!(login, Some(LoginState::Waiting));
         let error = match login {
             Some(LoginState::Failed(error)) if needs_login => format!(" {error}"),
             _ => String::new(),
         };
+        let buttons = div()
+            .ml_auto()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .when(is_silent, |bar| {
+                bar.child(ui::quiet("forget", "Убрать из плана", cx).on_click(cx.listener(
+                    move |view, _, _, cx| {
+                        view.notice = Some(match hub(cx).releases.forget(id) {
+                            Ok(()) => "Убрал из плана. Если сервер заработает, пост может выйти".into(),
+                            Err(error) => error.to_string(),
+                        });
+                        cx.notify();
+                    },
+                )))
+            })
+            .when(is_unknown, |bar| {
+                bar.child(ui::outlined("is-out", "Пост вышел", cx).on_click(cx.listener(
+                    move |view, _, _, cx| {
+                        view.on_server(cx, move |hub, server| async move {
+                            hub.releases.is_out(&server, id).await
+                        });
+                    },
+                )))
+            })
+            .child(
+                // Второй пост не должен быть самой заметной кнопкой.
+                if is_unknown && !needs_login {
+                    ui::outlined("repair", label, cx)
+                } else {
+                    ui::primary("repair", if is_waiting { "Жду вход в браузере" } else { label }, cx)
+                }
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if is_silent {
+                        sync(cx);
+                    } else if needs_login {
+                        view.login(true, Some(id), cx);
+                    } else {
+                        view.repeat(id, is_unknown, cx);
+                    }
+                })),
+            );
+        let text = format!("«{}»: {}.{error}", chat.title, trouble.text.trim_end_matches('.'));
         Some(
             div()
                 .min_h(px(52.0))
@@ -1048,39 +1205,22 @@ impl Workspace {
                 .pr(px(9.0))
                 .py(px(9.0))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(10.0))
                 .rounded(px(10.0))
                 .bg(c.bad_soft)
-                .child(ui::icon("warning", 18.0, c.bad))
-                .child(div().flex_1().min_w_0().child(ui::text(format!(
-                    "«{}»: {}.{error}",
-                    chat.title,
-                    trouble.text.trim_end_matches('.')
-                ))))
-                .when(is_silent, |bar| {
-                    bar.child(ui::quiet("forget", "Убрать из плана", cx).on_click(cx.listener(
-                        move |view, _, _, cx| {
-                            view.notice = Some(match hub(cx).releases.forget(id) {
-                                Ok(()) => "Убрал из плана. Если сервер заработает, пост может выйти".into(),
-                                Err(error) => error.to_string(),
-                            });
-                            cx.notify();
-                        },
-                    )))
-                })
                 .child(
-                    ui::primary("repair", if is_waiting { "Жду вход в браузере" } else { label }, cx)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            if is_silent {
-                                sync(cx);
-                            } else if needs_login {
-                                view.login(true, Some(id), cx);
-                            } else {
-                                view.retry_release(id, cx);
-                            }
-                        })),
-                ),
+                    div()
+                        .flex_1()
+                        .min_w(px(220.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(ui::icon("warning", 18.0, c.bad))
+                        .child(div().flex_1().min_w_0().child(ui::text(text))),
+                )
+                .child(buttons),
         )
     }
 }

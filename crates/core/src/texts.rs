@@ -10,6 +10,7 @@ pub const VIDEO_QUESTION: &str = "Снять видео? Это платно.";
 pub const IMAGE_QUESTION: &str = "Нарисовать картинку? Это платно.";
 pub const EDIT_QUESTION: &str = "Изменить картинку? Это платно.";
 pub const MUSIC_QUESTION: &str = "Сочинить музыку? Это платно.";
+pub const OFFLINE: &str = "Нет связи, жду";
 pub const NOT_ORDERED: &str = "Заказа не было, деньги не списаны.";
 
 static TELLS: LazyLock<Vec<Regex>> = LazyLock::new(|| {

@@ -17,10 +17,11 @@ pub(crate) async fn build(
     client_id: i64,
     mut scene: Scene,
     dir: PathBuf,
+    told: &reel::Told<'_>,
 ) -> Result<Scene> {
     // Номера кусков даёт только приложение: присланные моделью могли бы склеить разные куски.
     scene.clips.iter_mut().for_each(|clip| clip.id = 0);
-    build_over(store, client_id, scene, dir, Vec::new(), Vec::new(), false).await
+    build_over(store, client_id, scene, dir, Vec::new(), Vec::new(), Some(told)).await
 }
 
 async fn build_over(
@@ -30,14 +31,15 @@ async fn build_over(
     dir: PathBuf,
     order: Vec<Option<usize>>,
     ready: Vec<Ready>,
-    is_by_hand: bool,
+    // Процент сборки ждёт только агент; без него это правка руками.
+    told: Option<&reel::Told<'_>>,
 ) -> Result<Scene> {
     scene.part_ids();
     if let Some(problem) = scene.misfit() {
         bail!("{problem}");
     }
     if scene.is_video() {
-        return reel::build(scene, dir, move |name| store.file(client_id, name), is_by_hand).await;
+        return reel::build(scene, dir, move |name| store.file(client_id, name), told).await;
     }
     spawn_blocking(move || {
         render::build_over(&scene, &dir, &|name| store.file(client_id, name), &order, &ready)?;
@@ -65,7 +67,7 @@ pub fn assemble(
         Ready { dir, scene: version.scene, layers }
     });
     let ready = ready.collect();
-    RUNTIME.spawn(build_over(store, client_id, scene, dir, order, ready, true))
+    RUNTIME.spawn(build_over(store, client_id, scene, dir, order, ready, None))
 }
 
 /// Кладёт собранную правку поверх версии `from`; отдаёт номер получившейся и метки убранных кадров.

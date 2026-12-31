@@ -29,7 +29,7 @@ use crate::release::{Server, local};
 use crate::settings::{AcpKind, ImageKind, Model, Settings};
 use crate::spend::Meter;
 use crate::store::{Store, write_whole};
-use crate::{about, dates, hand, library, media, prompt, render, search, skills, texts};
+use crate::{about, dates, hand, library, media, prompt, reel, render, search, skills, texts};
 
 const MAX_STEPS: usize = 40;
 const MAX_AGENT_TEXT: usize = 8 << 20;
@@ -100,6 +100,31 @@ pub fn open_folder(store: &Store, folder: &Path) -> Result<(i64, bool)> {
     Ok((id, is_new))
 }
 
+/// Что агент сейчас делает с самим постом.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Touch {
+    /// Переделывает эти снимки. Пусто — рисует новый.
+    Photo(Vec<PathBuf>),
+    /// Собирает версию в этой папке. Ролик известен, когда его куски сверены с файлами.
+    Build { dir: PathBuf, reel: Option<Reel> },
+}
+
+/// Ролик, который собирается, и его готовый процент по словам ffmpeg.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reel {
+    pub scene: Arc<Scene>,
+    pub percent: u8,
+}
+
+impl Touch {
+    fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Build { dir, .. }, Self::Build { dir: other, .. }) => dir == other,
+            _ => self == other,
+        }
+    }
+}
+
 /// Ход работы, который видит человек.
 #[derive(Clone, Debug)]
 pub struct Live {
@@ -108,6 +133,9 @@ pub struct Live {
     pub lines: Vec<Line>,
     pub now: String,
     pub since: Instant,
+    pub on: Vec<Touch>,
+    /// Раздел «О клиенте», который агент только что поменял.
+    pub wrote: Option<(String, Instant)>,
 }
 
 struct Running {
@@ -218,8 +246,14 @@ impl Agents {
             }
             let mut runs = self.runs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             *runs += 1;
-            let live =
-                Live { run: *runs, lines: Vec::new(), now: "Думаю".into(), since: Instant::now() };
+            let live = Live {
+                run: *runs,
+                lines: Vec::new(),
+                now: "Думаю".into(),
+                since: Instant::now(),
+                on: Vec::new(),
+                wrote: None,
+            };
             running.insert(chat_id, Running { live, updated: Vec::new(), abort: None, run: *runs });
             *runs
         };
@@ -587,17 +621,25 @@ fn base(chat: &Chat) -> Option<u32> {
 fn set_texts(chat: &mut Chat, (seen, base): (usize, Option<u32>), caption: String, comment: String) -> bool {
     let mut kept = [None, None];
     for message in from_person(chat).skip(seen) {
-        if let Message::Edited { part, version, now, .. } = message
+        if let Message::Edited { part, version, was, now } = message
             && *version == base
         {
-            kept[usize::from(*part == Part::Comment)] = Some(now.clone());
+            kept[usize::from(*part == Part::Comment)] = Some((was.clone(), now.clone()));
         }
     }
     (chat.caption, chat.comment) = (caption, comment);
     let is_kept = kept != [None, None];
     for (part, now) in [Part::Caption, Part::Comment].into_iter().zip(kept) {
-        if let Some(now) = now {
+        if let Some((was, now)) = now {
             // Запись о новой версии: по ней агент узнает эти слова, а следующая сборка их сохранит.
+            // Она нужна и тогда, когда агент прислал ровно эти слова.
+            let own = match part {
+                Part::Caption => &mut chat.caption,
+                Part::Comment => &mut chat.comment,
+            };
+            if *own == now {
+                *own = was;
+            }
             chat.rewrite(part, now);
         }
     }
@@ -763,6 +805,18 @@ impl Work {
             live.now = now.into();
             live.since = Instant::now();
         });
+    }
+
+    /// Пока идёт `work`, окно показывает его на самом посте.
+    async fn touching<T>(&self, touch: Touch, work: impl Future<Output = T>) -> T {
+        self.edit_live(|live| live.on.push(touch.clone()));
+        let done = work.await;
+        self.edit_live(|live| {
+            if let Some(at) = live.on.iter().position(|other| other.is_same(&touch)) {
+                live.on.remove(at);
+            }
+        });
+        done
     }
 
     /// Сделанное остаётся в чате строкой: следующее действие её не затирает.
@@ -1306,7 +1360,7 @@ impl Work {
         loop {
             match llm.chat(messages, tools, |_| {}).await {
                 Err(LlmError::Offline) => {
-                    self.now("Нет связи, жду");
+                    self.now(texts::OFFLINE);
                     sleep(Duration::from_secs(10)).await;
                 }
                 answer => {
@@ -1936,6 +1990,7 @@ impl Work {
             Ok(new)
         })?;
         if is_changed {
+            self.edit_live(|live| live.wrote = Some((part.into(), Instant::now())));
             let part = short(part);
             let mut running = self.agents.running();
             match running.get_mut(&self.chat_id).filter(|running| running.run == self.run) {
@@ -2017,6 +2072,9 @@ impl Work {
         if chat.caption == caption && chat.comment == comment {
             return Ok(());
         }
+        // Текст, который не меняли, мог написать человек: его слова не правим.
+        let fresh = |now, was: String| if now == was { "" } else { now };
+        let (caption, comment) = (fresh(caption, chat.caption), fresh(comment, chat.comment));
         let found = texts::problems(caption, comment, &self.store.about(chat.client_id));
         let mut fixes = self.text_fixes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if found.is_empty() || *fixes == MAX_TEXT_FIXES {
@@ -2026,9 +2084,9 @@ impl Work {
         bail!("перепиши подпись живее: {}", found.join("; "))
     }
 
-    async fn render(&self, scene: Scene, dir: std::path::PathBuf) -> Result<Scene> {
+    async fn render(&self, scene: Scene, dir: PathBuf, told: &reel::Told<'_>) -> Result<Scene> {
         let client_id = self.store.chat(self.chat_id)?.client_id;
-        hand::build(self.store.clone(), client_id, scene, dir).await
+        hand::build(self.store.clone(), client_id, scene, dir, told).await
     }
 
     async fn listen(&self, asked: Listen) -> Result<Done, Failed> {
@@ -2175,7 +2233,7 @@ impl Work {
         for (i, idea) in asked.ideas.into_iter().take(3).enumerate() {
             let dir = format!("ideas-{set}-{}", i + 1);
             let scene = self
-                .render(idea.scene, self.store.chat_dir(self.chat_id).join(&dir))
+                .render(idea.scene, self.store.chat_dir(self.chat_id).join(&dir), &|_, _| {})
                 .await
                 .with_context(|| format!("заход «{}»", idea.title))?;
             ideas.push(Idea { title: idea.title, scene, caption: idea.caption, comment: idea.comment, dir });
@@ -2185,11 +2243,44 @@ impl Work {
         Ok(Done::Over(asked.say))
     }
 
-    async fn build(&self, asked: AskedBuild) -> Result<Done, Failed> {
-        self.check_text(&asked.caption, &asked.comment)?;
-        let parent = self.store.chat(self.chat_id)?.version;
+    async fn build(&self, mut asked: AskedBuild) -> Result<Done, Failed> {
+        let chat = self.store.chat(self.chat_id)?;
+        // Не прислала текст — оставила прежний. Стирает его только пустая строка.
+        // Человек мог открыть другую версию: тексты берём у той, от которой идёт сборка.
+        let base = *media::lock(&self.base);
+        let mut own = (chat.caption, chat.comment);
+        if let Some(n) = base.filter(|_| base != chat.version) {
+            own = self.store.version(self.chat_id, n)?.texts.unwrap_or(own);
+        }
+        let caption = asked.caption.take().unwrap_or(own.0);
+        let comment = asked.comment.take().unwrap_or(own.1);
+        self.check_text(&caption, &comment)?;
         let build = self.store.new_build(self.chat_id);
-        let scene = self.render(asked.scene, build.clone()).await?;
+        let touch = Touch::Build { dir: build.clone(), reel: None };
+        self.touching(touch, self.add_build(asked, build, chat.version, (caption, comment))).await
+    }
+
+    async fn add_build(
+        &self,
+        asked: AskedBuild,
+        build: PathBuf,
+        parent: Option<u32>,
+        (caption, comment): (String, String),
+    ) -> Result<Done, Failed> {
+        let told = |scene: &Scene, now: u8| {
+            self.edit_live(|live| {
+                for touch in &mut live.on {
+                    if let Touch::Build { dir, reel } = touch
+                        && *dir == build
+                    {
+                        let reel =
+                            reel.get_or_insert_with(|| Reel { scene: Arc::new(scene.clone()), percent: now });
+                        reel.percent = reel.percent.max(now);
+                    }
+                }
+            });
+        };
+        let scene = self.render(asked.scene, build.clone(), &told).await?;
         let version = Version { parent, note: asked.note.clone(), scene, ..Version::default() };
         // Метки, поставленные во время сборки, относятся к кадрам прежней версии.
         self.store.edit_chat(self.chat_id, Chat::park_marks)?;
@@ -2198,8 +2289,7 @@ impl Work {
         let n = self.store.add_version(self.chat_id, version, &build)?;
         *media::lock(&self.base) = Some(n);
         let seen = *media::lock(&self.seen);
-        let is_kept =
-            self.store.edit_chat(self.chat_id, |chat| set_texts(chat, seen, asked.caption, asked.comment))?;
+        let is_kept = self.store.edit_chat(self.chat_id, |chat| set_texts(chat, seen, caption, comment))?;
         self.show(Message::Version { n, note: asked.note, by_hand: false });
         let kept =
             if is_kept { " Его правка текста осталась на месте." } else { "" };
@@ -2234,6 +2324,10 @@ impl Work {
         let client_id = self.store.chat(self.chat_id)?.client_id;
         let paths: Result<Vec<_>> =
             asked.references.iter().take(4).map(|name| self.store.file(client_id, name)).collect();
+        let redrawn = match &paths {
+            Ok(paths) if asked.kind == ImageKind::Edit => paths.clone(),
+            _ => Vec::new(),
+        };
         let references = spawn_blocking(move || {
             paths?.iter().map(|path| render::small_jpeg(path, 1536)).collect::<Result<Vec<_>>>()
         })
@@ -2265,7 +2359,8 @@ impl Work {
             if asked.kind == ImageKind::Edit { texts::EDIT_QUESTION } else { texts::IMAGE_QUESTION };
         let ask = order_of(call, &llm, question, &references);
         let llm = self.for_order(&llm, &ask);
-        let Some(drawn) = self.paid(&ask, llm.image(&asked.prompt, &references, aspect)).await? else {
+        let drawing = self.touching(Touch::Photo(redrawn), llm.image(&asked.prompt, &references, aspect));
+        let Some(drawn) = self.paid(&ask, drawing).await? else {
             return Ok(Done::Ask(ask));
         };
         let drawn = drawn.map_err(refused)?;
@@ -2699,10 +2794,8 @@ struct AskedBuild {
     title: String,
     note: String,
     scene: Scene,
-    #[serde(default)]
-    caption: String,
-    #[serde(default)]
-    comment: String,
+    caption: Option<String>,
+    comment: Option<String>,
 }
 
 /// Каждое слово с пробелом впереди, поэтому «всем» не находится в «совсем».
@@ -3000,6 +3093,12 @@ mod tests {
         // Следующая сборка того же ответа идёт уже от третьей версии.
         chat.version = Some(4);
         assert!(set_texts(&mut chat, (seen.0, Some(3)), "ещё одна".into(), "новый".into()));
+        assert_eq!(chat.caption, "человека");
+        // Агент прислал те же слова или промолчал: следующая сборка их всё равно не затрёт.
+        chat.version = Some(5);
+        assert!(set_texts(&mut chat, (seen.0, Some(4)), "человека".into(), "новый".into()));
+        chat.version = Some(6);
+        assert!(set_texts(&mut chat, (seen.0, Some(5)), "старая".into(), "новый".into()));
         assert_eq!(chat.caption, "человека");
     }
 
