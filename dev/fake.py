@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -411,8 +412,13 @@ def photos():
 
 class Insta:
     """Поддельный Graph API. POST /insta/break {"code": 190} ломает публикации, {"code": 0} чинит,
-    {"code": 0, "lost": true} публикует, но теряет один ответ, {"code": 0, "mute": true} ломает только комментарии."""
+    {"code": 0, "lost": true} публикует, но теряет один ответ, {"code": 0, "mute": true} ломает только комментарии.
+
+    Остальные ключи: "cut": N обрывает N-й запрос отсюда, с "after": true уже после работы, "hold": N держит ответ на него
+    20 секунд; "slow": N — столько проверок файл ещё обрабатывается; "forget": true — статус контейнеров неизвестен,
+    списки пусты; "refuse": true — человек отказал на странице входа. GET /insta показывает всё, что вышло."""
     containers, posts, comments, broken, lost, mute = {}, [], [], 0, False, False
+    calls, cut, after, hold, slow, forget, refuse = [], 0, False, 0, 0, False, False
 
 
 def recolor(png):
@@ -460,10 +466,16 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         parts, query = url.path.split("/")[2:], {k: v[0] for k, v in parse_qs(url.query).items()}
         if parts == ["dialog", "oauth"]:
+            given = "error=access_denied" if Insta.refuse else "code=ok"
             self.send_response(302)
-            self.send_header("Location", f"{query['redirect_uri']}?code=ok&state={query['state']}")
+            self.send_header("Location", f"{query['redirect_uri']}?{given}&state={query['state']}")
             self.send_header("Content-Length", "0")
             self.end_headers()
+            return
+        Insta.calls.append(f"{method} {'/'.join(parts)}")
+        n = len(Insta.calls)
+        if n == Insta.cut and not Insta.after:
+            self.hang_up()
             return
         if Insta.broken and method == "POST":
             self.send_json(400, {"error": {"code": Insta.broken, "message": "Поломка"}})
@@ -473,8 +485,11 @@ class Handler(BaseHTTPRequestHandler):
         elif parts == ["me", "accounts"]:
             answer = {"data": [{"access_token": "page-token", "instagram_business_account": {
                 "id": "777", "username": "petlya.wool"}}]}
+        elif parts == ["me", "assigned_instagram_accounts"]:
+            answer = {"data": [{"id": "777", "username": "petlya.wool"}]}
         elif parts[-1] == "media_publish":
-            Insta.posts.append(Insta.containers[body["creation_id"]] | {"id": f"m{len(Insta.posts) + 1}"})
+            Insta.posts.append(Insta.containers[body["creation_id"]] | {
+                "id": f"m{len(Insta.posts) + 1}", "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime())})
             Insta.containers[body["creation_id"]]["published"] = True
             answer = {"id": Insta.posts[-1]["id"]}
             if Insta.lost:
@@ -485,11 +500,14 @@ class Handler(BaseHTTPRequestHandler):
             for field in ("image_url", "video_url"):
                 if field in body:
                     with urllib.request.urlopen(body[field]) as file:
-                        body = body | {"bytes": len(file.read())}
+                        data = file.read()
+                        body = body | {"bytes": len(data), "sha": hashlib.sha256(data).hexdigest()}
             answer = {"id": f"c{len(Insta.containers) + 1}"}
             Insta.containers[answer["id"]] = body
-        elif parts[-1] == "media":
-            answer = {"data": [{"id": p["id"], "caption": p.get("caption", "")} for p in Insta.posts]}
+        elif parts[-1] in ("media", "stories"):
+            is_story = parts[-1] == "stories"
+            answer = {"data": [{"id": p["id"], "caption": p.get("caption", ""), "timestamp": p["timestamp"]} for p in Insta.posts
+                               if (p.get("media_type") == "STORIES") == is_story and not Insta.forget]}
         elif parts[-1] == "comments":
             if method == "POST" and Insta.mute:
                 self.send_json(400, {"error": {"code": 100, "message": "Комментарии закрыты"}})
@@ -503,10 +521,25 @@ class Handler(BaseHTTPRequestHandler):
             answer = {"business_discovery": {"username": "petlya.wool", "followers_count": 4120, "media_count": 96, "media": {
                 "data": [{"caption": "Вяжем сами. Не колется.", "like_count": 210, "comments_count": 14}]}}}
         elif parts[0] in Insta.containers:
-            answer = {"status_code": "PUBLISHED" if Insta.containers[parts[0]].get("published") else "FINISHED"}
+            container = Insta.containers[parts[0]]
+            container["asked"] = container.get("asked", 0) + 1
+            if Insta.forget and container.get("published"):
+                self.send_json(400, {"error": {"code": 24, "error_subcode": 2207008, "message": "Нет такого контейнера"}})
+                return
+            is_ready = container["asked"] > Insta.slow
+            answer = {"status_code": "PUBLISHED" if container.get("published") else "FINISHED" if is_ready else "IN_PROGRESS"}
         else:
             answer = {"permalink": f"https://www.instagram.com/p/{parts[0]}/"}
+        if n == Insta.cut:
+            self.hang_up()
+            return
+        if n == Insta.hold:
+            time.sleep(20)
         self.send_json(200, answer)
+
+    def hang_up(self):
+        self.close_connection = True
+        self.connection.shutdown(socket.SHUT_RDWR)
 
     def do_GET(self):
         path = urlparse(self.path).path
@@ -524,7 +557,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
         elif path == "/insta":
-            self.send_json(200, {"posts": Insta.posts, "comments": Insta.comments, "containers": Insta.containers})
+            self.send_json(200, {"posts": Insta.posts, "comments": Insta.comments, "containers": Insta.containers,
+                                 "calls": Insta.calls})
         elif path.endswith("/images/search"):
             self.send_json(200, {"results": [
                 {"title": n, "url": f"https://example.com/{i}", "properties": {"url": f"{SITE}/{i}.jpg"}}
@@ -570,6 +604,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/insta/break":
             Insta.broken, Insta.lost, Insta.mute = body["code"], body.get("lost", False), body.get("mute", False)
+            seen = len(Insta.calls)
+            Insta.cut, Insta.hold = (body.get(name, 0) and body[name] + seen for name in ("cut", "hold"))
+            Insta.after, Insta.slow = body.get("after", False), body.get("slow", 0)
+            Insta.forget, Insta.refuse = body.get("forget", False), body.get("refuse", False)
             self.send_json(200, {})
             return
         if self.path == "/auth/break":
