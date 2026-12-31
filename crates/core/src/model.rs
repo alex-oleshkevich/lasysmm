@@ -440,6 +440,9 @@ impl Part {
 pub enum Fix {
     Retry,
     Settings,
+    /// Ключ, счёт или поиск: другой раздел настроек.
+    Connections,
+    Publishing,
     Resume,
     Login,
 }
