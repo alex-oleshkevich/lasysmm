@@ -342,7 +342,7 @@ pub fn chat_rows<V: 'static>(
         lines.push(Line::Note(note.into()));
     }
     lines.push(Line::Action("Добавить провайдера…".into(), Pick::Connect));
-    layout.borrow_mut().show(&words, all, lines.iter().map(Line::text));
+    layout.borrow_mut().show(&words, lines.iter().map(Line::text));
 
     lines
         .into_iter()
@@ -395,22 +395,22 @@ pub fn chat_rows<V: 'static>(
 /// Что сейчас стоит в меню: клик сразу после того, как строки переехали сами, не выбирает модель.
 #[derive(Default)]
 pub struct Layout {
-    asked: (String, Option<String>),
+    words: String,
     rows: Vec<String>,
     moved: Option<Instant>,
 }
 
 impl Layout {
-    fn show<'a>(&mut self, words: &str, all: Option<&str>, rows: impl Iterator<Item = &'a str>) {
-        let asked = (words.to_owned(), all.map(str::to_owned));
+    fn show<'a>(&mut self, words: &str, rows: impl Iterator<Item = &'a str>) {
         let rows: Vec<String> = rows.map(str::to_owned).collect();
-        if asked != self.asked {
-            // Строки поменял сам человек: поиском или «Все модели».
+        if words != self.words {
+            // Строки поменял сам человек, набирая поиск.
             self.moved = None;
         } else if !self.rows.is_empty() && rows != self.rows {
             self.moved = Some(Instant::now());
         }
-        (self.asked, self.rows) = (asked, rows);
+        self.words = words.to_owned();
+        self.rows = rows;
     }
 
     fn has_just_moved(&self) -> bool {
