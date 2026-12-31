@@ -154,6 +154,8 @@ pub struct Trace {
     spots: Rc<RefCell<HashMap<Spot, Bounds<Pixels>>>>,
     glide: Rc<RefCell<Option<Glide>>>,
     pub wrote: Option<(String, Instant)>,
+    /// Последняя версия, до которой дошёл сам чат: в списке новая бывает раньше.
+    known: Option<u32>,
 }
 
 fn passed(since: Instant) -> f32 {
@@ -343,13 +345,18 @@ fn walk(shown: &[Shown], ms: f32, step: f32, is_still: bool, key: usize, view: &
 }
 
 impl Workspace {
-    /// Сверяет окно с работой агента после каждого её шага. `known` — последняя версия до этого шага.
-    pub fn follow_agent(&mut self, before: &[Chat], known: u32, cx: &mut Context<Self>) {
+    /// Сверяет окно с работой агента после каждого её шага.
+    pub fn follow_agent(&mut self, before: &[Chat], cx: &mut Context<Self>) {
         self.follow_about(cx);
         let live = self.live(cx);
         let Some(chat) = self.chat() else { return };
         let (id, version, words) = (chat.id, chat.version, words_of(chat));
         let was = before.iter().find(|was| was.id == id);
+        let known = self
+            .trace
+            .known
+            .unwrap_or_else(|| self.versions.iter().map(|version| version.n).max().unwrap_or(0));
+        self.trace.known = Some(known.max(version.unwrap_or(0)));
         let find = |n: u32| self.versions.iter().find(|version| version.n == n);
         let mut is_new = false;
         if let Some(was) = was

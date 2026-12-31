@@ -1,5 +1,5 @@
 use crate::model::{Clip, Format, Layer, Part, Scene, Slide, Subtitle, Text};
-use crate::render;
+use crate::{cut, render};
 
 pub const MOVED: &str = "Кусок переставлен";
 
@@ -99,6 +99,7 @@ pub fn changes(old: &Scene, new: &Scene) -> Vec<Change> {
     let (mut old, mut new) = (old.clone(), new.clone());
     old.part_ids();
     new.part_ids();
+    follow(&old, &mut new);
     if new.is_video() { reel(&old, &new) } else { slides(&old, &new) }
 }
 
@@ -202,13 +203,22 @@ fn reel(old: &Scene, new: &Scene) -> Vec<Change> {
     let same: [fn(&Subtitle, &Subtitle) -> bool; 3] =
         [|a, b| a == b, |a, b| a.text == b.text, |a, b| a.from_ms < b.to_ms && b.from_ms < a.to_ms];
     let lines = pairs(&old.subtitles, &new.subtitles, &same);
+    let is_near = |line: &Subtitle, (from, to): (u64, u64)| {
+        line.from_ms.abs_diff(from) < cut::MIN_MS && line.to_ms.abs_diff(to) < cut::MIN_MS
+    };
     for (j, line) in new.subtitles.iter().enumerate() {
         match lines[j] {
             None => found.push(change(None, Some(Place::Line(j)), "Новая фраза")),
             Some(i) if old.subtitles[i].text != line.text => {
                 found.push(change(Some(Place::Line(i)), Some(Place::Line(j)), "Другие слова"));
             }
-            _ => {}
+            Some(i) => {
+                let was = (old.subtitles[i].from_ms, old.subtitles[i].to_ms);
+                let carried = cut::span(&old.clips, &new.clips, was.0, was.1);
+                if !is_near(line, was) && !carried.is_some_and(|carried| is_near(line, carried)) {
+                    found.push(change(Some(Place::Line(i)), Some(Place::Line(j)), "Фраза сдвинута"));
+                }
+            }
         }
     }
     found.extend(
@@ -255,5 +265,11 @@ mod tests {
         assert_eq!(follow(&old, &mut new), [Some(2), Some(0), Some(1)]);
         assert_eq!(new.clips.iter().map(|clip| clip.id).collect::<Vec<_>>(), [3, 1, 2]);
         assert_eq!(changes(&old, &old), []);
+        let mut longer = old.clone();
+        longer.subtitles[0].to_ms = 1_800;
+        assert_eq!(
+            changes(&old, &longer),
+            [change(Some(Place::Line(0)), Some(Place::Line(0)), "Фраза сдвинута")]
+        );
     }
 }

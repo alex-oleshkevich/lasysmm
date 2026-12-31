@@ -438,7 +438,6 @@ impl Workspace {
         let wanted = self.client.as_ref().map(|client| client.id).or(hub.settings.last_client);
         self.client =
             self.clients.iter().find(|client| Some(client.id) == wanted).or(self.clients.first()).cloned();
-        let known = self.versions.iter().map(|version| version.n).max().unwrap_or(0);
         self.versions = match self.place {
             Place::Chat(id) => hub.store.versions(id).unwrap_or_default(),
             _ => Vec::new(),
@@ -448,7 +447,7 @@ impl Workspace {
         if self.place == Place::Library {
             self.refresh_library(cx);
         }
-        self.follow_agent(&before, known, cx);
+        self.follow_agent(&before, cx);
         self.refresh_stage(window, cx);
         self.refresh_release(window, cx);
         let (messages, lines) = self.lines(cx);

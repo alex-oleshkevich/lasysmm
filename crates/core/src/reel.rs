@@ -45,10 +45,17 @@ pub async fn build(
     fs::create_dir_all(&part.0)?;
 
     let (place, is_by_hand) = (part.0.clone(), told.is_none());
-    let (scene, command) = spawn_blocking(move || {
+    let (scene, sources, music) = spawn_blocking(move || {
         let sources = scene.clips.iter().map(|clip| open(&file(&clip.file)?)).collect::<Result<Vec<_>>>()?;
         let music = scene.music.as_ref().map(|music| file(&music.file)).transpose()?;
-        let scene = arrange(scene, &sources, is_by_hand)?;
+        anyhow::Ok((arrange(scene, &sources, is_by_hand)?, sources, music))
+    })
+    .await??;
+    // Порядок кусков человек видит до того, как нарисованы субтитры.
+    if let Some(told) = told {
+        told(&scene, 0);
+    }
+    let (scene, command) = spawn_blocking(move || {
         let command = prepare(&scene, &sources, music.as_deref(), &place)?;
         anyhow::Ok((scene, command))
     })
@@ -59,7 +66,6 @@ pub async fn build(
             told(&scene, (ms * 100 / total).min(99) as u8);
         }
     };
-    done(0);
     ffmpeg(command, done).await?;
 
     let (video, place) = (part.0.join("video.mp4"), part.0.clone());
