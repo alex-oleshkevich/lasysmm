@@ -97,6 +97,12 @@ def ideas(files):
     }
 
 
+def texts(said):
+    """Подпись и комментарий, которые сейчас на посте."""
+    found = re.search(r"^Подпись: (.*?)\nПервый комментарий: (.*?)(?=\n\n(?:Метки|Файлы|Приписка)|\Z)", said, re.M | re.S)
+    return found.groups() if found else (CAPTION, COMMENT)
+
+
 def current(text):
     found = re.findall(r"^Сборка: (.*)$", text, re.M)
     return json.loads(found[-1]) if found else None
@@ -150,6 +156,24 @@ def answer(messages):
                 "note": "подпись короче", "scene": current(said), "comment": COMMENT,
                 "caption": "Шарф, который не хочется снимать даже дома.\n\n#шарфручнойработы #меринос #вяжемсами"})]
         return "Подпись короче.", []
+
+    if "хештеги в" in words and "комментарий" in words and current(said):
+        if not results:
+            caption, comment = texts(said)
+            body, _, tags = caption.partition("\n\n#")
+            return "Переношу хештеги.", [("build", {"note": "хештеги в комментарии", "scene": current(said),
+                "caption": body, "comment": f"{comment}\n\n#{tags}"})]
+        return "Хештеги теперь в первом комментарии.", []
+    # Модель забыла прислать комментарий: прежний должен остаться.
+    if "другие хештеги" in words and current(said):
+        if not results:
+            return "Меняю хештеги.", [("build", {"note": "другие хештеги", "scene": current(said),
+                "caption": "Шарф, который не хочется снимать.\n\n#теплыйшарф #вязание"})]
+        return "Хештеги новые.", []
+    if "без текстов" in words and current(said):
+        if not results:
+            return "Убираю тексты.", [("build", {"note": "без текстов", "scene": current(said), "caption": "", "comment": ""})]
+        return "Текстов нет.", []
 
     if "записи" in words and "речь" in words:
         return "300-1900 вяжем сами\n2100-3900 меринос не колется", []

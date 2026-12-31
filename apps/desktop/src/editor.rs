@@ -8,7 +8,7 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::window_paddings;
-use lasysmm_core::model::{Format, Layer, Mark, Scene, Status};
+use lasysmm_core::model::{Chat, Format, Layer, Mark, Part, Scene, Status};
 use lasysmm_core::render::MAX_SLIDES;
 
 use crate::app::{BAR, Menu, Workspace};
@@ -23,6 +23,11 @@ use crate::ui;
 pub const FIELD: f32 = 250.0;
 const PIN: f32 = 28.0;
 const STRIP: f32 = 121.0;
+/// Кнопки, две строки подписи и строка комментария под снимком.
+const FOOT: f32 = 112.0;
+const PENCIL: f32 = 26.0;
+const ADD_CAPTION: &str = "Добавить подпись и хештеги";
+const ADD_COMMENT: &str = "Добавить комментарий";
 
 /// Открытое поле у точки: метки ещё нет, пока не нажали Enter.
 pub struct Field {
@@ -74,7 +79,7 @@ impl Workspace {
             self.tall_frame(&scene, height * 9.0 / 16.0, height, room_w, cx)
         } else {
             let below = if is_carousel { 24.0 } else { 86.0 };
-            let height = (room_h - panel - 26.0 - below - 52.0 - 92.0).min((room_w - 40.0) / 0.8).max(200.0);
+            let height = (room_h - panel - 26.0 - below - 52.0 - FOOT).min((room_w - 40.0) / 0.8).max(200.0);
             self.post_card(&scene, height * 0.8, height, room_w, cx)
         };
 
@@ -251,7 +256,7 @@ impl Workspace {
             .child(self.frame(picture.into_any_element(), &self.layers(cx), width, height, room_w, cx))
             .child(
                 div()
-                    .h(px(92.0))
+                    .h(px(FOOT))
                     .px(px(12.0))
                     .pt(px(11.0))
                     .text_size(px(13.0))
@@ -265,7 +270,7 @@ impl Workspace {
                             .children(dots)
                             .child(icons(&["bookmark"]).justify_end()),
                     )
-                    .child(self.caption(&name, &chat.caption, width, cx)),
+                    .child(self.texts(&name, chat, width, cx)),
             )
             .children(self.caption_form(height, cx))
     }
@@ -309,7 +314,10 @@ impl Workspace {
                     ),
             )
         } else {
-            let words = chat.caption.split_whitespace().collect::<Vec<_>>().join(" ");
+            let or = |words: String, empty: &str| if words.is_empty() { empty.to_owned() } else { words };
+            let has_caption = !chat.caption.trim().is_empty();
+            let caption = or(one_line(&chat.caption), ADD_CAPTION);
+            let comment = or(one_line(&chat.comment), ADD_COMMENT);
             over.child(div().absolute().bottom_0().w_full().h(px(height * 0.36)).bg(shade(true)))
                 .child(
                     div()
@@ -322,13 +330,24 @@ impl Workspace {
                         .gap(px(8.0))
                         .child(who(24.0))
                         .child(
+                            // Промах между строк не должен ставить метку на кадр.
                             div()
-                                .id("caption")
-                                .truncate()
-                                .cursor_pointer()
-                                .child(ui::text(words))
                                 .block_mouse_except_scroll()
-                                .on_click(cx.listener(|view, _, window, cx| view.open_caption(window, cx))),
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    self.text_row("caption", Part::Caption, cx)
+                                        .child(div().min_w_0().truncate().child(ui::text(caption)))
+                                        // Без подписи карандаш лишний: на узком кадре он обрезал бы приглашение.
+                                        .children(
+                                            has_caption.then(|| ui::icon("pencil", 14.0, white).flex_none()),
+                                        ),
+                                )
+                                .child(
+                                    self.text_row("comment", Part::Comment, cx)
+                                        .child(div().min_w_0().truncate().child(ui::text(comment))),
+                                ),
                         ),
                 )
                 .child(
@@ -859,20 +878,55 @@ fn pin_place(mark: &Mark, width: f32, height: f32) -> Option<(f32, f32)> {
 }
 
 impl Workspace {
-    fn caption(&self, name: &str, text: &str, width: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// Подпись и первый комментарий под снимком: клик открывает правку на своём поле.
+    fn texts(&self, name: &str, chat: &Chat, width: f32, cx: &mut Context<Self>) -> Div {
+        let c = colors(cx);
         // Две строки по 13 пикселей: дальше «ещё», как в ленте.
-        let room = ((width - 24.0) / 7.3 * 2.0) as usize;
+        let room = ((width - 24.0 - PENCIL) / 7.3 * 2.0) as usize;
+        let room = room.saturating_sub(name.chars().count() + 17).max(16);
+        let caption = match one_line(&chat.caption) {
+            words if words.is_empty() => div().text_color(c.dim).child(ui::text(ADD_CAPTION)),
+            words => caption(name, &words, room, cx),
+        };
+        let comment = match one_line(&chat.comment) {
+            words if words.is_empty() => div().text_color(c.dim).child(ui::text(ADD_COMMENT)),
+            words => {
+                div().child(ui::text(format!("{name} {words}")).highlights([(0..name.len(), semibold())]))
+            }
+        };
         div()
-            .id("caption")
+            .mt(px(9.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                self.text_row("caption", Part::Caption, cx)
+                    .child(div().flex_1().min_w_0().max_h(px(36.0)).overflow_hidden().child(caption))
+                    .child(ui::icon("pencil", 16.0, c.dim).flex_none().mt(px(1.0))),
+            )
+            .child(self.text_row("comment", Part::Comment, cx).child(comment.flex_1().min_w_0().truncate()))
+    }
+
+    fn text_row(&self, id: &'static str, part: Part, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id(id)
+            .flex()
+            .gap(px(PENCIL - 16.0))
             .cursor_pointer()
-            .child(caption(name, text, room.saturating_sub(name.chars().count() + 17).max(16), cx))
-            .on_click(cx.listener(|view, _, window, cx| view.open_caption(window, cx)))
+            .on_click(cx.listener(move |view, _, window, cx| view.open_caption(part, window, cx)))
     }
 }
 
-fn caption(name: &str, text: &str, room: usize, cx: &Context<Workspace>) -> Div {
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn semibold() -> gpui::HighlightStyle {
+    gpui::HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() }
+}
+
+fn caption(name: &str, words: &str, room: usize, cx: &Context<Workspace>) -> Div {
     let c = colors(cx);
-    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let short: String = words.chars().take(room).collect();
     let is_cut = short.len() < words.len();
     let shown = if is_cut {
@@ -883,13 +937,10 @@ fn caption(name: &str, text: &str, room: usize, cx: &Context<Workspace>) -> Div 
     let line = format!("{name} {shown}{}", if is_cut { "ещё" } else { "" });
     let tail = line.len() - if is_cut { "ещё".len() } else { 0 };
     let styled = ui::text(line.clone()).highlights([
-        (
-            0..name.len(),
-            gpui::HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() },
-        ),
+        (0..name.len(), semibold()),
         (tail..line.len(), gpui::HighlightStyle { color: Some(c.dim), ..Default::default() }),
     ]);
-    div().mt(px(9.0)).child(styled)
+    div().child(styled)
 }
 
 fn shade(is_bottom: bool) -> gpui::Background {
