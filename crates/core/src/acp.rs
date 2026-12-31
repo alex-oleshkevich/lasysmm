@@ -208,16 +208,19 @@ async fn log_in(kind: AcpKind) -> Result<(), Error> {
         }
         // Вход пишется в обычную папку Codex, откуда приложение берёт только его.
         AcpKind::Codex => {
-            Client
+            let mut answer = None;
+            let ended = Client
                 .v1()
                 .on_close(async |_connection| Err(Error::internal_error()))
                 .connect_with(AcpAgent::new(launch), async |connection: ConnectionTo<AcpRole>| {
                     let hello = InitializeRequest::new(ProtocolVersion::V1);
                     connection.send_request(hello).block_task().await?;
                     connection.send_request(AuthenticateRequest::new("chat-gpt")).block_task().await?;
+                    answer = Some(());
                     Ok(())
                 })
-                .await
+                .await;
+            answered(answer, ended)
         }
     }
 }
@@ -301,7 +304,8 @@ async fn session(
     ]);
     let folder = folder.to_owned();
     let started = events.clone();
-    Client
+    let mut answer = None;
+    let ended = Client
         .v1()
         .on_receive_notification(
             async move |notification: SessionNotification, _connection| {
@@ -323,75 +327,89 @@ async fn session(
         )
         .on_close(async |_connection| Err(Error::internal_error()))
         .connect_with(process, async |connection: ConnectionTo<AcpRole>| {
-            let initialized =
-                connection.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
-            let takes_images = initialized.agent_capabilities.prompt_capabilities.image;
-            let _ = started.send(Event::Started);
-            let mut account = None;
-            if prompt.is_none() {
-                // Не все отвечают на этот вопрос: тогда про вход скажет сама сессия.
-                if let Ok(status) = connection.send_request(AuthStatusRequest::new()).block_task().await {
-                    if status.state == AuthState::Unauthenticated {
-                        return Err(Error::auth_required());
+            let talk = async {
+                let initialized =
+                    connection.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
+                let takes_images = initialized.agent_capabilities.prompt_capabilities.image;
+                let _ = started.send(Event::Started);
+                let mut account = None;
+                if prompt.is_none() {
+                    // Не все отвечают на этот вопрос: тогда про вход скажет сама сессия.
+                    if let Ok(status) = connection.send_request(AuthStatusRequest::new()).block_task().await {
+                        if status.state == AuthState::Unauthenticated {
+                            return Err(Error::auth_required());
+                        }
+                        account = status.accounts.first().and_then(account_name);
                     }
-                    account = status.accounts.first().and_then(account_name);
                 }
-            }
-            let request = NewSessionRequest::new(folder)
-                .mcp_servers(vec![McpServer::Stdio(bridge)])
-                .meta(session_options(kind));
-            let session = connection.send_request(request).block_task().await?;
-            let options = session.config_options.as_deref().unwrap_or_default();
-            let offered = model_option(options);
-            let Some(prompt) = prompt else {
-                return Ok((account, offered.map(|(_, models)| models).unwrap_or_default()));
-            };
-            let not_asking = || Error::internal_error().data(NOT_ASKING);
-            match kind {
-                // Claude Code может начать в режиме из настроек человека, где он решает сам.
-                AcpKind::Claude => {
-                    let ask = SetSessionModeRequest::new(session.session_id.clone(), CLAUDE_MODE);
-                    connection.send_request(ask).block_task().await?;
-                }
-                AcpKind::Codex => {
-                    let current = session.modes.as_ref().map(|modes| modes.current_mode_id.0.to_string());
-                    let chosen = mode_option(options);
-                    let mut reported = current.into_iter().chain(chosen.map(|(_, value)| value)).peekable();
-                    if reported.peek().is_none() {
-                        let id = mode_id(options).ok_or_else(not_asking)?;
-                        let value = SessionConfigValueId::new(CODEX_MODE);
-                        let ask = SetSessionConfigOptionRequest::new(session.session_id.clone(), id, value);
-                        let answer = connection.send_request(ask).block_task().await?;
-                        if mode_option(&answer.config_options).is_none_or(|(_, mode)| mode != CODEX_MODE) {
+                let request = NewSessionRequest::new(folder)
+                    .mcp_servers(vec![McpServer::Stdio(bridge)])
+                    .meta(session_options(kind));
+                let session = connection.send_request(request).block_task().await?;
+                let options = session.config_options.as_deref().unwrap_or_default();
+                let offered = model_option(options);
+                let Some(prompt) = prompt else {
+                    return Ok((account, offered.map(|(_, models)| models).unwrap_or_default()));
+                };
+                let not_asking = || Error::internal_error().data(NOT_ASKING);
+                match kind {
+                    // Claude Code может начать в режиме из настроек человека, где он решает сам.
+                    AcpKind::Claude => {
+                        let ask = SetSessionModeRequest::new(session.session_id.clone(), CLAUDE_MODE);
+                        connection.send_request(ask).block_task().await?;
+                    }
+                    AcpKind::Codex => {
+                        let current = session.modes.as_ref().map(|modes| modes.current_mode_id.0.to_string());
+                        let chosen = mode_option(options);
+                        let mut reported =
+                            current.into_iter().chain(chosen.map(|(_, value)| value)).peekable();
+                        if reported.peek().is_none() {
+                            let id = mode_id(options).ok_or_else(not_asking)?;
+                            let value = SessionConfigValueId::new(CODEX_MODE);
+                            let ask =
+                                SetSessionConfigOptionRequest::new(session.session_id.clone(), id, value);
+                            let answer = connection.send_request(ask).block_task().await?;
+                            if mode_option(&answer.config_options).is_none_or(|(_, mode)| mode != CODEX_MODE)
+                            {
+                                return Err(not_asking());
+                            }
+                        } else if reported.any(|mode| mode != CODEX_MODE) {
                             return Err(not_asking());
                         }
-                    } else if reported.any(|mode| mode != CODEX_MODE) {
-                        return Err(not_asking());
                     }
                 }
-            }
-            if let Some(model) = model {
-                let (id, _) = offered
-                    .filter(|(_, models)| models.iter().any(|offered| offered.id == model.id))
-                    .ok_or_else(|| Error::internal_error().data(NO_MODEL))?;
-                let value = SessionConfigValueId::new(model.id.clone());
-                let ask = SetSessionConfigOptionRequest::new(session.session_id.clone(), id, value);
-                // Claude Code отказывает и в модели из своего списка.
-                connection.send_request(ask).block_task().await.map_err(|error| {
-                    let is_signed_out = error.code == ErrorCode::AuthRequired;
-                    if is_signed_out { error } else { Error::internal_error().data(NO_MODEL) }
-                })?;
-            }
-            let blocks = prompt.iter().filter_map(|part| block(part, takes_images)).collect::<Vec<_>>();
-            let request = PromptRequest::new(session.session_id, blocks);
-            let response = connection.send_request(request).block_task().await?;
-            match response.stop_reason {
-                StopReason::EndTurn => Ok((None, Vec::new())),
-                StopReason::Cancelled => Err(Error::internal_error().data(REFUSED)),
-                _ => Err(Error::internal_error()),
-            }
+                if let Some(model) = model {
+                    let (id, _) = offered
+                        .filter(|(_, models)| models.iter().any(|offered| offered.id == model.id))
+                        .ok_or_else(|| Error::internal_error().data(NO_MODEL))?;
+                    let value = SessionConfigValueId::new(model.id.clone());
+                    let ask = SetSessionConfigOptionRequest::new(session.session_id.clone(), id, value);
+                    // Claude Code отказывает и в модели из своего списка.
+                    connection.send_request(ask).block_task().await.map_err(|error| {
+                        let is_signed_out = error.code == ErrorCode::AuthRequired;
+                        if is_signed_out { error } else { Error::internal_error().data(NO_MODEL) }
+                    })?;
+                }
+                let blocks = prompt.iter().filter_map(|part| block(part, takes_images)).collect::<Vec<_>>();
+                let request = PromptRequest::new(session.session_id, blocks);
+                let response = connection.send_request(request).block_task().await?;
+                match response.stop_reason {
+                    StopReason::EndTurn => Ok((None, Vec::new())),
+                    StopReason::Cancelled => Err(Error::internal_error().data(REFUSED)),
+                    _ => Err(Error::internal_error()),
+                }
+            };
+            answer = Some(talk.await?);
+            Ok(())
         })
-        .await
+        .await;
+    answered(answer, ended)
+}
+
+/// Ответ получен — дальше не важно, чем кончил агент: дописывая уведомление в уже закрытый канал, он
+/// выходит с ошибкой.
+fn answered<T>(answer: Option<T>, ended: Result<(), Error>) -> Result<T, Error> {
+    answer.ok_or_else(|| ended.err().unwrap_or_else(Error::internal_error))
 }
 
 // «Отменено» Codex понимает как «прервать ход», поэтому сначала обычный отказ. На правку файла он и отказом прерывает.
