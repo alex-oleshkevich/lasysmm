@@ -1172,7 +1172,7 @@ impl Work {
                 () = &mut slow, if is_waiting && end.is_none() => {
                     is_waiting = false;
                     self.now(&match kind {
-                        AcpKind::Claude => format!("Запускаю {}. В первый раз он скачивается пару минут", kind.name()),
+                        AcpKind::Claude => format!("Запускаю {}, впервые это долго", kind.name()),
                         AcpKind::Codex => format!("{} запускается дольше обычного", kind.name()),
                     });
                     continue;
