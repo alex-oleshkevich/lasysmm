@@ -59,6 +59,24 @@ docker run -d --restart unless-stopped -p 8080:8080 -v lasysmm:/data \
 
 Порт 8080 отдаёт обычный http, https ставит ваш прокси, например Caddy.
 
+### Общий сервер на Cloudflare
+
+`apps/cloud` — тот же сервер для многих людей сразу: Worker, D1 и R2. Каждое приложение само получает у него личный
+ключ. Чтобы выложить его под своим адресом:
+
+```sh
+cd apps/cloud && npm ci
+npx wrangler login
+npx wrangler d1 create lasysmm           # id впишите в wrangler.jsonc
+npx wrangler r2 bucket create lasysmm    # R2 сначала включают в кабинете Cloudflare
+npx wrangler secret put META_APP_SECRET
+openssl rand -base64 32 | npx wrangler secret put TOKEN_KEY
+npm run deploy
+```
+
+В `wrangler.jsonc` впишите ещё `PUBLIC_URL`, `META_APP_ID` и `META_CONFIG_ID`. Приложение узнаёт адрес при сборке:
+`LASYSMM_CLOUD_URL=https://ваш-адрес cargo build --release`.
+
 ## Чужие тексты
 
 Скиллы агента в `crates/core/skills` взяты из открытых репозиториев и сокращены. `image` и `video` написал

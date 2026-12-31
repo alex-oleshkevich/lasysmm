@@ -69,6 +69,8 @@ pub struct Trouble {
     pub is_lost: bool,
     /// Срок прошёл, а сервер молчит.
     pub is_silent: bool,
+    /// Команда ушла в Инстаграм, а вышел ли пост, сервер не узнал. Второй раз выкладывает только человек.
+    pub is_unknown: bool,
     /// Пора выкладывать самому.
     pub is_due: bool,
 }
@@ -419,7 +421,7 @@ pub enum Message {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Part {
     Caption,
@@ -440,6 +442,9 @@ impl Part {
 pub enum Fix {
     Retry,
     Settings,
+    /// Ключ, счёт или поиск: другой раздел настроек.
+    Connections,
+    Publishing,
     Resume,
     Login,
 }

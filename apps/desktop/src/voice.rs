@@ -4,11 +4,12 @@ use std::time::{Duration, Instant};
 use gpui::{AnyElement, Context, Window, div, prelude::*, px};
 use lasysmm_core::RUNTIME;
 use lasysmm_core::llm::{Llm, LlmError};
+use lasysmm_core::model::Fix;
 use lasysmm_core::spend::Meter;
 use lasysmm_core::voice::{Recorder, join};
 
 use crate::app::{Place, Workspace};
-use crate::chat::clock;
+use crate::chat::{clock, page_of};
 use crate::hub::hub;
 use crate::theme::colors;
 use crate::ui;
@@ -41,7 +42,7 @@ pub struct Trouble {
     /// Запись остаётся, чтобы не диктовать заново.
     wav: Option<Vec<u8>>,
     text: String,
-    needs_settings: bool,
+    fix: Fix,
     at: Target,
 }
 
@@ -100,7 +101,7 @@ impl Workspace {
         }
         self.troubles.remove(&at.key);
         if hub(cx).settings.voice.is_none() {
-            return self.fail_voice(None, "Не выбрана модель для голоса".into(), true, at, cx);
+            return self.fail_voice(None, "Не выбрана модель для голоса".into(), Fix::Settings, at, cx);
         }
         match Recorder::start() {
             Ok(recorder) => {
@@ -118,7 +119,7 @@ impl Workspace {
                 .detach();
                 cx.notify();
             }
-            Err(error) => self.fail_voice(None, error.to_string(), false, at, cx),
+            Err(error) => self.fail_voice(None, error.to_string(), Fix::Retry, at, cx),
         }
     }
 
@@ -150,11 +151,11 @@ impl Workspace {
         &mut self,
         wav: Option<Vec<u8>>,
         text: String,
-        needs_settings: bool,
+        fix: Fix,
         at: Target,
         cx: &mut Context<Self>,
     ) {
-        self.troubles.insert(at.key, Trouble { wav, text, needs_settings, at });
+        self.troubles.insert(at.key, Trouble { wav, text, fix, at });
         cx.notify();
     }
 
@@ -178,7 +179,7 @@ impl Workspace {
         let at = voice.at;
         match recorder.finish() {
             Ok(tail) => voice.queue.extend(tail),
-            Err(error) => self.fail_voice(None, error.to_string(), false, at, cx),
+            Err(error) => self.fail_voice(None, error.to_string(), Fix::Retry, at, cx),
         }
         self.ask_next(window, cx);
         cx.notify();
@@ -244,22 +245,16 @@ impl Workspace {
                 self.ask_next(window, cx);
             }
             Some(Err(error)) => {
-                let needs_settings = error.needs_settings();
-                self.stop_at(phrase, error.to_string(), needs_settings, cx);
+                let fix = error.fix();
+                self.stop_at(phrase, error.to_string(), fix, cx);
             }
-            None => self.stop_at(phrase, "Запись не разобралась".into(), false, cx),
+            None => self.stop_at(phrase, "Запись не разобралась".into(), Fix::Retry, cx),
         }
         cx.notify();
     }
 
     /// Фраза не разобралась: запись кончается, а всё нераспознанное ждёт «Повторить» одним куском.
-    fn stop_at(
-        &mut self,
-        phrase: Option<Vec<u8>>,
-        text: String,
-        needs_settings: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn stop_at(&mut self, phrase: Option<Vec<u8>>, text: String, fix: Fix, cx: &mut Context<Self>) {
         let Some(mut voice) = self.voice.take() else { return };
         if let Some((recorder, _)) = voice.recorder.take()
             && let Ok(tail) = recorder.finish()
@@ -268,7 +263,7 @@ impl Workspace {
         }
         self.close_warning = None;
         let rest = join(phrase.into_iter().chain(voice.queue));
-        self.fail_voice(Some(rest), text, needs_settings, voice.at, cx);
+        self.fail_voice(Some(rest), text, fix, voice.at, cx);
     }
 
     fn put_said(&mut self, said: &str, at: Target, window: &mut Window, cx: &mut Context<Self>) {
@@ -410,8 +405,7 @@ impl Workspace {
     pub fn voice_trouble(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let trouble = self.troubles.get(&self.draft_key())?;
         let c = colors(cx);
-        let (text, has_wav, needs_settings) =
-            (trouble.text.clone(), trouble.wav.is_some(), trouble.needs_settings);
+        let (text, has_wav, page) = (trouble.text.clone(), trouble.wav.is_some(), page_of(trouble.fix));
         let card = div()
             .p(px(10.0))
             .rounded(px(12.0))
@@ -421,10 +415,10 @@ impl Workspace {
             .items_center()
             .gap(px(8.0))
             .child(div().flex_1().min_w_0().text_color(c.bad).child(ui::text(text)))
-            .when(needs_settings, |card| {
+            .when(page.is_some(), |card| {
                 card.child(
                     ui::outlined("voice-settings", "Открыть настройки", cx)
-                        .on_click(|_, _, cx| crate::settings::open(cx)),
+                        .on_click(move |_, _, cx| crate::settings::open(page, cx)),
                 )
             })
             .when(has_wav, |card| {

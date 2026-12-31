@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::keys;
+use crate::model::Fix;
 use crate::settings::Model;
 use crate::spend::{Charge, Kind, Meter, cost};
 
@@ -51,11 +52,24 @@ pub enum LlmError {
     Unheard,
     #[error("{0}")]
     Keychain(String),
+    #[error(transparent)]
+    Acp(#[from] crate::acp::AcpError),
 }
 
 impl LlmError {
     pub fn needs_settings(&self) -> bool {
-        matches!(self, Self::NoModel | Self::Key | Self::Money | Self::Keychain(_))
+        match self {
+            Self::Acp(error) => error.needs_settings(),
+            _ => matches!(self, Self::NoModel | Self::Key | Self::Money | Self::Keychain(_)),
+        }
+    }
+
+    pub fn fix(&self) -> Fix {
+        match self {
+            Self::Key | Self::Money | Self::Keychain(_) => Fix::Connections,
+            _ if self.needs_settings() => Fix::Settings,
+            _ => Fix::Retry,
+        }
     }
 
     /// Заказ не приняли: денег он точно не стоил, и «Повторить» может отправить тот же самый.

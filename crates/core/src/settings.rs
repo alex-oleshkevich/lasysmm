@@ -24,6 +24,8 @@ pub struct Settings {
     /// Разбирает надиктованное.
     pub voice: Option<Model>,
     pub search: Search,
+    /// Кто отвечает в чате вместо модели агента. Темам и памяти модель агента всё равно нужна.
+    pub acp: Option<AcpKind>,
     /// Выключено — в расписании напоминания, посты человек выкладывает сам.
     pub publishes: bool,
     /// Выключено — из разговоров ничего само не запоминается.
@@ -102,12 +104,44 @@ pub enum Theme {
     Dark,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpKind {
+    Claude,
+    Codex,
+}
+
+impl AcpKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+        }
+    }
+
+    pub(crate) fn program(self) -> &'static str {
+        match self {
+            Self::Claude => "npx",
+            Self::Codex => "codex-acp",
+        }
+    }
+
+    pub(crate) fn sign_in(self) -> &'static str {
+        match self {
+            Self::Claude => "claude auth login",
+            Self::Codex => "npx -y @openai/codex login",
+        }
+    }
+}
+
 impl Settings {
     pub fn load(root: &Path) -> Self {
-        std::fs::read(root.join("settings.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        let read = std::fs::read(root.join("settings.json")).ok();
+        let mut settings: Self =
+            read.and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        // Прежний выпуск включал публикацию и без сервера: посты не вышли бы ни сами, ни с напоминанием.
+        settings.publishes &= settings.server.is_some();
+        settings
     }
 
     pub fn save(&self, root: &Path) -> Result<()> {
@@ -118,6 +152,12 @@ impl Settings {
 /// Другой адрес нужен проверкам; в выпуске ключ уходит только самому сервису.
 pub(crate) fn address(name: &str, real: &str) -> String {
     if cfg!(debug_assertions) { std::env::var(name).unwrap_or_else(|_| real.into()) } else { real.into() }
+}
+
+/// Общий сервер публикации. Пусто — сборка сделана без него, и такого выбора в настройках нет.
+pub fn cloud() -> Option<String> {
+    let url = address("LASYSMM_CLOUD_URL", option_env!("LASYSMM_CLOUD_URL").unwrap_or_default());
+    (!url.is_empty()).then_some(url)
 }
 
 pub fn openrouter() -> String {

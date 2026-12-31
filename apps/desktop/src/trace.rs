@@ -11,7 +11,7 @@ use gpui::{
 };
 use lasysmm_core::agent::{Live, Touch};
 use lasysmm_core::diff::{self, Change, Place as Part};
-use lasysmm_core::model::{Chat, Mark, Message, Scene};
+use lasysmm_core::model::{Chat, Mark, Message, Part as Words, Scene};
 use lasysmm_core::texts::OFFLINE;
 
 use crate::app::Workspace;
@@ -44,7 +44,7 @@ fn ink() -> Hsla {
 /// Место, которое само запоминает, где его нарисовали.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Spot {
-    Caption,
+    Words(Words),
     Slide(usize),
     Clip(usize),
     Line(usize),
@@ -120,7 +120,7 @@ struct Replay {
     n: u32,
     since: Instant,
     old: Scene,
-    caption: String,
+    words: [(Words, String); 2],
     changes: Vec<Change>,
     marks: Vec<(usize, Mark)>,
     /// Перестановку уже видели на дорожках, пока ролик собирался.
@@ -155,6 +155,10 @@ fn passed(since: Instant) -> f32 {
 
 fn mix(a: f32, b: f32, k: f32) -> f32 {
     a + (b - a) * k
+}
+
+fn words_of(chat: &Chat) -> [(Words, String); 2] {
+    [(Words::Caption, chat.caption.clone()), (Words::Comment, chat.comment.clone())]
 }
 
 /// Отмеченное в сообщениях, на которые агент ещё не ответил.
@@ -318,7 +322,7 @@ impl Workspace {
         self.follow_about(cx);
         let live = self.live(cx);
         let Some(chat) = self.chat() else { return };
-        let (id, version, caption) = (chat.id, chat.version, chat.caption.clone());
+        let (id, version, words) = (chat.id, chat.version, words_of(chat));
         let was = before.iter().find(|was| was.id == id);
         let find = |n: u32| self.versions.iter().find(|version| version.n == n);
         let mut is_new = false;
@@ -333,7 +337,7 @@ impl Workspace {
                 n,
                 since: Instant::now(),
                 old: old.scene.clone(),
-                caption: was.caption.clone(),
+                words: words_of(was),
                 changes: diff::changes(&old.scene, &new.scene),
                 marks: sent_marks(was),
                 was_shown: self.trace.planned(Some(from)).is_some(),
@@ -347,16 +351,22 @@ impl Workspace {
         {
             replay.is_answered = true;
         }
-        // Подпись ложится в чат на миг позже версии.
+        // Подпись и комментарий ложатся в чат на миг позже версии.
         if let Some(replay) = self.trace.replay.as_mut().filter(|replay| Some(replay.n) == version)
-            && replay.caption != caption
             && passed(replay.since) < SHOW
-            && !replay.changes.iter().any(|change| change.to == Some(Part::Caption))
         {
-            let from = (!replay.caption.is_empty()).then_some(Part::Caption);
-            replay
-                .changes
-                .push(Change { from, to: Some(Part::Caption), what: "Подпись изменена" });
+            for ((part, old), (_, new)) in replay.words.iter_mut().zip(words) {
+                if *old != new {
+                    let place = Part::Words(*part);
+                    let from = (!old.is_empty()).then(|| place.clone());
+                    let what = match part {
+                        Words::Caption => "Подпись изменена",
+                        Words::Comment => "Комментарий изменён",
+                    };
+                    replay.changes.push(Change { from, to: Some(place), what });
+                    *old = new;
+                }
+            }
         }
         self.follow_plan(live.as_ref(), version);
         if is_new {
@@ -427,7 +437,7 @@ impl Workspace {
             Part::Photo(i) => on(*i, At::Frame),
             Part::Text(i, layer) => on(*i, At::Share(layer.x, layer.y, layer.w, layer.h)),
             Part::Slide(i) => At::Spot(Spot::Slide(*i)),
-            Part::Caption => At::Spot(Spot::Caption),
+            Part::Words(part) => At::Spot(Spot::Words(*part)),
             Part::Clip(_) => row(0),
             Part::Line(_) | Part::Lines => row(1),
             Part::Music => row(2),
@@ -444,7 +454,7 @@ impl Workspace {
             });
             // У фото и подписи прежнее место то же самое: пунктир лёг бы под рамку.
             let from = change.from.as_ref().filter(|part| {
-                !matches!(part, Part::Photo(_) | Part::Caption | Part::Lines | Part::Music)
+                !matches!(part, Part::Photo(_) | Part::Words(_) | Part::Lines | Part::Music)
                     || change.to.is_none()
             });
             (from.map(|part| self.at(part, old, total)), to, change.what)

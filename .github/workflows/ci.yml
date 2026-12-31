@@ -61,3 +61,18 @@ jobs:
           name: window
           path: window.tar
           retention-days: 3
+
+  cloud:
+    name: Cloudflare Worker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/cloud
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm ci
+      - run: npm run check
+      - run: npm test

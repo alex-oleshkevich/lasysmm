@@ -1,0 +1,524 @@
+//! Перенесено из video-editor, `crates/agent`.
+
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::v1::schema::{
+    ContentBlock, EnvVariable, ErrorCode, ImageContent, InitializeRequest, McpServer, McpServerStdio,
+    NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions, SessionConfigValueId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason,
+    TextContent,
+};
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent as AcpRole, Client, Error};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use rmcp::handler::server::ServerHandler;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock as ToolContent, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::service::{RequestContext, ServiceExt};
+use rmcp::{ErrorData, RoleServer};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc as events, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::llm::Call;
+use crate::settings::{AcpKind, address};
+
+/// С этим первым аргументом агент запускает приложение, чтобы дотянуться до инструментов.
+pub const TOOLS_ARGUMENT: &str = "agent-tools";
+const SERVER_NAME: &str = "lasysmm";
+const ADDRESS_VARIABLE: &str = "LASYSMM_TOOLS_ADDRESS";
+const TOKEN_VARIABLE: &str = "LASYSMM_TOOLS_TOKEN";
+const CLAUDE_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp@0.119.2";
+/// В этом режиме Claude Code спрашивает, а не решает сам.
+const CLAUDE_MODE: &str = "default";
+/// Другие режимы Codex дают ему писать или отвечать за человека.
+const CODEX_MODE: &str = "read-only";
+const SHELL_TIMEOUT: Duration = Duration::from_secs(5);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+const TOOL_TIMEOUT: u64 = 1800;
+const NOT_ASKING: &str = "the agent is not in its asking mode";
+const BAD_CONFIG: &str = "cannot check Codex configuration";
+const REFUSED: &str = "the agent gave up after a refusal";
+
+#[derive(Debug, thiserror::Error)]
+pub enum AcpError {
+    #[error(
+        "Нет программы {0}. Для Claude Code нужен Node.js, для Codex — «npm install -g @agentclientprotocol/codex-acp»"
+    )]
+    NoProgram(&'static str),
+    #[error("Войдите в {0}: в терминале «{1}»")]
+    SignIn(&'static str, &'static str),
+    #[error("{0} не перешёл в режим, где он спрашивает. Приложение ему ничего не послало")]
+    NotAsking(&'static str),
+    #[error("Не получилось проверить настройки Codex")]
+    Config,
+    #[error("{0} попросил то, что ему нельзя, и остановил ход")]
+    Refused(&'static str),
+    #[error("{0} остановился с ошибкой")]
+    Stopped(&'static str),
+}
+
+impl AcpError {
+    pub fn needs_settings(&self) -> bool {
+        matches!(self, Self::NoProgram(_) | Self::SignIn(..) | Self::NotAsking(_))
+    }
+}
+
+pub(crate) enum Event {
+    Text(String),
+    /// Ответ: вышло ли и что прочитать, в виде частей сообщения.
+    Call(Call, oneshot::Sender<(bool, Vec<Value>)>),
+}
+
+/// Один ход: новый процесс, вся переписка одним запросом. Брошенное будущее убивает процесс.
+pub(crate) async fn turn(
+    kind: AcpKind,
+    folder: &Path,
+    tools: &[Value],
+    prompt: Vec<Value>,
+    events: events::UnboundedSender<Event>,
+) -> Result<(), AcpError> {
+    std::fs::create_dir_all(folder).map_err(|_| AcpError::Stopped(kind.name()))?;
+    session(kind, folder, tools, prompt, events).await.map_err(|error| {
+        // В тексте ошибки бывает вывод агента: в журнал он не идёт.
+        let data = error.data.as_ref().map(Value::to_string).unwrap_or_default();
+        if data.contains(NOT_ASKING) {
+            AcpError::NotAsking(kind.name())
+        } else if data.contains(REFUSED) {
+            AcpError::Refused(kind.name())
+        } else if data.contains(BAD_CONFIG) {
+            AcpError::Config
+        } else if error.code == ErrorCode::AuthRequired {
+            AcpError::SignIn(kind.name(), kind.sign_in())
+        } else if data.contains("os error 2)") || data.contains("program not found") {
+            AcpError::NoProgram(kind.program())
+        } else {
+            AcpError::Stopped(kind.name())
+        }
+    })
+}
+
+async fn session(
+    kind: AcpKind,
+    folder: &Path,
+    tools: &[Value],
+    prompt: Vec<Value>,
+    events: events::UnboundedSender<Event>,
+) -> Result<(), Error> {
+    let process = AcpAgent::new(program_config(kind, folder).await?);
+    let internal = |error: io::Error| Error::internal_error().data(error.to_string());
+    let server = ToolServer::start(tools, events.clone()).await.map_err(internal)?;
+    let program = std::env::current_exe().map_err(internal)?;
+    let bridge = McpServerStdio::new(SERVER_NAME, program).args(vec![TOOLS_ARGUMENT.to_owned()]).env(vec![
+        EnvVariable::new(ADDRESS_VARIABLE, server.address.clone()),
+        EnvVariable::new(TOKEN_VARIABLE, server.token.clone()),
+    ]);
+    let folder = folder.to_owned();
+    Client
+        .v1()
+        .on_receive_notification(
+            async move |notification: SessionNotification, _connection| {
+                if let SessionUpdate::AgentMessageChunk(chunk) = notification.update
+                    && let ContentBlock::Text(content) = chunk.content
+                {
+                    let _ = events.send(Event::Text(content.text));
+                }
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_request(
+            // Свои инструменты разрешены заранее, всё остальное агенту нельзя.
+            async move |request: RequestPermissionRequest, responder, _connection| {
+                responder.respond(RequestPermissionResponse::new(refusal(request)))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_close(async |_connection| Err(Error::internal_error()))
+        .connect_with(process, async |connection: ConnectionTo<AcpRole>| {
+            let initialized =
+                connection.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
+            let takes_images = initialized.agent_capabilities.prompt_capabilities.image;
+            let request = NewSessionRequest::new(folder)
+                .mcp_servers(vec![McpServer::Stdio(bridge)])
+                .meta(session_options(kind));
+            let session = connection.send_request(request).block_task().await?;
+            let options = session.config_options.as_deref().unwrap_or_default();
+            let not_asking = || Error::internal_error().data(NOT_ASKING);
+            match kind {
+                // Claude Code может начать в режиме из настроек человека, где он решает сам.
+                AcpKind::Claude => {
+                    let ask = SetSessionModeRequest::new(session.session_id.clone(), CLAUDE_MODE);
+                    connection.send_request(ask).block_task().await?;
+                }
+                AcpKind::Codex => {
+                    let current = session.modes.as_ref().map(|modes| modes.current_mode_id.0.to_string());
+                    let chosen = mode_option(options);
+                    let mut reported = current.into_iter().chain(chosen.map(|(_, value)| value)).peekable();
+                    if reported.peek().is_none() {
+                        let id = mode_id(options).ok_or_else(not_asking)?;
+                        let value = SessionConfigValueId::new(CODEX_MODE);
+                        let ask = SetSessionConfigOptionRequest::new(session.session_id.clone(), id, value);
+                        let answer = connection.send_request(ask).block_task().await?;
+                        if mode_option(&answer.config_options).is_none_or(|(_, mode)| mode != CODEX_MODE) {
+                            return Err(not_asking());
+                        }
+                    } else if reported.any(|mode| mode != CODEX_MODE) {
+                        return Err(not_asking());
+                    }
+                }
+            }
+            let blocks = prompt.iter().filter_map(|part| block(part, takes_images)).collect::<Vec<_>>();
+            let request = PromptRequest::new(session.session_id, blocks);
+            let response = connection.send_request(request).block_task().await?;
+            match response.stop_reason {
+                StopReason::EndTurn => Ok(()),
+                StopReason::Cancelled => Err(Error::internal_error().data(REFUSED)),
+                _ => Err(Error::internal_error()),
+            }
+        })
+        .await
+}
+
+// «Отменено» Codex понимает как «прервать ход», поэтому сначала обычный отказ. На правку файла он и отказом прерывает.
+fn refusal(request: RequestPermissionRequest) -> RequestPermissionOutcome {
+    let once = request.options.into_iter().find(|option| option.kind == PermissionOptionKind::RejectOnce);
+    once.map_or(RequestPermissionOutcome::Cancelled, |option| {
+        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option.option_id))
+    })
+}
+
+fn mode_id(options: &[SessionConfigOption]) -> Option<agent_client_protocol::v1::schema::SessionConfigId> {
+    options
+        .iter()
+        .find(|option| option.category == Some(SessionConfigOptionCategory::Mode))
+        .map(|option| option.id.clone())
+}
+
+fn mode_option(options: &[SessionConfigOption]) -> Option<(SessionConfigSelectOptions, String)> {
+    let option = options.iter().find(|option| option.category == Some(SessionConfigOptionCategory::Mode))?;
+    let SessionConfigKind::Select(select) = &option.kind else { return None };
+    Some((select.options.clone(), select.current_value.0.to_string()))
+}
+
+/// Часть сообщения в виде OpenAI, как её собирает приложение.
+fn block(part: &Value, takes_images: bool) -> Option<ContentBlock> {
+    if let Some(text) = part["text"].as_str() {
+        return Some(ContentBlock::Text(TextContent::new(text)));
+    }
+    let (mime, data) = data_url(part["image_url"]["url"].as_str()?)?;
+    takes_images.then(|| ContentBlock::Image(ImageContent::new(data, mime)))
+}
+
+fn data_url(url: &str) -> Option<(&str, &str)> {
+    url.strip_prefix("data:")?.split_once(";base64,")
+}
+
+// Инструменты Claude Code, настройки человека, хуки, CLAUDE.md и его MCP-серверы остаются снаружи, а переписку
+// клиента агент у себя не хранит. Без ephemeral Codex придумывает ходу заголовок разговором без наших запретов,
+// без title Claude пишет свой заголовок из переписки в ~/.claude/sessions.
+fn session_options(kind: AcpKind) -> Map<String, Value> {
+    let meta = match kind {
+        AcpKind::Codex => json!({ "codex": { "ephemeral": true } }),
+        AcpKind::Claude => json!({
+            "claudeCode": {
+                "options": {
+                    "tools": [],
+                    "allowedTools": [format!("mcp__{SERVER_NAME}")],
+                    "settingSources": [],
+                    "strictMcpConfig": true,
+                    "allowDangerouslySkipPermissions": false,
+                    "settings": { "disableAllHooks": true, "autoMemoryEnabled": false },
+                    "persistSession": false,
+                    "title": SERVER_NAME,
+                }
+            }
+        }),
+    };
+    meta.as_object().cloned().unwrap_or_default()
+}
+
+#[derive(Deserialize)]
+struct CodexServer {
+    name: String,
+}
+
+async fn program_config(kind: AcpKind, folder: &Path) -> Result<AcpAgentConfig, Error> {
+    // Первый раз спрашивает оболочку: остановленный ход не должен этого ждать.
+    let path = tokio::task::spawn_blocking(login_path).await.ok().flatten();
+    // Другая программа нужна проверкам.
+    let program = address("LASYSMM_ACP_PROGRAM", kind.program());
+    let mut launch = AcpAgentConfig::new(&program);
+    if let Some(path) = path {
+        launch = launch.env("PATH", path);
+    }
+    if kind == AcpKind::Claude {
+        return Ok(launch.args(vec!["-y".to_owned(), CLAUDE_PACKAGE.to_owned()]));
+    }
+
+    let failed = || Error::internal_error().data(BAD_CONFIG);
+    let home = codex_home(folder).map_err(|_| failed())?;
+    let launch = launch.env("INITIAL_AGENT_MODE", CODEX_MODE).env("CODEX_HOME", home);
+    let mut servers = Map::new();
+    let current = std::env::current_dir().map_err(|_| failed())?;
+    for folder in [current.as_path(), folder] {
+        let mut inventory = tokio::process::Command::new(launch.command());
+        inventory
+            .args(["cli", "-c", "features.plugins=false", "-c", "features.remote_plugin=false"])
+            .args(["-c", "features.apps=false", "mcp", "list", "--json"])
+            .current_dir(folder)
+            .envs(launch.environment())
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = inventory.spawn().map_err(|error| Error::internal_error().data(error.to_string()))?;
+        let stdout = child.stdout.take().ok_or_else(failed)?;
+        let configured = tokio::time::timeout(CONFIG_TIMEOUT, async {
+            let mut output = Vec::new();
+            stdout.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut output).await.map_err(|_| failed())?;
+            if output.len() as u64 > MAX_CONFIG_BYTES || !child.wait().await.map_err(|_| failed())?.success()
+            {
+                return Err(failed());
+            }
+            serde_json::from_slice::<Vec<CodexServer>>(&output).map_err(|_| failed())
+        })
+        .await
+        .map_err(|_| failed())??;
+        servers.extend(configured.into_iter().map(|server| (server.name, json!({ "enabled": false }))));
+    }
+    if servers.contains_key(SERVER_NAME) {
+        return Err(failed());
+    }
+    servers.insert(
+        SERVER_NAME.into(),
+        json!({ "default_tools_approval_mode": "approve", "tool_timeout_sec": TOOL_TIMEOUT }),
+    );
+    let config = json!({
+        "agents": { "enabled": false },
+        "approval_policy": "on-request",
+        "web_search": "disabled",
+        "hooks": {},
+        "notify": [],
+        "project_doc_max_bytes": 0,
+        "mcp_servers": servers,
+        "features": {
+            "apps": false, "browser_use": false, "code_mode": false, "code_mode_only": false,
+            "computer_use": false, "hooks": false, "host_skills_read": false,
+            "image_generation": false, "in_app_browser": false,
+            "memories": false, "multi_agent": false, "multi_agent_v2": false, "plugin_hooks": false,
+            "plugins": false, "remote_plugin": false, "shell_snapshot": false, "shell_tool": false,
+            "skip_host_skill_discovery": true, "unified_exec": false, "view_image": false
+        }
+    });
+    Ok(launch.env("CODEX_CONFIG", config.to_string()))
+}
+
+// Своя папка Codex: личные настройки, AGENTS.md и notify человека в неё не попадают. Вход — ссылкой на его файл.
+fn codex_home(folder: &Path) -> io::Result<String> {
+    let own = folder.join("codex");
+    std::fs::create_dir_all(&own)?;
+    let theirs = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".codex")))
+        .ok_or(io::ErrorKind::NotFound)?;
+    let link = own.join("auth.json");
+    let target = theirs.join("auth.json");
+    // Верную ссылку не трогаем: два чата начинают ход одновременно.
+    if std::fs::read_link(&link).is_ok_and(|current| current == target) {
+        return own.into_os_string().into_string().map_err(|_| io::ErrorKind::InvalidData.into());
+    }
+    if link.is_symlink() {
+        std::fs::remove_file(&link)?;
+    }
+    if !link.exists()
+        && let Err(error) = std::os::unix::fs::symlink(target, &link)
+        && error.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(error);
+    }
+    own.into_os_string().into_string().map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+/// PATH из оболочки входа: приложению, открытому из меню или Finder, достаётся короткий, без npm.
+fn login_path() -> Option<&'static str> {
+    static LOGIN_PATH: OnceLock<Option<String>> = OnceLock::new();
+    LOGIN_PATH
+        .get_or_init(|| {
+            // Из терминала PATH уже верный, а интерактивная оболочка забрала бы терминал.
+            if io::stdin().is_terminal() {
+                return None;
+            }
+            ask_shell()
+        })
+        .as_deref()
+}
+
+fn ask_shell() -> Option<String> {
+    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
+    let mut child = Command::new(shell)
+        .args(["-l", "-i", "-c", "echo; echo lasysmm-path; /usr/bin/printenv PATH"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let output = BufReader::new(child.stdout.take()?.take(MAX_CONFIG_BYTES));
+    // Свой поток: оставленная профилем программа может держать вывод открытым.
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let path =
+            output.split(b'\n').map_while(Result::ok).skip_while(|line| line != b"lasysmm-path").nth(1);
+        let _ = sender.send(path);
+    });
+    let path = receiver.recv_timeout(SHELL_TIMEOUT).ok().flatten();
+    let _ = child.kill();
+    let _ = child.wait();
+    String::from_utf8(path?).ok().filter(|path| !path.is_empty())
+}
+
+#[derive(Clone)]
+struct Tools {
+    tools: Arc<[Tool]>,
+    events: events::UnboundedSender<Event>,
+}
+
+impl ServerHandler for Tools {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(self.tools.to_vec()))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let call = Call {
+            id: String::new(),
+            name: request.name.to_string(),
+            arguments: Value::Object(request.arguments.unwrap_or_default()).to_string(),
+        };
+        let (reply, answer) = oneshot::channel();
+        let closed = || ErrorData::internal_error("the turn is over", None);
+        self.events.send(Event::Call(call, reply)).map_err(|_| closed())?;
+        let (is_done, parts) = answer.await.map_err(|_| closed())?;
+        let content = parts
+            .iter()
+            .filter_map(|part| match part["text"].as_str() {
+                Some(text) => Some(ToolContent::text(text)),
+                None => data_url(part["image_url"]["url"].as_str()?)
+                    .map(|(mime, data)| ToolContent::image(data.to_owned(), mime.to_owned())),
+            })
+            .collect();
+        let result = if is_done { CallToolResult::success(content) } else { CallToolResult::error(content) };
+        Ok(result.into())
+    }
+}
+
+fn tool(described: &Value) -> Option<Tool> {
+    let function = &described["function"];
+    Some(Tool::new(
+        function["name"].as_str()?.to_owned(),
+        function["description"].as_str().unwrap_or_default().to_owned(),
+        Arc::new(function["parameters"].as_object()?.clone()),
+    ))
+}
+
+/// Где слушают инструменты и секрет, который мост называет первым. Живёт один ход.
+struct ToolServer {
+    address: String,
+    token: String,
+    listening: JoinHandle<()>,
+}
+
+impl ToolServer {
+    async fn start(tools: &[Value], events: events::UnboundedSender<Event>) -> io::Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let address = listener.local_addr()?.to_string();
+        let mut secret = [0; 32];
+        getrandom::fill(&mut secret).map_err(io::Error::other)?;
+        let token = STANDARD.encode(secret);
+        let expected = format!("{token}\n");
+        let tools = Tools { tools: tools.iter().filter_map(tool).collect(), events };
+        let listening = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (expected, tools) = (expected.clone(), tools.clone());
+                tokio::spawn(async move {
+                    let mut hello = vec![0; expected.len()];
+                    let read = tokio::time::timeout(HELLO_TIMEOUT, stream.read_exact(&mut hello)).await;
+                    if !matches!(read, Ok(Ok(_))) || !is_same(&hello, expected.as_bytes()) {
+                        tracing::warn!("чужое подключение к инструментам");
+                        return;
+                    }
+                    if let Ok(service) = tools.serve(stream).await {
+                        let _ = service.waiting().await;
+                    }
+                });
+            }
+        });
+        Ok(Self { address, token, listening })
+    }
+}
+
+impl Drop for ToolServer {
+    fn drop(&mut self) {
+        self.listening.abort();
+    }
+}
+
+/// Время не зависит от того, где расхождение: по нему секрет не узнать.
+fn is_same(left: &[u8], right: &[u8]) -> bool {
+    let difference = left.iter().zip(right).fold(0, |difference, (left, right)| difference | (left ^ right));
+    left.len() == right.len() && std::hint::black_box(difference) == 0
+}
+
+/// Носит байты между агентом и запущенным приложением.
+pub fn run_tools_bridge() -> anyhow::Result<()> {
+    let mut socket = TcpStream::connect(std::env::var(ADDRESS_VARIABLE)?)?;
+    writeln!(socket, "{}", std::env::var(TOKEN_VARIABLE)?)?;
+    let mut to_app = socket.try_clone()?;
+    thread::spawn(move || {
+        let _ = pump(io::stdin().lock(), &mut to_app);
+        let _ = to_app.shutdown(Shutdown::Write);
+    });
+    pump(socket, io::stdout().lock())?;
+    Ok(())
+}
+
+// Не `io::copy`: на Linux он склеивает, и короткое сообщение застревает в ядре.
+fn pump(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let length = from.read(&mut buffer)?;
+        if length == 0 {
+            return Ok(());
+        }
+        to.write_all(&buffer[..length])?;
+        to.flush()?;
+    }
+}

@@ -37,6 +37,7 @@ icons!(
     "mic",
     "music",
     "pause",
+    "pencil",
     "plane",
     "play",
     "plus",

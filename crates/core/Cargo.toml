@@ -26,6 +26,8 @@ sha2 = "0.11"
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+agent-client-protocol = { version = "5.10.0", features = ["process"] }
+rmcp = { version = "3.17.0", default-features = false, features = ["server"] }
 libc = "0.2"
 pdf-extract = "0.12"
 zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }

@@ -1,4 +1,4 @@
-use crate::model::{Clip, Format, Layer, Scene, Slide, Subtitle, Text};
+use crate::model::{Clip, Format, Layer, Part, Scene, Slide, Subtitle, Text};
 use crate::render;
 
 pub const MOVED: &str = "Кусок переставлен";
@@ -15,7 +15,8 @@ pub enum Place {
     /// Вид всех субтитров сразу.
     Lines,
     Music,
-    Caption,
+    /// Подпись или первый комментарий.
+    Words(Part),
 }
 
 /// Одно отличие новой версии. Нет `from` — появилось, нет `to` — исчезло.

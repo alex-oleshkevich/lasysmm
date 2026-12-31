@@ -1,0 +1,31 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "lasysmm",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  // Адреса запросов в журнал не пишутся: в `/callback` приходит код входа.
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
+  "triggers": { "crons": ["* * * * *"] },
+  // Номер базы появится после `wrangler d1 create lasysmm`.
+  "d1_databases": [{ "binding": "DB", "database_name": "lasysmm", "database_id": "00000000-0000-0000-0000-000000000000" }],
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "lasysmm" }],
+  "ratelimits": [
+    { "name": "SIGNUPS", "namespace_id": "1001", "simple": { "limit": 5, "period": 60 } },
+    { "name": "REQUESTS", "namespace_id": "1002", "simple": { "limit": 600, "period": 60 } }
+  ],
+  // Секреты: META_APP_SECRET и TOKEN_KEY (32 случайных байта в base64).
+  "vars": {
+    "PUBLIC_URL": "",
+    "META_APP_ID": "",
+    "META_CONFIG_ID": "",
+    "GRAPH_URL": "https://graph.facebook.com",
+    "DIALOG_URL": "https://www.facebook.com",
+    "USER_BYTES": "2000000000",
+    "ALL_BYTES": "9000000000",
+    "CALLS_PER_RUN": "45",
+    "LEASE_SECONDS": "120",
+    "SETTLE_SECONDS": "120",
+    "RETRY_SECONDS": "60,300,900"
+  }
+}
