@@ -730,17 +730,19 @@ mod tests {
         }
         assert!(asked.windows(3).all(|a| a[2] - a[1] >= a[1] - a[0]), "{asked:?}");
         assert!((5..=11).contains(&asked.len()), "{asked:?}");
-        // «Повторить» и сообщения приложения счёт не обнуляют, слова человека обнуляют.
+        // «Повторить» и сообщения приложения счёт не обнуляют, слова человека возвращают обычную паузу.
         chat.stamp();
         chat.noted_at = chat.said_at - 1;
         assert!(!is_due(&chat, chat.said_at + 900, 0));
         chat.rewrite(Part::Caption, "Пишем на вы".into());
+        chat.is_released = true;
+        assert!(!is_due(&chat, chat.said_at + 890, 0));
         let now = chat.said_at + 900;
         assert!(is_due(&chat, now, 0));
         let said = take_up(&mut chat, now);
         assert!(said.len() == 2 && said[0] == "Фон всегда белый" && said[1].contains("Пишем на вы"));
         put_back(&mut chat, &LlmError::Server(500), now);
-        assert!(!is_due(&chat, now + 890, 0) && is_due(&chat, now + 900, 0));
+        assert!(!is_due(&chat, now + 1790, 0) && is_due(&chat, now + 1800, 0));
         // Оборванный посреди ответ могли посчитать: он не повторяется.
         assert!(!can_repeat(&LlmError::Network) && !can_repeat(&LlmError::Timeout));
     }

@@ -191,7 +191,7 @@ impl Agents {
             }
             chat.stamp();
             if is_typed {
-                chat.failed_notes = 0;
+                chat.failed_notes = chat.failed_notes.min(1);
                 let Draft { parked, models, .. } = std::mem::take(&mut chat.draft);
                 chat.draft = Draft { parked, models, ..Draft::default() };
             }
