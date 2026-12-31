@@ -574,10 +574,7 @@ impl Agents {
         let meter = Meter::chat(store, id);
         let noted: Noted =
             match ask(settings, &meter, OBSERVE, input, tool("noted", &["client", "everyone"])).await {
-                Ok(reply) => {
-                    store.edit_chat(id, |chat| chat.failed_notes = 0)?;
-                    reply.and_then(|reply| serde_json::from_value(reply).ok()).unwrap_or_default()
-                }
+                Ok(reply) => reply.and_then(|reply| serde_json::from_value(reply).ok()).unwrap_or_default(),
                 Err(Failed { error, can_repeat }) => {
                     if can_repeat {
                         store.edit_chat(id, |chat| put_back(chat, &error, self::now()))?;
@@ -589,12 +586,16 @@ impl Agents {
                     return Err(error.into());
                 }
             };
-        if noted.client.is_empty() && noted.everyone.is_empty() {
+        let is_empty = noted.client.is_empty() && noted.everyone.is_empty();
+        let learned = Learned { client: noted.client, everyone: noted.everyone };
+        // Одной записью: закрытое между двумя приложение потеряло бы выписанное.
+        store.edit_chat(id, |chat| {
+            chat.failed_notes = 0;
+            chat.learned = (!is_empty).then_some(learned);
+        })?;
+        if is_empty {
             return Ok(());
         }
-        store.edit_chat(id, |chat| {
-            chat.learned = Some(Learned { client: noted.client, everyone: noted.everyone });
-        })?;
         self.record(settings, id).await
     }
 
