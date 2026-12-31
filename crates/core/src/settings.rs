@@ -136,10 +136,12 @@ impl AcpKind {
 
 impl Settings {
     pub fn load(root: &Path) -> Self {
-        std::fs::read(root.join("settings.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        let read = std::fs::read(root.join("settings.json")).ok();
+        let mut settings: Self =
+            read.and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        // Прежний выпуск включал публикацию и без сервера: посты не вышли бы ни сами, ни с напоминанием.
+        settings.publishes &= settings.server.is_some();
+        settings
     }
 
     pub fn save(&self, root: &Path) -> Result<()> {

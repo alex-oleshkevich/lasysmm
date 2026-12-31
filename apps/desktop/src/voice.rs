@@ -10,6 +10,7 @@ use lasysmm_core::voice::{Recorder, join};
 use crate::app::{Place, Workspace};
 use crate::chat::clock;
 use crate::hub::hub;
+use crate::settings::Page;
 use crate::theme::colors;
 use crate::ui;
 
@@ -424,7 +425,7 @@ impl Workspace {
             .when(needs_settings, |card| {
                 card.child(
                     ui::outlined("voice-settings", "Открыть настройки", cx)
-                        .on_click(|_, _, cx| crate::settings::open(cx)),
+                        .on_click(|_, _, cx| crate::settings::open(Some(Page::Models), cx)),
                 )
             })
             .when(has_wav, |card| {

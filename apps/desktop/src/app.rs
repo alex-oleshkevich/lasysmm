@@ -689,7 +689,7 @@ impl Workspace {
         if draft.text.trim().to_lowercase() == "открой настройки" {
             self.composer.update(cx, |input, cx| input.set_value("", window, cx));
             self.keep_text(cx);
-            crate::settings::open(cx);
+            crate::settings::open(None, cx);
             return;
         }
         let hub = hub(cx).clone();
@@ -1264,7 +1264,7 @@ impl Workspace {
         let settings = self.welcome.is_none().then(|| {
             div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
                 ui::icon_button("settings", "settings", "Настройки", cx)
-                    .on_click(|_, _, cx| crate::settings::open(cx)),
+                    .on_click(|_, _, cx| crate::settings::open(None, cx)),
             )
         });
 
@@ -1568,7 +1568,7 @@ impl Render for Workspace {
             .line_height(px(20.0))
             .font_family(theme::FONT)
             .when(self.welcome.is_none(), |page| {
-                page.on_action(cx.listener(|_, _: &OpenSettings, _, cx| crate::settings::open(cx)))
+                page.on_action(cx.listener(|_, _: &OpenSettings, _, cx| crate::settings::open(None, cx)))
                     .on_action(cx.listener(|view, _: &NewChat, window, cx| {
                         view.go(Place::New, window, cx);
                     }))

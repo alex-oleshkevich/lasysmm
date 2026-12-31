@@ -11,6 +11,7 @@ use lasysmm_core::model::{Fix, Idea, Line, Mark, Message, Part, Reference, Topic
 
 use crate::app::{Edge, Place, Workspace};
 use crate::hub::hub;
+use crate::settings::Page;
 use crate::theme::colors;
 use crate::timeline::pieces;
 use crate::ui;
@@ -375,14 +376,17 @@ impl Workspace {
                 .child(match fix {
                     Fix::Login => ui::outlined(("offer", i), "Войти", cx)
                         .on_click(cx.listener(|view, _, _, cx| view.login(false, None, cx))),
-                    _ => ui::outlined(("offer", i), "Открыть настройки", cx)
-                        .on_click(|_, _, cx| crate::settings::open(cx)),
+                    _ => {
+                        let page = page_of(*fix);
+                        ui::outlined(("offer", i), "Открыть настройки", cx)
+                            .on_click(move |_, _, cx| crate::settings::open(page, cx))
+                    }
                 })
                 .into_any_element(),
             Message::Failure { text, fix } => {
                 let label = match fix {
                     Fix::Retry => "Повторить",
-                    Fix::Settings => "Открыть настройки",
+                    Fix::Settings | Fix::Connections | Fix::Publishing => "Открыть настройки",
                     Fix::Resume => "Продолжить",
                     Fix::Login => "Войти",
                 };
@@ -398,12 +402,14 @@ impl Workspace {
                     .child(div().min_w_0().text_color(c.bad).cursor_text().child(ui::text(text.clone())))
                     .child(ui::outlined(("fix", i), label, cx).on_click(cx.listener(
                         move |view, _, _, cx| match fix {
-                            Fix::Settings => crate::settings::open(cx),
+                            Fix::Settings | Fix::Connections | Fix::Publishing => {
+                                crate::settings::open(page_of(fix), cx)
+                            }
                             Fix::Login => view.login(false, None, cx),
                             Fix::Retry | Fix::Resume => view.retry(cx),
                         },
                     )))
-                    .when(fix == Fix::Settings, |card| card.flex_wrap())
+                    .when(page_of(fix).is_some(), |card| card.flex_wrap())
                     .into_any_element()
             }
         })
@@ -888,4 +894,14 @@ fn summary(actions: &[(&str, bool)]) -> String {
         parts.push(format!("ещё действий: {rest}"));
     }
     parts.join(", ")
+}
+
+/// Раздел настроек, где это чинится.
+fn page_of(fix: Fix) -> Option<Page> {
+    match fix {
+        Fix::Settings => Some(Page::Models),
+        Fix::Connections => Some(Page::Connections),
+        Fix::Publishing => Some(Page::Publishing),
+        Fix::Retry | Fix::Resume | Fix::Login => None,
+    }
 }
