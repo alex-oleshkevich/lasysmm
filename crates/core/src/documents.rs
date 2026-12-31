@@ -50,10 +50,13 @@ pub fn serve() -> bool {
 fn limit_memory() {
     let memory = libc::rlimit { rlim_cur: 2 << 30, rlim_max: 2 << 30 };
     let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // Срок держит родитель, а без него разбор не должен крутиться вечно.
+    let time = libc::rlimit { rlim_cur: PATIENCE.as_secs(), rlim_max: PATIENCE.as_secs() };
     // Отказ не мешает разбору: на Mac предел памяти не поддержан.
     unsafe {
         libc::setrlimit(libc::RLIMIT_AS, &memory);
         libc::setrlimit(libc::RLIMIT_CORE, &none);
+        libc::setrlimit(libc::RLIMIT_CPU, &time);
     }
 }
 

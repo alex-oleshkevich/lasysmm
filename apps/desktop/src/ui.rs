@@ -510,16 +510,31 @@ pub fn file(path: PathBuf) -> ImageSource {
     ImageSource::from(move |window: &mut Window, cx: &mut App| read(&path, window, cx))
 }
 
+/// Разметка читает пару долларов как формулу, а это цены. В коде и голом адресе черта осталась бы видна.
+fn escape_dollars(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut in_code, mut in_url) = (false, false);
+    for (at, c) in text.char_indices() {
+        in_code ^= c == '`';
+        let rest = &text[at..];
+        in_url |= (rest.starts_with("http://") || rest.starts_with("https://")) && !out.ends_with("](");
+        in_url &= !c.is_whitespace();
+        if c == '$' && !in_code && !in_url && !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Текст пишет модель: картинка из сети ушла бы запросом без спроса, а ссылка на файл запустила бы его.
 pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> TextView {
     let is_web = |url: &str| {
         let url = url.to_ascii_lowercase();
         url.starts_with("https://") || url.starts_with("http://")
     };
-    // Разметка читает пару долларов как формулу, а это цены.
     let text: SharedString = text.into();
-    let text = text.replace("\\$", "$").replace('$', "\\$");
-    TextView::markdown(id, text)
+    TextView::markdown(id, escape_dollars(&text))
         .image_source(|_| ImageSource::from(PathBuf::new()))
         .link(move |link, _| is_web(&link.url).then(|| link.clone()))
         .selectable(true)
