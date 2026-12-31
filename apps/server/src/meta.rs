@@ -35,6 +35,7 @@ pub struct Meta {
     dialog: String,
     app_id: String,
     app_secret: String,
+    config_id: String,
     redirect: String,
 }
 
@@ -50,19 +51,30 @@ impl Meta {
             dialog: env("DIALOG_URL", "https://www.facebook.com"),
             app_id: env("META_APP_ID", ""),
             app_secret: env("META_APP_SECRET", ""),
+            config_id: env("META_CONFIG_ID", ""),
             redirect: format!("{public_url}/callback"),
         })
     }
 
     pub fn login_url(&self, state: &str, can_publish: bool) -> String {
         let scope = if can_publish { format!("{READ},{PUBLISH}") } else { READ.into() };
-        let query = [
+        // Новые приложения Meta принимают вместо списка прав номер конфигурации входа.
+        let access = if self.config_id.is_empty() {
+            ("scope", scope.as_str())
+        } else {
+            ("config_id", self.config_id.as_str())
+        };
+        let mut query = vec![
             ("client_id", self.app_id.as_str()),
             ("redirect_uri", &self.redirect),
             ("state", state),
-            ("scope", &scope),
+            access,
             ("response_type", "code"),
         ];
+        // Без этого конфигурация может вернуть ключ после «#», и `/callback` его не увидит.
+        if !self.config_id.is_empty() {
+            query.push(("override_default_response_type", "true"));
+        }
         reqwest::Url::parse_with_params(&format!("{}/{VERSION}/dialog/oauth", self.dialog), query)
             .map(String::from)
             .unwrap_or_default()

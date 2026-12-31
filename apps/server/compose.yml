@@ -1,0 +1,27 @@
+name: lasysmm
+
+services:
+  server:
+    build:
+      context: ../..
+      dockerfile: apps/server/Dockerfile
+    restart: unless-stopped
+    env_file: server.env
+    environment:
+      PUBLIC_URL: https://${DOMAIN:?не задано имя сервера}
+    volumes:
+      - data:/data
+
+  https:
+    image: caddy:2
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${DOMAIN:?не задано имя сервера} --to server:8080
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - certificates:/data
+
+volumes:
+  data:
+  certificates:
