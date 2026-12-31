@@ -45,6 +45,7 @@ export class Meta {
       config_id: this.env.META_CONFIG_ID,
       redirect_uri: `${this.env.PUBLIC_URL}/callback`,
       response_type: "code",
+      override_default_response_type: "true",
       state,
     });
     return `${this.env.DIALOG_URL}/${VERSION}/dialog/oauth?${query}`;

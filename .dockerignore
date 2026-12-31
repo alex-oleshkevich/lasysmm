@@ -3,3 +3,4 @@ target
 .beads
 docs
 apps/server/server.env
+apps/server/.env

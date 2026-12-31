@@ -64,13 +64,17 @@ impl Meta {
         } else {
             ("config_id", self.config_id.as_str())
         };
-        let query = [
+        let mut query = vec![
             ("client_id", self.app_id.as_str()),
             ("redirect_uri", &self.redirect),
             ("state", state),
             access,
             ("response_type", "code"),
         ];
+        // Без этого конфигурация может вернуть ключ после «#», и `/callback` его не увидит.
+        if !self.config_id.is_empty() {
+            query.push(("override_default_response_type", "true"));
+        }
         reqwest::Url::parse_with_params(&format!("{}/{VERSION}/dialog/oauth", self.dialog), query)
             .map(String::from)
             .unwrap_or_default()
