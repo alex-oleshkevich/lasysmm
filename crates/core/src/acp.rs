@@ -125,10 +125,10 @@ pub(crate) async fn turn(
 }
 
 /// Кому ход отказал во входе: новый процесс агента об этом не знает и отвечает, что вход есть.
-static REFUSED: Mutex<Vec<AcpKind>> = Mutex::new(Vec::new());
+static SIGNED_OUT: Mutex<Vec<AcpKind>> = Mutex::new(Vec::new());
 
 fn set_refused(kind: AcpKind, is_refused: bool) {
-    let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut refused = SIGNED_OUT.lock().unwrap_or_else(PoisonError::into_inner);
     refused.retain(|other| *other != kind);
     if is_refused {
         refused.push(kind);
@@ -149,7 +149,7 @@ pub async fn probe(kind: AcpKind, folder: &Path) -> Result<AgentState, AcpError>
     if !tokio::task::spawn_blocking(move || is_installed(&program)).await.unwrap_or(false) {
         return Ok(AgentState::NotInstalled);
     }
-    if REFUSED.lock().unwrap_or_else(PoisonError::into_inner).contains(&kind) {
+    if SIGNED_OUT.lock().unwrap_or_else(PoisonError::into_inner).contains(&kind) {
         return Ok(AgentState::SignedOut);
     }
     std::fs::create_dir_all(folder).map_err(|_| AcpError::Stopped(kind.name()))?;
