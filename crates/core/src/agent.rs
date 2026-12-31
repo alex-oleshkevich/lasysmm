@@ -23,7 +23,7 @@ use crate::model::{
     Asked, Chat, ChatKind, Client, Clip, Draft, Fix, Format, Idea, Line, Mark, Message, Part, Reference,
     Scene, Status, Topic, Version,
 };
-use crate::release::Server;
+use crate::release::{Server, local};
 use crate::settings::{ImageKind, Model, Settings};
 use crate::spend::Meter;
 use crate::store::{Store, write_whole};
@@ -533,6 +533,23 @@ fn tools_for(kind: ChatKind, silent: bool, publishes: bool) -> Vec<Value> {
     tools
 }
 
+/// Что у клиента уже стоит в расписании: по этому агент не назначает два поста на один час.
+fn schedule_lines(chats: &[Chat], client_id: i64) -> Vec<String> {
+    let mut waiting: Vec<(i64, &str, bool)> = chats
+        .iter()
+        .filter(|chat| chat.client_id == client_id && chat.status != Status::Published)
+        .filter_map(|chat| Some((chat.kit.as_ref()?.at, chat.name(), chat.status == Status::Failed)))
+        .collect();
+    waiting.sort_unstable();
+    let line = |(at, title, failed)| {
+        let at = local(at);
+        let day = dates::day_month(at.date_naive());
+        let mark = if failed { " (не вышел)" } else { "" };
+        format!("«{title}» — {day}, {}, {}{mark}", dates::weekday(at.date_naive()), at.format("%H:%M"))
+    };
+    waiting.into_iter().map(line).collect()
+}
+
 /// Из прочитанного профиля знакомы только его адрес и картинки: на него ссылаются, с него берут аватар.
 fn profile_addresses(page: &str) -> String {
     let own = page.lines().next().unwrap_or_default();
@@ -868,7 +885,9 @@ impl Work {
         let chat = self.store.chat(self.chat_id)?;
         let client = self.store.client(chat.client_id)?;
         self.store.check_client_dir(client.id)?;
-        let others = self.store.chats()?.into_iter().filter(|other| {
+        let chats = self.store.chats()?;
+        let schedule = schedule_lines(&chats, client.id);
+        let others = chats.into_iter().filter(|other| {
             other.client_id == client.id && other.id != chat.id && other.status != Status::Draft
         });
         let captions: Vec<String> =
@@ -881,7 +900,7 @@ impl Work {
                 &self.store.about(client.id),
                 &self.store.shared(),
                 &self.lines(client.id),
-                &captions,
+                (&captions, &schedule),
                 &dates::now_line(Local::now()),
             )
         })];
@@ -1233,7 +1252,9 @@ impl Work {
         if !files.is_empty() {
             said += &format!("\n\nПриложил файлы: {}", files.join(", "));
         }
-        if is_last && files.len() > SEEN {
+        if is_last
+            && files.iter().filter(|name| library::kind(name) != Some(library::Kind::Document)).count() > SEEN
+        {
             said += &format!("\nНиже первые {SEEN}, остальные открой через look.");
         }
         if !marks.is_empty() {
@@ -1309,6 +1330,7 @@ impl Work {
     async fn pictures(&self, client_id: i64, files: &[String]) -> Result<Vec<Value>> {
         let paths: Vec<_> = files
             .iter()
+            .filter(|name| library::kind(name) != Some(library::Kind::Document))
             .take(SEEN)
             .filter_map(|name| Some((name.clone(), self.store.file(client_id, name).ok()?)))
             .collect();
@@ -1395,9 +1417,14 @@ impl Work {
                 let client_id = self.store.chat(self.chat_id)?.client_id;
                 let seen = self.pictures(client_id, &files).await?;
                 if seen.is_empty() {
-                    return Err(anyhow!("таких файлов нет или они не открываются").into());
+                    return Err(anyhow!(
+                        "таких файлов нет или они не открываются; документы читает read_file"
+                    )
+                    .into());
                 }
-                Ok(Done::Look("Файлы ниже.".into(), seen))
+                let skipped = files.iter().any(|name| library::kind(name) == Some(library::Kind::Document));
+                let note = if skipped { " Документы читает read_file." } else { "" };
+                Ok(Done::Look(format!("Файлы ниже.{note}"), seen))
             }
             "list_files" => {
                 let ListFiles { query } = arguments(call)?;
@@ -1408,7 +1435,17 @@ impl Work {
             }
             "read_file" => {
                 let ReadFile { file, from } = arguments(call)?;
-                let text = self.store.read_text(self.client_id()?, &file)?;
+                let (store, id, name) = (self.store.clone(), self.client_id()?, file.clone());
+                // Разбор PDF долгий, а на испорченном файле может и упасть: тогда это ошибка инструмента.
+                let text = spawn_blocking(move || store.read_text(id, &name))
+                    .await
+                    .map_err(|_| anyhow!("«{file}» не прочитать: файл испорчен"))??;
+                // Прочитанный документ агент видел, и его описание можно запомнить.
+                if library::kind(&file) == Some(library::Kind::Document) {
+                    let path = self.store.file(self.client_id()?, &file)?;
+                    let size = path.metadata().map_or(0, |info| info.len());
+                    self.looked.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(path, size);
+                }
                 Ok(Done::Text(piece(&file, &text, from)))
             }
             "open_skill" => {

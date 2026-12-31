@@ -510,13 +510,31 @@ pub fn file(path: PathBuf) -> ImageSource {
     ImageSource::from(move |window: &mut Window, cx: &mut App| read(&path, window, cx))
 }
 
+/// Разметка читает пару долларов как формулу, а это цены. В коде и голом адресе черта осталась бы видна.
+fn escape_dollars(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut in_code, mut in_url) = (false, false);
+    for (at, c) in text.char_indices() {
+        in_code ^= c == '`';
+        let rest = &text[at..];
+        in_url |= (rest.starts_with("http://") || rest.starts_with("https://")) && !out.ends_with("](");
+        in_url &= !c.is_whitespace();
+        if c == '$' && !in_code && !in_url && !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Текст пишет модель: картинка из сети ушла бы запросом без спроса, а ссылка на файл запустила бы его.
 pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> TextView {
     let is_web = |url: &str| {
         let url = url.to_ascii_lowercase();
         url.starts_with("https://") || url.starts_with("http://")
     };
-    TextView::markdown(id, text)
+    let text: SharedString = text.into();
+    TextView::markdown(id, escape_dollars(&text))
         .image_source(|_| ImageSource::from(PathBuf::new()))
         .link(move |link, _| is_web(&link.url).then(|| link.clone()))
         .selectable(true)
@@ -544,6 +562,21 @@ pub fn tile(client_id: i64, name: &str, size: f32, store: &Store, cx: &App) -> O
     };
     let c = colors(cx);
     let tile = div().size(px(size)).flex_none().rounded(px(6.0)).overflow_hidden();
+    // Документ по значку не узнать, поэтому под значком стоит его имя.
+    if kind(name) == Some(Kind::Document) {
+        let file = Path::new(name).file_name().unwrap_or_default().to_string_lossy().into_owned();
+        return Some(
+            tile.bg(c.track)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(4.0))
+                .px(px(4.0))
+                .child(icon("file", size * 0.35, c.ink))
+                .child(div().w_full().truncate().text_size(px(10.0)).text_color(c.dim).child(text(file))),
+        );
+    }
     Some(match picture {
         Some(picture) => tile.child(photo(picture).size_full().rounded(px(6.0))),
         None => {
