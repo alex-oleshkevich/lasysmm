@@ -203,13 +203,16 @@ impl Workspace {
                 let fresh = self.trace.wrote.as_ref().filter(|(_, at)| trace::is_fresh(*at));
                 let split = fresh.and_then(|(name, at)| Some((name, *at, about::around(&text, name)?)));
                 match split {
-                    Some((name, at, (before, body, after))) => column
-                        .flex()
-                        .flex_col()
-                        .gap(rems(0.6))
-                        .child(part("about-before", before))
-                        .child(trace::written(name, at, part("about-fresh", body), cx))
-                        .child(part("about-after", after)),
+                    Some((name, at, (before, body, after))) => {
+                        // Те же отступы ставит сама разметка: после раздела и сразу после имени клиента.
+                        let gap = px(28.8);
+                        let is_top = before.trim().lines().count() < 2;
+                        let fresh = trace::written(name, at, part("about-fresh", body), cx);
+                        column
+                            .child(part("about-before", before))
+                            .child(fresh.mt(if is_top { px(15.4) } else { gap }))
+                            .child(div().mt(gap).child(part("about-after", after)))
+                    }
                     None => column.child(part("about", text)),
                 }
             }
