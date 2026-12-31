@@ -350,6 +350,7 @@ impl Workspace {
         Some(trouble_card(format!("Не сохранилось: «{said}»"), close, vec![save], cx))
     }
 
+    /// Микрофон рядом с «Отправить».
     pub fn voice_buttons(&self, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let row = div().flex().flex_none().items_center().gap(px(4.0));
