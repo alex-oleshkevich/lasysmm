@@ -5,9 +5,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt, App, BorderStyle, Bounds, BoxShadow, Context, Div, FontWeight, Hsla, Pixels,
-    Point, TextAlign, TextRun, TimedTransformation, Transformation, TransformationMatrix, Window, canvas,
-    div, ease_in_out, font, point, prelude::*, px, quad, rgb, size,
+    Animation, AnimationExt, App, BorderStyle, Bounds, Context, Div, FontWeight, Hsla, Pixels, Point,
+    TextAlign, TextRun, TimedTransformation, Transformation, TransformationMatrix, Window, canvas, div,
+    ease_in_out, font, point, prelude::*, px, quad, rgb, size,
 };
 use lasysmm_core::agent::{Live, Touch};
 use lasysmm_core::diff::{self, Change, Place as Part};
@@ -524,7 +524,7 @@ impl Workspace {
                 view.is_shimmering = true;
                 view.rings.iter_mut().for_each(|ring| ring.alpha = 0.45);
                 let percent = live.percent.map_or(String::new(), |percent| format!(" · {percent}%"));
-                let aim = Aim::At(At::Share(0.4, 0.62, 0.0, 0.0));
+                let aim = Aim::At(At::Share(0.4, 0.35, 0.0, 0.0));
                 view.pointer = point(300, aim, format!("Собирает ролик{percent}"), Tone::Usual);
             }
         } else if live.on.iter().any(|touch| matches!(touch, Touch::Build(_))) {
@@ -627,7 +627,8 @@ impl Workspace {
         }
         const SIDE: f32 = 128.0;
         let cover = height * 1.25;
-        let far = (width + cover) / 2.0;
+        // Видна только середина рисунка: дальше полоса шла бы за краем кадра.
+        let far = width / 2.0 + cover * 0.25;
         let pose = |x: f32| {
             let k = cover / SIDE;
             Transformation::scale(size(k, k)).with_translation(point(px(x), px(0.0)))
@@ -747,14 +748,16 @@ fn paint_ring(
     if alpha > 0.0 {
         let bounds = if is_frame { at } else { at.dilate(px(4.0)) };
         let radius = px(if is_frame { 0.0 } else { 6.0 });
-        let glow = BoxShadow {
-            color: lilac().opacity(0.35 * alpha),
-            offset: point(px(0.0), px(0.0)),
-            blur_radius: px(14.0),
-            spread_radius: px(1.0),
-            inset: false,
-        };
-        window.paint_drop_shadows(bounds, radius.into(), &[glow]);
+        for (wide, faint) in [(6.0, 0.12), (3.0, 0.22)] {
+            window.paint_quad(quad(
+                bounds.dilate(px(wide)),
+                radius + px(wide),
+                gpui::transparent_black(),
+                px(wide),
+                lilac().opacity(faint * alpha),
+                BorderStyle::Solid,
+            ));
+        }
         let fill = lilac().opacity(if is_frame { 0.03 } else { 0.1 } * alpha);
         let line = lilac().opacity(alpha);
         window.paint_quad(quad(bounds, radius, fill, px(2.5), line, BorderStyle::Solid));
