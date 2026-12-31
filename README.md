@@ -41,7 +41,10 @@ cargo run --release -p lasysmm
 сервер с постоянным адресом https: Инстаграм сам забирает с него файлы.
 
 1. На [developers.facebook.com](https://developers.facebook.com) создайте приложение типа Business
-   с Facebook Login. Адрес возврата: `https://ваш-адрес/callback`.
+   с Facebook Login for Business. Адрес возврата: `https://ваш-адрес/callback`. Если вход отвечает
+   «Invalid Scopes», заведите в нём конфигурацию входа (токен пользователя; права `instagram_basic`,
+   `instagram_content_publish`, `instagram_manage_comments`, `pages_show_list`,
+   `pages_read_engagement`, `business_management`) и впишите её номер в `META_CONFIG_ID`.
 2. Аккаунт в Инстаграме должен быть профессиональным и привязанным к странице Facebook. Пока
    приложение в режиме разработки, добавьте владельца аккаунта в его тестировщики.
 3. Запустите сервер:
@@ -58,6 +61,14 @@ docker run -d --restart unless-stopped -p 8080:8080 -v lasysmm:/data \
 4. В приложении: Настройки → Публикация → «Через свой сервер», впишите адрес и ключ.
 
 Порт 8080 отдаёт обычный http, https ставит ваш прокси, например Caddy.
+
+На чистой машине с Docker то же самое вместе с https поднимает `apps/server/compose.yml`. Нужны имя,
+которое ведёт на машину, и открытые порты 80 и 443. В `apps/server/server.env` впишите
+`LASYSMM_SERVER_KEY`, `META_APP_ID`, `META_APP_SECRET` и, если нужен, `META_CONFIG_ID`, затем:
+
+```sh
+cd apps/server && DOMAIN=ваше.имя docker compose up -d --build
+```
 
 ### Общий сервер на Cloudflare
 

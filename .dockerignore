@@ -2,3 +2,4 @@ target
 .git
 .beads
 docs
+apps/server/server.env
