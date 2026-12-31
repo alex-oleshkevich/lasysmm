@@ -765,10 +765,10 @@ impl Workspace {
                         Some(LoginState::Failed(error)) => error.clone(),
                         _ => String::new(),
                     };
-                    let width = if error.is_empty() { 0.0 } else { 220.0 };
-                    let error = div().flex_1().min_w(px(width)).text_color(c.bad).child(ui::text(error));
+                    let error = div().max_w_full().text_color(c.bad).child(ui::text(error));
                     row.child(error).children(keep).child(
                         ui::primary("login", "Войти в Инстаграм", cx)
+                            .ml_auto()
                             .on_click(cx.listener(|view, _, _, cx| view.login(true, None, cx))),
                     )
                 }
