@@ -220,10 +220,13 @@ async function startUpload(request: Request, env: Env, user: string): Promise<Re
   if (!publishes) throw new Failure(409, "Аккаунт не подключён для публикации");
   await env.DB.prepare(
     `UPDATE upload SET is_trash = 1 WHERE id IN (
-         SELECT id FROM upload WHERE user_id = ? AND post_id IS NULL AND is_trash = 0 ORDER BY made_at DESC, rowid DESC LIMIT -1 OFFSET ?
+         SELECT id FROM (
+             SELECT id, row_number() OVER newest AS n, sum(size) OVER newest AS bytes FROM upload
+             WHERE user_id = ?1 AND post_id IS NULL AND is_trash = 0 WINDOW newest AS (ORDER BY made_at DESC, rowid DESC)
+         ) WHERE n >= ?2 OR bytes > ?3
      )`,
   )
-    .bind(user, MAX_LOOSE - 1)
+    .bind(user, MAX_LOOSE, Number(env.USER_BYTES) / 2)
     .run();
   // Место занимается одним запросом: параллельные загрузки не обойдут предел.
   const kept = await env.DB.prepare(
@@ -403,13 +406,16 @@ async function putPost(request: Request, env: Env, user: string, id: string, con
   const [kept] = await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO post (user_id, id, rev, account, kind, caption, comment, due_at, files, comment_status, wakes_at)
-       SELECT ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?9 WHERE EXISTS (SELECT 1 FROM user WHERE id = ?2)
+       SELECT ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?9 WHERE EXISTS (SELECT 1 FROM user WHERE id = ?2) AND ?12 = (
+           SELECT count(*) FROM upload WHERE user_id = ?2 AND post_id IS NULL AND is_trash = 0
+             AND id IN (SELECT value ->> '$.id' FROM json_each(?10))
+       )
        ON CONFLICT (user_id, id) DO UPDATE SET rev = excluded.rev, account = excluded.account, kind = excluded.kind,
            caption = excluded.caption, comment = excluded.comment, due_at = excluded.due_at, files = excluded.files,
            comment_status = excluded.comment_status, wakes_at = excluded.wakes_at, status = 'scheduled', error = '',
            reason = '', children = '[]', container = '', container_at = 0, sends = 0, attempts = 0, claim = ''
        WHERE ${IS_FREE} AND post.rev <> excluded.rev`,
-    ).bind(now(), user, id, rev, account, kind, caption, comment, due_at, list, comment.trim() ? "waiting" : "none"),
+    ).bind(now(), user, id, rev, account, kind, caption, comment, due_at, list, comment.trim() ? "waiting" : "none", files.length),
     env.DB.prepare(`UPDATE upload SET is_trash = 1 WHERE user_id = ?1 AND post_id = ?2 AND ${isOurs} AND NOT ${isListed}`).bind(user, id, rev),
     env.DB.prepare(
       `UPDATE upload SET post_id = ?2 WHERE user_id = ?1 AND post_id IS NULL AND ${isOurs} AND ${isListed}`,
@@ -419,6 +425,7 @@ async function putPost(request: Request, env: Env, user: string, id: string, con
     // Такая же отправка пришла одновременно и успела раньше.
     const winner = await env.DB.prepare("SELECT rev FROM post WHERE user_id = ? AND id = ?").bind(user, id).first<{ rev: string }>();
     if (winner?.rev === rev) return again();
+    if (!winner) throw new Failure(409, "Файлы на сервере устарели. Отправьте пост ещё раз");
     throw await whyNot(env, user, id);
   }
   hurry(env, user, id, due_at, context);

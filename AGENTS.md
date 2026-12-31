@@ -54,7 +54,7 @@ sh dev/box.sh cargo build --workspace --locked
 - `docker build -f dev/AppImage.Dockerfile` runs cargo past the queue. Here build `--target tools`, run `cargo build --release` in that image
   with `~/.cargo` and `~/.rustup` mounted, then `sh dev/appimage.sh target/release/lasysmm target/dist/lasysmm-x86_64.AppImage`.
 
-`apps/cloud` needs only node: `npm ci`, `npm run check`, `npm test` (a real workerd with `dev/fake.py`, three files side by side).
+`apps/cloud` needs only node: `npm ci`, `npm run check`, `npm test` (a real workerd with `dev/fake.py`, the files side by side).
 
 ## Tracking
 
