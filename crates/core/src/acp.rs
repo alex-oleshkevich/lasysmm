@@ -171,9 +171,12 @@ async fn log_in(kind: AcpKind) -> Result<(), Error> {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
+                .process_group(0)
                 .kill_on_drop(true);
             let mut child =
                 command.spawn().map_err(|error| Error::internal_error().data(error.to_string()))?;
+            // Объявлен после `child`: при отмене сработает раньше него.
+            let _login = child.id().map(Login);
             // `wait` закрыл бы ввод сам: держим его у себя.
             let _input = child.stdin.take();
             let status = child.wait().await;
@@ -192,6 +195,17 @@ async fn log_in(kind: AcpKind) -> Result<(), Error> {
                 })
                 .await
         }
+    }
+}
+
+/// `npx` потомков не завершает, а в его группе и браузер: гасим только процессы с `auth login`.
+struct Login(u32);
+
+impl Drop for Login {
+    fn drop(&mut self) {
+        let group = self.0.to_string();
+        let _ =
+            std::process::Command::new("pkill").args(["-KILL", "-g", &group, "-f", "auth login"]).status();
     }
 }
 
