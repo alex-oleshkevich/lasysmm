@@ -517,7 +517,8 @@ pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Text
         url.starts_with("https://") || url.starts_with("http://")
     };
     // Разметка читает пару долларов как формулу, а это цены.
-    let text = text.into().replace("\\$", "$").replace('$', "\\$");
+    let text: SharedString = text.into();
+    let text = text.replace("\\$", "$").replace('$', "\\$");
     TextView::markdown(id, text)
         .image_source(|_| ImageSource::from(PathBuf::new()))
         .link(move |link, _| is_web(&link.url).then(|| link.clone()))

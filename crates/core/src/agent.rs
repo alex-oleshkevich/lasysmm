@@ -535,7 +535,7 @@ fn tools_for(kind: ChatKind, silent: bool, publishes: bool) -> Vec<Value> {
 
 /// Что у клиента уже стоит в расписании: по этому агент не назначает два поста на один час.
 fn schedule_lines(chats: &[Chat], client_id: i64) -> Vec<String> {
-    let mut waiting: Vec<(i64, &str)> = chats
+    let mut waiting: Vec<(i64, &str, bool)> = chats
         .iter()
         .filter(|chat| chat.client_id == client_id && chat.status != Status::Published)
         .filter_map(|chat| Some((chat.kit.as_ref()?.at, chat.name(), chat.status == Status::Failed)))
