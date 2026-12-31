@@ -278,8 +278,7 @@ pub fn report(
         let chat = chats.iter().find(|chat| !entry.tag.is_empty() && chat.tag == entry.tag);
         let id = chat.map(|chat| chat.client_id).or(entry.client_id);
         let (tag, title) = match chat {
-            Some(chat) if !chat.title.is_empty() => (chat.tag.as_str(), chat.title.as_str()),
-            Some(chat) => (chat.tag.as_str(), "Без названия"),
+            Some(chat) => (chat.tag.as_str(), chat.name()),
             None if entry.tag.is_empty() => ("", "Не из чата"),
             None => ("-", "Удалённые чаты"),
         };

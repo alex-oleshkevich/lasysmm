@@ -149,11 +149,14 @@ fn is_due(chat: &Chat, now: i64, typed_at: i64) -> bool {
     if chat.busy || chat.said_at == 0 || !chat.messages.iter().skip(from(chat)).any(is_person) {
         return false;
     }
-    if chat.is_released {
+    // После ошибки сервиса выпуск паузу не обходит, когда бы его ни подтвердили.
+    if chat.is_released && chat.failed_notes == 0 {
         return true;
     }
     let quiet = seconds("LASYSMM_QUIET_SECONDS", 120);
     let pause = seconds("LASYSMM_PAUSE_SECONDS", 900);
+    // Сервис сломан, а нового не сказали: каждый следующий повтор ждёт вдвое дольше.
+    let pause = pause << chat.failed_notes.saturating_sub(1).min(16);
     now - chat.said_at.max(typed_at) >= quiet && now - chat.noted_at >= pause && now - chat.said_at < WEEK
 }
 
@@ -322,8 +325,8 @@ fn compressed(text: &str, old: &[String], new: &[String]) -> Option<String> {
     left.is_empty().then(|| format!("{}\n", out.join("\n").trim_end()))
 }
 
-/// Отказ до начала ответа, за который точно не берут денег: те же сообщения можно разобрать позже.
-fn is_unpaid(error: &LlmError) -> bool {
+/// Отказ до начала ответа, после которого те же сообщения можно разобрать позже.
+fn can_repeat(error: &LlmError) -> bool {
     matches!(
         error,
         LlmError::NoModel
@@ -332,7 +335,27 @@ fn is_unpaid(error: &LlmError) -> bool {
             | LlmError::Rate
             | LlmError::Offline
             | LlmError::Keychain(_)
+            | LlmError::Server(500..)
     )
+}
+
+/// Отметка стоит до запроса: закрытое на полпути приложение не заплатит второй раз.
+fn take_up(chat: &mut Chat, now: i64) -> Vec<String> {
+    let (said, upto) = heard(chat);
+    (chat.noting, chat.noted) = (chat.noted, upto);
+    chat.is_released = false;
+    if !said.is_empty() {
+        chat.noted_at = now;
+    }
+    said
+}
+
+/// Сообщения ждут следующего разбора. Ошибку сервера могли посчитать, поэтому такие повторы редеют.
+fn put_back(chat: &mut Chat, error: &LlmError, now: i64) {
+    chat.noted = chat.noting.min(chat.noted);
+    // Пауза идёт от ошибки, а не от запроса: компьютер мог спать, пока она не пришла.
+    chat.noted_at = now;
+    chat.failed_notes += u32::from(matches!(error, LlmError::Server(_)));
 }
 
 fn tool(name: &str, lists: &[&str]) -> Value {
@@ -347,7 +370,7 @@ fn tool(name: &str, lists: &[&str]) -> Value {
 
 struct Failed {
     error: LlmError,
-    is_free: bool,
+    can_repeat: bool,
 }
 
 async fn ask(
@@ -357,7 +380,7 @@ async fn ask(
     said: String,
     tool: Value,
 ) -> Result<Option<Value>, Failed> {
-    let refused = |error| Failed { is_free: is_unpaid(&error), error };
+    let refused = |error| Failed { can_repeat: can_repeat(&error), error };
     let llm = Llm::of(settings.agent.as_ref(), meter).map_err(refused)?;
     let messages =
         [json!({ "role": "system", "content": system }), json!({ "role": "user", "content": said })];
@@ -365,7 +388,7 @@ async fn ask(
     let (response, charge) = llm.start(&messages, &[tool], 1).await.map_err(refused)?;
     // Ответ уже пошёл: дальше любая ошибка может быть оплачена.
     let reply =
-        Reply::read(response, charge, |_| {}).await.map_err(|error| Failed { error, is_free: false })?;
+        Reply::read(response, charge, |_| {}).await.map_err(|error| Failed { error, can_repeat: false })?;
     Ok(reply.calls.first().and_then(|call| serde_json::from_str(&call.arguments).ok()))
 }
 
@@ -521,17 +544,9 @@ impl Agents {
             return Ok(());
         };
         let id = chat.id;
-        let was = chat.noted;
-        let (said, upto) = heard(chat);
-        // Отметка стоит до запроса: закрытое на полпути приложение не заплатит второй раз.
-        store.edit_chat(id, |chat| {
-            chat.noting = was;
-            chat.noted = upto;
-            chat.is_released = false;
-            if !said.is_empty() {
-                chat.noted_at = now;
-            }
-        })?;
+        // Список прочитан раньше: с тех пор агент мог начать работу и сдвинуть сообщения.
+        let taken = store.edit_chat(id, |chat| is_due(chat, now, typed_at).then(|| take_up(chat, now)))?;
+        let Some(said) = taken else { return Ok(()) };
         if said.is_empty() {
             return Ok(());
         }
@@ -560,9 +575,9 @@ impl Agents {
         let noted: Noted =
             match ask(settings, &meter, OBSERVE, input, tool("noted", &["client", "everyone"])).await {
                 Ok(reply) => reply.and_then(|reply| serde_json::from_value(reply).ok()).unwrap_or_default(),
-                Err(Failed { error, is_free }) => {
-                    if is_free {
-                        store.edit_chat(id, |chat| chat.noted = chat.noting.min(chat.noted))?;
+                Err(Failed { error, can_repeat }) => {
+                    if can_repeat {
+                        store.edit_chat(id, |chat| put_back(chat, &error, self::now()))?;
                     }
                     // Без связи и денег остальные чаты добирать незачем.
                     if matches!(error, LlmError::Offline | LlmError::Money | LlmError::Key) {
@@ -571,12 +586,16 @@ impl Agents {
                     return Err(error.into());
                 }
             };
-        if noted.client.is_empty() && noted.everyone.is_empty() {
+        let is_empty = noted.client.is_empty() && noted.everyone.is_empty();
+        let learned = Learned { client: noted.client, everyone: noted.everyone };
+        // Одной записью: закрытое между двумя приложение потеряло бы выписанное.
+        store.edit_chat(id, |chat| {
+            chat.failed_notes = 0;
+            chat.learned = (!is_empty).then_some(learned);
+        })?;
+        if is_empty {
             return Ok(());
         }
-        store.edit_chat(id, |chat| {
-            chat.learned = Some(Learned { client: noted.client, everyone: noted.everyone });
-        })?;
         self.record(settings, id).await
     }
 
@@ -687,6 +706,46 @@ mod tests {
         assert_eq!(heard(&chat).0.len(), 1);
         chat.said_at = 0;
         assert!(!is_due(&chat, 9000, 0));
+    }
+
+    #[test]
+    fn words_survive_a_broken_service_and_repeats_grow_rare() {
+        let mut chat = Chat { said_at: 1000, noted: 1, ..Chat::default() };
+        chat.messages = vec![user("Уже разобрано"), user("Фон всегда белый")];
+        let mut asked = Vec::new();
+        let mut now = 1120;
+        while now < 1000 + 2 * WEEK {
+            if is_due(&chat, now, 0) {
+                assert_eq!(take_up(&mut chat, now), ["Фон всегда белый"]);
+                assert!(!is_due(&chat, now + 3 * 900, 0));
+                asked.push(now);
+                // Ошибка приходит не сразу, а между ними бывает отказ другого рода.
+                now += 1200;
+                let error = if asked.len() == 3 { LlmError::Rate } else { LlmError::Server(503) };
+                assert!(can_repeat(&error));
+                put_back(&mut chat, &error, now);
+                chat.is_released = true;
+                assert!(!is_due(&chat, now + 890, 0));
+            }
+            now += 10;
+        }
+        assert!(asked.windows(3).all(|a| a[2] - a[1] >= a[1] - a[0]), "{asked:?}");
+        assert!((5..=11).contains(&asked.len()), "{asked:?}");
+        // «Повторить» и сообщения приложения счёт не обнуляют, слова человека возвращают обычную паузу.
+        chat.stamp();
+        chat.noted_at = chat.said_at - 1;
+        assert!(!is_due(&chat, chat.said_at + 900, 0));
+        chat.rewrite(Part::Caption, "Пишем на вы".into());
+        chat.is_released = true;
+        assert!(!is_due(&chat, chat.said_at + 890, 0));
+        let now = chat.said_at + 900;
+        assert!(is_due(&chat, now, 0));
+        let said = take_up(&mut chat, now);
+        assert!(said.len() == 2 && said[0] == "Фон всегда белый" && said[1].contains("Пишем на вы"));
+        put_back(&mut chat, &LlmError::Server(500), now);
+        assert!(!is_due(&chat, now + 1790, 0) && is_due(&chat, now + 1800, 0));
+        // Оборванный посреди ответ могли посчитать: он не повторяется.
+        assert!(!can_repeat(&LlmError::Network) && !can_repeat(&LlmError::Timeout));
     }
 
     #[test]
