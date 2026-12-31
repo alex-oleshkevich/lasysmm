@@ -802,9 +802,7 @@ impl SettingsView {
         let uses = |kind: Use| kind.of(settings).is_some_and(|model| model.service == service.url);
         let mut lost: Vec<&str> =
             MODELS.iter().filter(|(kind, _)| uses(*kind)).map(|(_, name)| *name).collect();
-        if !uses(Use::Images) {
-            lost.extend(IMAGE_KINDS.iter().filter(|(kind, _)| uses(Use::Kind(*kind))).map(|(_, name)| *name));
-        }
+        lost.extend(IMAGE_KINDS.iter().filter(|(kind, _)| uses(Use::Kind(*kind))).map(|(_, name)| *name));
         let note = if lost.is_empty() {
             "Ключ сотрётся.".to_owned()
         } else {
