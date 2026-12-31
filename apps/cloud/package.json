@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "check": "tsc --noEmit",
-    "test": "node --test --test-timeout=240000 test/cloud.test.mjs",
+    "test": "node --test --test-timeout=240000 \"test/*.test.mjs\"",
     "dev": "wrangler dev --test-scheduled",
     "deploy": "wrangler d1 migrations apply lasysmm --remote && wrangler deploy"
   },

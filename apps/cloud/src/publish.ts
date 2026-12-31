@@ -163,21 +163,19 @@ class Step {
       }
       return this.write({ wakes_at: now() });
     }
-    for (const child of children) {
-      if (!(await this.isReady(account, child))) return;
-    }
+    if (!(await this.isReady(account, children))) return;
     const container = await this.meta.container(account, { media_type: "CAROUSEL", children: children.join(","), caption });
     await this.write({ container, container_at: now(), wakes_at: now() });
   }
 
   /** `false` — ждать дальше или уже не нужно, запись сделана. */
-  private async isReady(account: Account, container: string): Promise<boolean> {
-    const status = await this.meta.status(account, container);
-    if (status === "FINISHED") return true;
+  private async isReady(account: Account, containers: string[]): Promise<boolean> {
+    const statuses = await Promise.all(containers.map((container) => this.meta.status(account, container)));
+    if (statuses.every((status) => status === "FINISHED")) return true;
     const age = now() - this.post.container_at;
-    if (status === "EXPIRED") {
+    if (statuses.includes("EXPIRED")) {
       await this.write({ children: "[]", container: "", wakes_at: now() });
-    } else if (status === "ERROR") {
+    } else if (statuses.includes("ERROR")) {
       await this.fail("other", "Инстаграм не смог обработать файл");
     } else if (age > TOO_LONG) {
       await this.fail("other", "Инстаграм слишком долго обрабатывает файл");
@@ -188,7 +186,7 @@ class Step {
   }
 
   private async send(account: Account): Promise<void> {
-    if (await this.isReady(account, this.post.container)) await this.publish(account);
+    if (await this.isReady(account, [this.post.container])) await this.publish(account);
   }
 
   /** Сначала запись, потом команда: если ответа не будет, следующий запуск знает, что она могла дойти. */
@@ -249,15 +247,18 @@ class Step {
 
   private async out(account: Account, media: string): Promise<void> {
     const waits = this.post.comment.trim() !== "";
-    await this.write(
-      { status: "published", media, error: "", reason: "", attempts: 0, comment_status: waits ? "waiting" : "none", wakes_at: waits ? now() : null },
-      false,
-    );
-    const { user_id, id } = this.post;
-    // Инстаграм уже забрал файлы себе.
-    await this.env.DB.prepare("UPDATE upload SET is_trash = 1 WHERE user_id = ? AND post_id = ?").bind(user_id, id).run();
+    // Если запуск оборвётся здесь, следующий узнает о посте по контейнеру.
     const link = media ? await this.meta.link(account, media).catch(() => "") : "";
-    await this.write({ link });
+    await this.write(
+      { status: "published", media, link, error: "", reason: "", attempts: 0, comment_status: waits ? "waiting" : "none", wakes_at: waits ? now() : null },
+    );
+    // Инстаграм уже забрал файлы себе.
+    await this.env.DB.prepare(
+      `UPDATE upload SET is_trash = 1 WHERE user_id = ?1 AND post_id = ?2
+         AND EXISTS (SELECT 1 FROM post WHERE user_id = ?1 AND id = ?2 AND status = 'published')`,
+    )
+      .bind(this.post.user_id, this.post.id)
+      .run();
   }
 
   /** Сначала смотрим, не появился ли комментарий: прошлый ответ мог потеряться. */
@@ -291,6 +292,11 @@ export async function sweep(env: Env): Promise<void> {
   const day = now() - 86_400;
   await env.DB.batch([
     env.DB.prepare("UPDATE upload SET is_trash = 1 WHERE is_trash = 0 AND post_id IS NULL AND made_at < ?").bind(day),
+    env.DB.prepare(
+      `UPDATE upload SET is_trash = 1 WHERE is_trash = 0 AND post_id IS NOT NULL AND NOT EXISTS (
+           SELECT 1 FROM post WHERE user_id = upload.user_id AND id = upload.post_id AND status <> 'published'
+       )`,
+    ),
     env.DB.prepare("DELETE FROM login WHERE made_at < ?").bind(day),
     env.DB.prepare("DELETE FROM post WHERE status = 'published' AND wakes_at IS NULL AND due_at < ?").bind(now() - 90 * 86_400),
   ]);

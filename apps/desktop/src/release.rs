@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Days, Local, Timelike};
 use gpui::{
@@ -10,6 +10,7 @@ use lasysmm_core::RUNTIME;
 use lasysmm_core::dates;
 use lasysmm_core::model::{Account, Chat, CommentStatus, Kit, Message, Part, Status, Version};
 use lasysmm_core::release::{CHECKING, NO_ACCOUNT, Server, is_manual, local, on_server};
+use lasysmm_core::settings::cloud;
 
 use crate::app::{Menu, Place, Workspace};
 use crate::hub::hub;
@@ -68,10 +69,8 @@ pub fn notify_updated(client: &str, sections: &str) {
     notify(format!("Документ о клиенте «{client}» обновлён"), sections.into());
 }
 
-/// Сверка с сервером публикации. Он выкладывает и без нас, здесь только узнаём итог.
-pub fn sync(cx: &mut App) {
-    let hub = hub(cx).clone();
-    if let Ok(due) = hub.releases.due() {
+fn remind(cx: &App) {
+    if let Ok(due) = hub(cx).releases.due() {
         for chat in due {
             notify(
                 format!("Пора выложить «{}»", chat.title),
@@ -79,6 +78,12 @@ pub fn sync(cx: &mut App) {
             );
         }
     }
+}
+
+/// Сверка с сервером публикации. Он выкладывает и без нас, здесь только узнаём итог.
+pub fn sync(cx: &mut App) {
+    remind(cx);
+    let hub = hub(cx).clone();
     // Посты, которые уже на сервере, выйдут и после выключения публикации: за ними следим дальше.
     let is_needed =
         hub.settings.publishes || hub.store.chats().is_ok_and(|chats| chats.iter().any(on_server));
@@ -110,21 +115,63 @@ pub fn sync(cx: &mut App) {
 
 pub fn keep_syncing(cx: &mut App) {
     cx.spawn(async move |cx| {
+        let mut asked: Option<Instant> = None;
         loop {
             let is_soon = cx.update(|cx| {
-                sync(cx);
+                // Общий сервер один на всех: без дела спрашиваем его реже.
+                let is_shared = cloud().is_some() && hub(cx).settings.server == cloud();
                 let now = Local::now().timestamp();
                 let chats = hub(cx).store.chats().unwrap_or_default();
-                chats.iter().any(|chat| {
-                    chat.release_error.as_deref() == Some(CHECKING)
-                        || chat.status == Status::Scheduled
-                            && on_server(chat)
-                            && chat.kit.as_ref().is_some_and(|kit| kit.at <= now)
-                })
+                let is_soon = chats
+                    .iter()
+                    .any(|chat| chat.release_error.as_deref() == Some(CHECKING) || is_coming_out(chat, now));
+                if is_soon || !is_shared || asked.is_none_or(|at| at.elapsed() >= QUIET) {
+                    asked = Some(Instant::now());
+                    sync(cx);
+                } else {
+                    remind(cx);
+                }
+                is_soon
             });
             // Пост выходит прямо сейчас: ответ сервера ждут на экране.
             let pause = if is_soon { 4 } else { 30 };
             cx.background_executor().timer(Duration::from_secs(pause)).await;
+        }
+    })
+    .detach();
+}
+
+const QUIET: Duration = Duration::from_secs(300);
+
+/// Срок пришёл, а итога ещё нет. Через полчаса частые вопросы уже не помогут.
+fn is_coming_out(chat: &Chat, now: i64) -> bool {
+    chat.status == Status::Scheduled
+        && chat.trouble.is_none()
+        && on_server(chat)
+        && chat.kit.as_ref().is_some_and(|kit| kit.at <= now && kit.at > now - 1800)
+}
+
+/// Человек только что нажал и ждёт итога на экране.
+fn follow(chat_id: i64, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        for _ in 0..40 {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let is_going = cx.update(|cx| {
+                let hub = hub(cx);
+                let is_sending = hub.releases.is_sending(chat_id);
+                let now = Local::now().timestamp();
+                let is_going = hub.store.chat(chat_id).is_ok_and(|chat| {
+                    let waits_comment = on_server(&chat) && chat.comment_status == CommentStatus::Waiting;
+                    is_coming_out(&chat, now) || chat.status == Status::Published && waits_comment
+                });
+                if is_going && !is_sending {
+                    sync(cx);
+                }
+                is_going || is_sending
+            });
+            if !is_going {
+                return;
+            }
         }
     })
     .detach();
@@ -295,8 +342,14 @@ impl Workspace {
         }
         if let Place::Chat(id) = self.place {
             hub(cx).releases.approve(server(cx), hub(cx).settings.publishes, id);
+            follow(id, cx);
         }
         cx.notify();
+    }
+
+    fn publish_now(&mut self, cx: &mut Context<Self>) {
+        self.set_release_at(Local::now().timestamp(), cx);
+        self.approve(cx);
     }
 
     fn set_release_at(&mut self, at: i64, cx: &mut Context<Self>) {
@@ -352,8 +405,8 @@ impl Workspace {
                 }
             }
             let login = server.start_login(asks_publishing).await?;
-            let _ = link.send(login.url);
-            server.wait_login(&login.state).await
+            let _ = link.send(login.url.clone());
+            server.wait_login(login).await
         });
         cx.spawn(async move |view, cx| {
             if let Ok(url) = opened.await {
@@ -425,7 +478,15 @@ impl Workspace {
     }
 
     pub fn retry_release(&mut self, chat_id: i64, cx: &mut Context<Self>) {
-        self.on_server(cx, move |hub, server| async move { hub.releases.retry(&server, chat_id).await });
+        self.repeat(chat_id, false, cx);
+    }
+
+    fn repeat(&mut self, chat_id: i64, again: bool, cx: &mut Context<Self>) {
+        self.on_server(
+            cx,
+            move |hub, server| async move { hub.releases.retry(&server, chat_id, again).await },
+        );
+        follow(chat_id, cx);
     }
 
     /// Действие на сервере публикации; ошибка появляется над полем ввода.
@@ -740,16 +801,15 @@ impl Workspace {
                         .as_ref()
                         .is_some_and(|kit| !kit.is_manual && is_same(chat, kit, &self.versions)) =>
             {
-                row.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .pr(px(8.0))
+                let state = div().flex().items_center().gap(px(6.0)).pr(px(8.0));
+                row.child(if is_coming_out(chat, Local::now().timestamp()) {
+                    state.child(ui::spinner(16.0, cx)).child(ui::text("Публикую…"))
+                } else {
+                    state
                         .text_color(c.ok)
                         .child(ui::icon("check", 18.0, c.ok))
-                        .child(ui::text("В расписании")),
-                )
+                        .child(ui::text("В расписании"))
+                })
             }
             _ if chat.trouble.is_some()
                 && chat.kit.as_ref().is_some_and(|kit| is_same(chat, kit, &self.versions)) =>
@@ -766,9 +826,15 @@ impl Workspace {
                 } else {
                     "Поставить в расписание"
                 };
+                let now = (status == Status::Draft && chat.kit.is_none()).then(|| {
+                    ui::outlined("publish-now", "Опубликовать сейчас", cx)
+                        .on_click(cx.listener(|view, _, _, cx| view.publish_now(cx)))
+                });
                 row.child(
-                    ui::primary("approve", label, cx)
-                        .on_click(cx.listener(|view, _, _, cx| view.approve(cx))),
+                    div().flex().flex_wrap().justify_end().gap(px(8.0)).children(now).child(
+                        ui::primary("approve", label, cx)
+                            .on_click(cx.listener(|view, _, _, cx| view.approve(cx))),
+                    ),
                 )
             }
         }
@@ -1026,6 +1092,8 @@ impl Workspace {
         let is_silent = trouble.is_silent;
         let label = match (trouble.needs_login, is_comment, trouble.is_late) {
             _ if is_silent => "Проверить снова",
+            (false, ..) if trouble.is_unknown => "Выложить ещё раз",
+            (true, ..) if trouble.is_unknown => "Войти и проверить",
             (false, ..) if trouble.is_lost && !is_past => "Поставить снова",
             (false, ..) if trouble.is_lost => "Выложить сейчас",
             (true, false, _) => "Войти и выложить",
@@ -1035,6 +1103,7 @@ impl Workspace {
             _ => "Повторить",
         };
         let needs_login = trouble.needs_login;
+        let is_unknown = trouble.is_unknown;
         let login = self.login_of(chat.client_id);
         let is_waiting = needs_login && matches!(login, Some(LoginState::Waiting));
         let error = match login {
@@ -1069,6 +1138,15 @@ impl Workspace {
                         },
                     )))
                 })
+                .when(is_unknown, |bar| {
+                    bar.child(ui::outlined("is-out", "Пост вышел", cx).on_click(cx.listener(
+                        move |view, _, _, cx| {
+                            view.on_server(cx, move |hub, server| async move {
+                                hub.releases.is_out(&server, id).await
+                            });
+                        },
+                    )))
+                })
                 .child(
                     ui::primary("repair", if is_waiting { "Жду вход в браузере" } else { label }, cx)
                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -1077,7 +1155,7 @@ impl Workspace {
                             } else if needs_login {
                                 view.login(true, Some(id), cx);
                             } else {
-                                view.retry_release(id, cx);
+                                view.repeat(id, is_unknown, cx);
                             }
                         })),
                 ),

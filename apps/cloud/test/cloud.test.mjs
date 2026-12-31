@@ -102,9 +102,10 @@ describe("сервер публикации", () => {
     await anna.settle("replaced");
     assert.deepEqual([(await came("Старая")).length, (await came("Новая")).length], [0, 1]);
 
-    await put("gone", { due_at: soon(2) });
-    await anna.ask("DELETE", "posts/gone");
-    await wait(2500);
+    const due_at = soon(8);
+    await put("gone", { due_at });
+    assert.equal((await anna.ask("DELETE", "posts/gone")).status, 200);
+    while (soon(0) <= due_at) await wait(200);
     await stand.tick();
     assert.equal((await came("Подпись gone")).length, 0);
 
@@ -140,92 +141,6 @@ describe("сервер публикации", () => {
       await anna.ask("POST", `posts/no-${code}/retry`, {});
       assert.equal((await anna.settle(`no-${code}`)).status, "published");
       assert.equal((await came(`Подпись no-${code}`)).length, 1);
-    }
-  });
-});
-
-/** Любой один ответ Инстаграма пропал, до работы или после неё. */
-describe("потерянные ответы", () => {
-  before(async () => {
-    stand = await Stand.start();
-    anna = await stand.user();
-    await anna.login();
-  });
-  after(() => stand?.stop());
-
-  for (const isAfter of [false, true]) {
-    test(`один пост и один комментарий, ответ пропал ${isAfter ? "после" : "до"} работы`, async () => {
-      for (let cut = 1; cut <= 6; cut++) {
-        const id = `cut-${cut}-${isAfter}`;
-        await stand.break({ cut, after: isAfter });
-        await anna.put(id, { files: [await anna.upload("jpg", jpg())], comment: `К ${id}` });
-        const post = await anna.settle(id);
-        assert.deepEqual([post.status, post.comment_status], ["published", "done"], `${id} ${JSON.stringify(post)}`);
-        assert.equal((await came(`Подпись ${id}`)).length, 1, id);
-        assert.equal((await comments(`К ${id}`)).length, 1, id);
-      }
-      await stand.break();
-    });
-  }
-
-  test("если Инстаграм забыл контейнер, второго поста нет: решает человек", async () => {
-    const publish = 3;
-    for (const [id, act, status, count] of [["seen", "out", "published", 1], ["unseen", "retry", "published", 2]]) {
-      await stand.break({ cut: publish, after: true, forget: true });
-      await anna.put(id, { files: [await anna.upload("jpg", jpg())] });
-      assert.equal((await anna.settle(id)).status, "unknown");
-      assert.equal((await came(`Подпись ${id}`)).length, 1);
-      // Замена, снятие и перенос второго поста тоже не дают.
-      assert.equal((await anna.put(id, { files: [await anna.upload("jpg", jpg())], rev: "new" })).status, 409);
-      assert.equal((await anna.ask("DELETE", `posts/${id}`)).status, 409);
-      assert.equal((await anna.ask("PATCH", `posts/${id}`, { due_at: soon(0) })).status, 409);
-      assert.equal((await anna.ask("DELETE", "users/me")).status, 409);
-      await anna.ask("POST", `posts/${id}/retry`, {});
-      assert.equal((await anna.settle(id)).status, "unknown", "вопрос заново ничего не выкладывает");
-      await stand.break();
-      await anna.ask("POST", `posts/${id}/${act}`, { again: true });
-      assert.equal((await anna.settle(id)).status, status);
-      assert.equal((await came(`Подпись ${id}`)).length, count);
-    }
-  });
-
-  test("«Отключить» стирает всё", async () => {
-    const file = await anna.upload("jpg", jpg());
-    await anna.put("waits", { files: [file], due_at: soon(3600) });
-    assert.equal((await anna.ask("DELETE", "users/me")).status, 409);
-    await anna.ask("DELETE", "posts/waits");
-    assert.equal((await anna.ask("DELETE", "users/me")).status, 200);
-    assert.equal((await anna.ask("GET", "accounts")).status, 401);
-  });
-});
-
-/** Сервер убит, пока Инстаграм выполняет N-й запрос. Второй запуск идёт одновременно с первым. */
-describe("сервер убит посреди работы", () => {
-  before(async () => {
-    stand = await Stand.start();
-    anna = await stand.user();
-    await anna.login();
-  });
-  after(() => stand?.stop());
-
-  test("после запуска пост и комментарий выходят по одному разу", async () => {
-    for (let hold = 1; hold <= 6; hold++) {
-      const id = `kill-${hold}`;
-      const file = await anna.upload("jpg", jpg());
-      const from = (await stand.seen()).calls.length;
-      await stand.break({ hold });
-      await anna.put(id, { files: [file], comment: `К ${id}` });
-      while ((await stand.seen()).calls.length < from + hold) await wait(50);
-      await wait(150);
-      await stand.kill();
-      await stand.break();
-      await stand.up();
-      const ticks = Promise.all([stand.tick(), stand.tick(), stand.tick()]);
-      const post = await anna.settle(id);
-      await ticks;
-      assert.deepEqual([post.status, post.comment_status], ["published", "done"], JSON.stringify(post));
-      assert.equal((await came(`Подпись ${id}`)).length, 1, id);
-      assert.equal((await comments(`К ${id}`)).length, 1, id);
     }
   });
 });

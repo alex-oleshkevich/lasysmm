@@ -11,7 +11,7 @@ use lasysmm_core::llm::{self, LlmError, ModelInfo};
 use lasysmm_core::memory::{Field, Hold};
 use lasysmm_core::release::{Server, key_name, waits_on_server};
 use lasysmm_core::settings::{
-    AcpKind, ImageKind, Model, Search, Service, Settings, Theme, openrouter, service_url,
+    AcpKind, ImageKind, Model, Search, Service, Settings, Theme, cloud, openrouter, service_url,
 };
 use lasysmm_core::{RUNTIME, keys};
 
@@ -211,6 +211,34 @@ pub fn found<'a>(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Hand,
+    /// Общий сервер: ни адреса, ни ключа человек не вводит.
+    Cloud,
+    Own,
+}
+
+impl Way {
+    fn of(settings: &Settings) -> Self {
+        match settings.publishes {
+            false => Self::Hand,
+            true if settings.server.is_some() && settings.server == cloud() => Self::Cloud,
+            true => Self::Own,
+        }
+    }
+}
+
+/// Живой прежний сервер выпустит свои посты сам, на новом они вышли бы второй раз.
+async fn leave_old(old: Option<String>, waiting: usize) -> anyhow::Result<()> {
+    if let Some(old) = old.and_then(|old| Server::of(Some(&old)).ok())
+        && old.accounts().await.is_ok()
+    {
+        anyhow::bail!(still_waits(waiting));
+    }
+    Ok(())
+}
+
 fn still_waits(n: usize) -> String {
     format!("На прежнем сервере ждут посты: {n}. Сначала уберите их из расписания")
 }
@@ -253,7 +281,9 @@ pub struct SettingsView {
     server_check: Option<Task<()>>,
     has_server_form: bool,
     /// Выбран свой сервер. Посты пойдут через него, только когда он ответит.
-    wants_server: bool,
+    wants: Way,
+    /// Спросили «Отключить?».
+    is_leaving: bool,
     memory: Entity<TextareaState>,
     /// Пока курсор в поле общей памяти.
     memory_hold: Option<Hold>,
@@ -267,7 +297,7 @@ impl SettingsView {
         let settings = hub(cx).settings.clone();
         let shared = hub(cx).store.shared();
         let search_key = cx.new(|cx| InputState::new(window, cx).masked(true));
-        let address = settings.server.clone().unwrap_or_default();
+        let address = settings.server.clone().filter(|url| Some(url) != cloud().as_ref()).unwrap_or_default();
         let server = cx
             .new(|cx| InputState::new(window, cx).placeholder("Адрес своего сервера").default_value(address));
         let server_key = cx.new(|cx| {
@@ -372,7 +402,8 @@ impl SettingsView {
             server_state: None,
             server_check: None,
             has_server_form: false,
-            wants_server: settings.publishes,
+            wants: Way::of(&settings),
+            is_leaving: false,
             memory,
             memory_hold: None,
             error: None,
@@ -381,8 +412,10 @@ impl SettingsView {
         };
         view.search_saved = settings.search.key_name().is_some_and(has_key);
         view.refresh_search_hint(window, cx);
-        if settings.publishes {
-            view.save_server(window, cx);
+        match view.wants {
+            Way::Hand => {}
+            Way::Cloud => view.join_cloud(window, cx),
+            Way::Own => view.save_server(window, cx),
         }
         if settings.services.is_empty() {
             view.page = Page::Connections;
@@ -631,12 +664,7 @@ impl SettingsView {
         let waiting = self.waiting(cx);
         let old = hub(cx).settings.server.clone().filter(|old| *old != url && waiting > 0);
         let asked = RUNTIME.spawn(async move {
-            // Живой прежний сервер выпустит свои посты сам, на новом они вышли бы второй раз.
-            if let Some(old) = old.and_then(|old| Server::of(Some(&old)).ok())
-                && old.accounts().await.is_ok()
-            {
-                anyhow::bail!(still_waits(waiting));
-            }
+            leave_old(old, waiting).await?;
             server.accounts().await
         });
         self.server_check = Some(cx.spawn_in(window, async move |view, cx| {
@@ -681,7 +709,7 @@ impl SettingsView {
         } else {
             self.server_state = None;
             self.has_server_form = false;
-            self.wants_server = false;
+            self.wants = Way::Hand;
             edit_settings(cx, |settings| {
                 settings.server = None;
                 settings.publishes = false;
@@ -690,18 +718,95 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn set_publishing(&mut self, by_server: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.wants_server == by_server {
+    fn set_publishing(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wants == way {
             return;
         }
-        self.wants_server = by_server;
-        if !by_server {
+        self.wants = way;
+        self.is_leaving = false;
+        if way == Way::Hand {
             edit_settings(cx, |settings| settings.publishes = false);
         }
         self.reset_server_form(window, cx);
-        if by_server && hub(cx).settings.server.is_some() {
-            self.save_server(window, cx);
+        match way {
+            Way::Hand => {}
+            Way::Cloud => self.join_cloud(window, cx),
+            Way::Own if self.server.read(cx).value().is_empty() => {}
+            Way::Own => self.save_server(window, cx),
         }
+    }
+
+    fn join_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = cloud().filter(|_| self.server_check.is_none()) else { return };
+        self.server_state = None;
+        cx.notify();
+        let waiting = self.waiting(cx);
+        let old = hub(cx).settings.server.clone();
+        let is_moved = old.as_ref().is_some_and(|old| *old != url);
+        let address = url.clone();
+        let asked = RUNTIME.spawn(async move {
+            leave_old(old.filter(|_| is_moved && waiting > 0), waiting).await?;
+            Server::join(&address, if is_moved { 0 } else { waiting }).await
+        });
+        self.server_check = Some(cx.spawn_in(window, async move |view, cx| {
+            let joined = asked.await.unwrap_or_else(|_| Err(anyhow::anyhow!("Проверка прервалась")));
+            let _ = view.update(cx, |view, cx| {
+                view.server_check = None;
+                let now = view.waiting(cx);
+                // Пока новый отвечал, на прежний ушёл ещё один пост.
+                let joined = joined.and_then(|()| {
+                    anyhow::ensure!(!is_moved || now <= waiting, still_waits(now));
+                    Ok(())
+                });
+                if joined.is_ok() {
+                    edit_settings(cx, |settings| {
+                        settings.server = Some(url);
+                        settings.publishes = true;
+                    });
+                }
+                view.server_state = Some(joined.map_err(|error| error.to_string()));
+                cx.notify();
+            });
+        }));
+    }
+
+    /// «Отключить»: сервер забывает аккаунты, посты и файлы, а здесь снова публикация вручную.
+    fn leave_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_leaving = false;
+        if self.server_check.is_some() {
+            return;
+        }
+        let waiting = self.waiting(cx);
+        if waiting > 0 {
+            self.server_state =
+                Some(Err(format!("На сервере ждут посты: {waiting}. Сначала уберите их из расписания")));
+            cx.notify();
+            return;
+        }
+        let server = Server::of(hub(cx).settings.server.as_deref());
+        let asked = RUNTIME.spawn(async move { server?.leave().await });
+        self.server_check = Some(cx.spawn_in(window, async move |view, cx| {
+            let left = asked.await.unwrap_or_else(|_| Err(anyhow::anyhow!("Не вышло отключить")));
+            let _ = view.update(cx, |view, cx| {
+                view.server_check = None;
+                view.server_state = left.as_ref().err().map(|error| Err(error.to_string()));
+                if left.is_ok() {
+                    view.wants = Way::Hand;
+                    edit_settings(cx, |settings| {
+                        settings.server = None;
+                        settings.publishes = false;
+                    });
+                    let store = hub(cx).store.clone();
+                    for client in store.clients().unwrap_or_default() {
+                        if client.account.is_some() {
+                            let _ = store.edit_client(client.id, |client| client.account = None);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     /// Недописанный адрес уходит, снова виден тот сервер, что работает.
@@ -714,7 +819,8 @@ impl SettingsView {
         self.server_check = None;
         self.server_state = None;
         self.has_server_form = false;
-        let address = hub(cx).settings.server.clone().unwrap_or_default();
+        let address = hub(cx).settings.server.clone().filter(|url| Some(url) != cloud().as_ref());
+        let address = address.unwrap_or_default();
         self.server.update(cx, |input, cx| input.set_value(address, window, cx));
         self.server_key.update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
@@ -1329,30 +1435,32 @@ impl SettingsView {
     }
 
     fn publishing_page(&self, cx: &mut Context<Self>) -> Div {
-        let choice = |value: bool, label: &'static str, cx: &mut Context<Self>| {
-            ui::segment(label, label, self.wants_server == value, cx)
+        let choice = |value: Way, label: &'static str, cx: &mut Context<Self>| {
+            ui::segment(label, label, self.wants == value, cx)
                 .flex_1()
                 .h(px(30.0))
                 .on_click(cx.listener(move |view, _, window, cx| view.set_publishing(value, window, cx)))
         };
         let page =
             div().flex().flex_col().gap(px(10.0)).child(part("Как выходят посты", cx).pt_0().pb_0()).child(
-                ui::segments(cx).child(choice(false, "Вручную", cx)).child(choice(
-                    true,
-                    "Через свой сервер",
-                    cx,
-                )),
+                ui::segments(cx)
+                    .child(choice(Way::Hand, "Вручную", cx))
+                    .children(cloud().map(|_| choice(Way::Cloud, "Через lasysmm", cx)))
+                    .child(choice(Way::Own, "Через свой сервер", cx)),
             );
         let left = if hub(cx).settings.publishes { 0 } else { self.waiting(cx) };
         let left = (left > 0).then(|| {
             hint(format!("Уже на сервере: {left}. Они выйдут сами, пока не уберёте из расписания."), cx)
         });
-        if !self.wants_server {
+        if self.wants == Way::Cloud {
+            return page.child(self.cloud_card(cx)).children(left);
+        }
+        if self.wants == Way::Hand {
             return page
                 .child(hint("В назначенное время придёт напоминание. Файл и подпись будут готовы.", cx))
                 .children(left);
         }
-        if hub(cx).settings.publishes && !self.has_server_form {
+        if Way::of(&hub(cx).settings) == Way::Own && !self.has_server_form {
             let is_broken = matches!(self.server_state, Some(Err(_)));
             return page.child(self.server_card(cx)).when(!is_broken, |page| {
                 page.child(hint("Посты выйдут сами, даже если компьютер выключен.", cx))
@@ -1365,6 +1473,71 @@ impl SettingsView {
             ))
             .children(left)
         })
+    }
+
+    fn cloud_card(&self, cx: &mut Context<Self>) -> Div {
+        let c = colors(cx);
+        let is_on = Way::of(&hub(cx).settings) == Way::Cloud;
+        let is_checking = self.server_check.is_some();
+        let trouble = self.server_state.as_ref().and_then(|state| state.as_ref().err()).cloned();
+        let state = match (is_on, is_checking) {
+            (true, _) => "Публикация подключена",
+            (_, true) => "Подключаю…",
+            _ => "Публикация не подключена",
+        };
+        let line = row()
+            .child(div().flex_1().min_w_0().font_weight(FontWeight::MEDIUM).child(ui::text(state)))
+            .children(is_checking.then(|| ui::spinner(16.0, cx)))
+            .children((is_on && !is_checking && trouble.is_none()).then(|| ui::icon("check", 18.0, c.ok)))
+            .when(is_on && !is_checking && !self.is_leaving, |line| {
+                line.child(ui::quiet("cloud-leave", "Отключить", cx).on_click(cx.listener(
+                    |view, _, _, cx| {
+                        view.is_leaving = true;
+                        cx.notify();
+                    },
+                )))
+            });
+        let asking = self.is_leaving.then(|| {
+            row()
+                .border_t_1()
+                .border_color(c.line)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .py(px(8.0))
+                        .child(ui::text("Отключить и стереть с сервера доступ к Инстаграму?")),
+                )
+                .child(
+                    ui::outlined("cloud-leave-yes", "Отключить", cx)
+                        .h(px(30.0))
+                        .on_click(cx.listener(|view, _, window, cx| view.leave_cloud(window, cx))),
+                )
+                .child(ui::quiet("cloud-leave-no", "Отмена", cx).on_click(cx.listener(|view, _, _, cx| {
+                    view.is_leaving = false;
+                    cx.notify();
+                })))
+        });
+        let is_broken = trouble.is_some();
+        let trouble = trouble.map(|error| {
+            row()
+                .border_t_1()
+                .border_color(c.line)
+                .child(div().flex_1().min_w_0().py(px(8.0)).text_color(c.bad).child(ui::text(error)))
+                .child(
+                    ui::outlined("cloud-again", "Повторить", cx)
+                        .h(px(30.0))
+                        .on_click(cx.listener(|view, _, window, cx| view.join_cloud(window, cx))),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(card(cx).child(line).children(asking).children(trouble))
+            .when(is_on && !is_broken, |page| {
+                page.child(hint("Посты выйдут сами, даже если компьютер выключен.", cx))
+            })
     }
 
     fn server_card(&self, cx: &mut Context<Self>) -> Div {

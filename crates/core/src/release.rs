@@ -10,7 +10,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::task::AbortHandle;
 
+use crate::login::Callback;
 use crate::model::{Account, Chat, CommentStatus, Kit, Status, Trouble};
+use crate::settings::cloud;
 use crate::store::Store;
 use crate::{RUNTIME, keys, texts};
 
@@ -19,16 +21,23 @@ pub struct Server {
     http: Http,
     url: String,
     key: String,
+    /// Общий сервер: файлы принимает частями, а вход возвращает на этот компьютер.
+    is_cloud: bool,
 }
 
 pub fn key_name(url: &str) -> String {
     format!("server:{url}")
 }
 
-#[derive(Clone, Debug, Deserialize)]
 pub struct Login {
-    pub state: String,
     pub url: String,
+    way: Way,
+}
+
+enum Way {
+    /// Свой сервер: ответ приходит ему, а мы спрашиваем.
+    Ask(String),
+    Here(Callback),
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,7 +65,37 @@ impl Server {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
-        Self { http, url: url.into(), key: key.into() }
+        let is_cloud = cloud().is_some_and(|cloud| cloud == url);
+        Self { http, url: url.into(), key: key.into(), is_cloud }
+    }
+
+    /// Личный ключ на общем сервере заводится сам. `waits` — сколько постов там уже ждёт под прежним ключом.
+    pub async fn join(url: &str, waits: usize) -> Result<()> {
+        let name = key_name(url);
+        if let Some(key) = keys::read(&name)? {
+            match Self::new(url, &key).accounts().await {
+                Err(error) if error.to_string() == NOT_KNOWN => {}
+                answer => return answer.map(|_| ()),
+            }
+        } else if waits > 0 {
+            // Под новым ключом старых постов не видно: поставленные заново вышли бы дважды.
+            bail!(
+                "Ключ сервера пропал из хранилища паролей, а в расписании ждут посты: {waits}. Верните ключ или уберите их из плана"
+            );
+        }
+        let server = Self::new(url, "");
+        let made = server.quick(server.http.post(format!("{url}/users"))).await?;
+        let key = made["key"].as_str().and_then(keys::clean).context("Сервер публикации не прислал ключ")?;
+        keys::save(&name, &key)
+    }
+
+    /// Стирает на общем сервере всё, что он знает об этом человеке.
+    pub async fn leave(&self) -> Result<()> {
+        match self.quick(self.request(Method::DELETE, "users/me")).await {
+            Err(error) if error.to_string() != NOT_KNOWN => return Err(error),
+            _ => {}
+        }
+        keys::delete(&key_name(&self.url))
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
@@ -87,12 +126,30 @@ impl Server {
     }
 
     pub async fn start_login(&self, can_publish: bool) -> Result<Login> {
-        let request = self.request(Method::POST, "login").json(&json!({ "can_publish": can_publish }));
-        Ok(serde_json::from_value(self.quick(request).await?)?)
+        let mut asked = json!({ "can_publish": can_publish });
+        let callback = if self.is_cloud { Some(Callback::listen().await?) } else { None };
+        if let Some(callback) = &callback {
+            asked["port"] = callback.port.into();
+            asked["state"] = callback.state.clone().into();
+            asked["challenge"] = callback.challenge().into();
+        }
+        let answer = self.quick(self.request(Method::POST, "login").json(&asked)).await?;
+        let word = |name: &str| answer[name].as_str().map(str::to_owned).context("Сервер ответил непонятно");
+        Ok(Login {
+            url: word("url")?,
+            way: match callback {
+                Some(callback) => Way::Here(callback),
+                None => Way::Ask(word("state")?),
+            },
+        })
     }
 
     /// Ждёт, пока человек войдёт в браузере.
-    pub async fn wait_login(&self, state: &str) -> Result<Vec<Account>> {
+    pub async fn wait_login(&self, login: Login) -> Result<Vec<Account>> {
+        let state = match login.way {
+            Way::Ask(state) => state,
+            Way::Here(callback) => return self.finish_login(callback).await,
+        };
         for _ in 0..300 {
             tokio::time::sleep(Duration::from_secs(2)).await;
             let Ok(answer) = self.quick(self.request(Method::GET, &format!("login/{state}"))).await else {
@@ -109,11 +166,37 @@ impl Server {
         bail!("Вход не закончен. Начните ещё раз")
     }
 
+    async fn finish_login(&self, callback: Callback) -> Result<Vec<Account>> {
+        let code = callback.code().await?.map_err(|why| match why.as_str() {
+            "cancelled" => anyhow!("Вход отменён"),
+            "no_account" => anyhow!("Нет профессионального аккаунта, которым можно управлять"),
+            _ => anyhow!("Инстаграм не пустил. Попробуйте ещё раз"),
+        })?;
+        let asked = json!({ "code": code, "verifier": callback.verifier });
+        let answer = self.quick(self.request(Method::POST, "login/finish").json(&asked)).await?;
+        let accounts: Vec<Account> = serde_json::from_value(answer)?;
+        if accounts.is_empty() {
+            bail!("Нет профессионального аккаунта, которым можно управлять");
+        }
+        Ok(accounts)
+    }
+
     pub async fn insta(&self, username: &str) -> Result<Value> {
         self.quick(self.request(Method::GET, &format!("insta/{username}"))).await
     }
 
-    async fn put(&self, id: &str, kit: Value, files: Vec<(String, Vec<u8>)>) -> Result<()> {
+    async fn put(&self, id: &str, mut kit: Value, files: Vec<(String, Vec<u8>)>) -> Result<()> {
+        if self.is_cloud {
+            let mut ids = Vec::new();
+            for (name, bytes) in files {
+                ids.push(self.upload(if name.ends_with(".mp4") { "mp4" } else { "jpg" }, bytes).await?);
+            }
+            kit["files"] = ids.into();
+            return self
+                .quick(self.request(Method::PUT, &format!("posts/{id}")).json(&kit))
+                .await
+                .map(|_| ());
+        }
         let mut form = Form::new().text("kit", kit.to_string());
         for (name, bytes) in files {
             let kind = if name.ends_with(".mp4") { "video/mp4" } else { "image/jpeg" };
@@ -123,6 +206,35 @@ impl Server {
         self.send(request, Duration::from_secs(1800)).await.map(|_| ())
     }
 
+    /// Файл уходит частями: за один запрос Cloudflare принимает не больше 100 МБ.
+    async fn upload(&self, kind: &str, bytes: Vec<u8>) -> Result<String> {
+        let asked = json!({ "kind": kind, "size": bytes.len() });
+        let made = self.quick(self.request(Method::POST, "uploads").json(&asked)).await?;
+        let id = made["id"].as_str().filter(|id| id.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+        let part = made["part"].as_u64().filter(|part| *part > 0);
+        let (Some(id), Some(part)) = (id, part) else {
+            bail!("Сервер ответил непонятно")
+        };
+        for (i, piece) in bytes.chunks(part as usize).enumerate() {
+            let path = format!("uploads/{id}/{}", i + 1);
+            let mut tries = 0;
+            loop {
+                let request = self.request(Method::PUT, &path).body(piece.to_vec());
+                match self.send(request, Duration::from_secs(300)).await {
+                    // Повтор части ничего не портит: она ложится на то же место.
+                    Err(error) if tries < 2 => {
+                        tracing::debug!(%error, "часть файла не дошла");
+                        tries += 1;
+                        tokio::time::sleep(Duration::from_secs(tries * 2)).await;
+                    }
+                    sent => break sent?,
+                };
+            }
+        }
+        self.send(self.request(Method::POST, &format!("uploads/{id}")), Duration::from_secs(120)).await?;
+        Ok(id.to_owned())
+    }
+
     async fn posts(&self) -> Result<Vec<Remote>> {
         Ok(serde_json::from_value(self.quick(self.request(Method::GET, "posts")).await?)?)
     }
@@ -130,6 +242,8 @@ impl Server {
 
 /// Слова сервера: по ним карточка предлагает войти.
 pub const CHECKING: &str = "Проверяю, успел ли сервер принять пост";
+/// Ключ на общем сервере стёрт, вместе с ним стёрты и посты.
+pub const NOT_KNOWN: &str = "Сервер не узнал это приложение. Подключите публикацию заново в настройках";
 pub const NO_ACCOUNT: &str = "Аккаунт не подключён для публикации";
 
 /// Отправка на сервер публикации и сверка с ним.
@@ -372,7 +486,16 @@ impl Releases {
         })
     }
 
-    pub async fn retry(&self, server: &Result<Server>, chat_id: i64) -> Result<()> {
+    /// Человек увидел пост в Инстаграме сам.
+    pub async fn is_out(&self, server: &Result<Server>, chat_id: i64) -> Result<()> {
+        let server = need(server)?;
+        let id = self.store.chat(chat_id)?.post_id;
+        server.quick(server.request(Method::POST, &format!("posts/{id}/out"))).await?;
+        self.done(chat_id)
+    }
+
+    /// `again` — человек решил выложить пост, про который неизвестно, вышел ли он.
+    pub async fn retry(&self, server: &Result<Server>, chat_id: i64, again: bool) -> Result<()> {
         let server = need(server)?;
         let chat = self.store.chat(chat_id)?;
         let mut kit = chat.kit.context("поста нет в расписании")?;
@@ -389,7 +512,8 @@ impl Releases {
                 return Err(error);
             }
         } else {
-            server.quick(server.request(Method::POST, &format!("posts/{}/retry", kit.post_id))).await?;
+            let request = server.request(Method::POST, &format!("posts/{}/retry", kit.post_id));
+            server.quick(request.json(&json!({ "again": again }))).await?;
         }
         self.store.edit_chat(chat_id, |chat| {
             chat.trouble = None;
@@ -529,7 +653,7 @@ fn apply(chat: &mut Chat, post: &Remote) {
     }
     chat.status = match post.status.as_str() {
         "published" => Status::Published,
-        "failed" => Status::Failed,
+        "failed" | "unknown" => Status::Failed,
         _ => Status::Scheduled,
     };
     chat.comment_status = match post.comment_status.as_str() {
@@ -545,11 +669,13 @@ fn apply(chat: &mut Chat, post: &Remote) {
         }
         kit.at = post.due_at;
     }
-    let is_broken = post.status == "failed" || post.comment_status == "failed";
+    let is_unknown = post.status == "unknown";
+    let is_broken = is_unknown || post.status == "failed" || post.comment_status == "failed";
     chat.trouble = is_broken.then(|| Trouble {
         text: post.error.clone(),
         needs_login: post.reason == "login",
         is_late: post.reason == "late",
+        is_unknown,
         ..Trouble::default()
     });
 }

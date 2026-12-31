@@ -404,7 +404,8 @@ async function putPost(request: Request, env: Env, user: string, id: string, con
 /** Время уже пришло: пост выходит сразу, не дожидаясь минуты. */
 function hurry(env: Env, user: string, post: string, due: number, context: ExecutionContext): void {
   const run = async () => {
-    if (due <= now()) await drain(env, 20, { user, post });
+    // Часы на компьютере могут немного спешить.
+    if (due <= now() + 15) await drain(env, 20, { user, post });
     await clean(env);
   };
   context.waitUntil(run().catch((error: unknown) => console.error("пост не вышел сразу", error instanceof Error ? error.message : "")));
