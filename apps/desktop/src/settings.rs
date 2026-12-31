@@ -396,7 +396,7 @@ impl SettingsView {
 
     fn turn_to(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
-        self.error = None;
+        self.forget_bad_key();
         self.memory_hold = None;
         if page == Page::Spend {
             self.refresh_spend(cx);
@@ -564,13 +564,15 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn forget_bad_key(&mut self) {
+        self.error.take_if(|error| error == BAD_KEY);
+    }
+
     fn save_search_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.search_key.read(cx).value();
         if typed.trim().is_empty() {
-            if self.error.as_deref() == Some(BAD_KEY) {
-                self.error = None;
-                cx.notify();
-            }
+            self.forget_bad_key();
+            cx.notify();
             return;
         }
         let Some(name) = hub(cx).settings.search.key_name() else { return };
@@ -740,6 +742,7 @@ impl SettingsView {
         // Вписанный ключ относится к прежнему поиску.
         self.save_search_key(window, cx);
         self.search_key.update(cx, |input, cx| input.set_value("", window, cx));
+        self.forget_bad_key();
         edit_settings(cx, |settings| settings.search = search);
         self.has_search_form = false;
         self.search_saved = search.key_name().is_some_and(has_key);
@@ -1395,7 +1398,9 @@ impl SettingsView {
         let c = colors(cx);
         let trouble = self.server_state.as_ref().and_then(|state| state.as_ref().err()).cloned();
         // Адрес стёрли: свой сервер можно убрать.
-        let is_removal = hub(cx).settings.server.is_some() && self.server.read(cx).value().trim().is_empty();
+        let is_removal = self.server_check.is_none()
+            && hub(cx).settings.server.is_some()
+            && self.server.read(cx).value().trim().is_empty();
         let label = match self.server_check.is_some() {
             true => "Проверяю…",
             false if is_removal => "Убрать сервер",
