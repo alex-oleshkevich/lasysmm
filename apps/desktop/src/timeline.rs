@@ -200,6 +200,7 @@ impl Workspace {
                 .child(self.trace.measure(Spot::Line(n)))
                 .when(picked == Some(Part::Line(n)), |row| row.child(handles(c.ink)))
         });
+        let subtitles = subtitles.collect::<Vec<_>>();
         let has_music = scene.music.is_some();
         let music = row(2, 0.0, width)
             .bg(c.track)

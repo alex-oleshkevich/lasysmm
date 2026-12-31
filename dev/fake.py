@@ -143,6 +143,22 @@ def answer(messages):
                 ("build", {"note": note[:40], "scene": scene, "caption": CAPTION, "comment": COMMENT})]
         return "Готово: " + note + ".", []
 
+    if "переставь" in words and current(said):
+        # Последний кусок или кадр — в начало. «переставь и сломай» просит файл, которого нет.
+        if results:
+            return ("Не собралось: " if "Не вышло" in text_of(results[-1]) else "Переставил: ") + text_of(results[-1]), []
+        scene = current(said)
+        for parts in (scene["clips"], scene["slides"]):
+            if parts:
+                parts.insert(0, parts.pop())
+        if scene["clips"]:
+            end = sum(clip["to_ms"] - clip["from_ms"] for clip in scene["clips"])
+            scene["subtitles"].append({"from_ms": end - 2000, "to_ms": end, "text": "Дарите тепло"})
+        if "сломай" in words:
+            scene["clips"][-1]["file"] = "нет такого.mp4"
+        return "Последнее ставлю первым.", [("build", {"note": "последнее в начале", "scene": scene, "comment": "",
+            "caption": "Зима бывает мягкой\n\n#шарф #меринос #вяжемсами"})]
+
     if "короче" in words and current(said):
         if not results:
             return "Убрал второй абзац, мысль одна.", [("build", {
