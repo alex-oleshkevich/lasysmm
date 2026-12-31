@@ -308,9 +308,9 @@ async fn session(
                 let value = SessionConfigValueId::new(model.id.clone());
                 let ask = SetSessionConfigOptionRequest::new(session.session_id.clone(), id, value);
                 // Claude Code отказывает и в модели из своего списка.
-                connection.send_request(ask).block_task().await.map_err(|error| match error.code {
-                    ErrorCode::AuthRequired => error,
-                    _ => Error::internal_error().data(NO_MODEL),
+                connection.send_request(ask).block_task().await.map_err(|error| {
+                    let is_signed_out = error.code == ErrorCode::AuthRequired;
+                    if is_signed_out { error } else { Error::internal_error().data(NO_MODEL) }
                 })?;
             }
             let blocks = prompt.iter().filter_map(|part| block(part, takes_images)).collect::<Vec<_>>();
