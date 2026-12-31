@@ -1,5 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use futures::future::{AbortHandle, abortable};
 use gpui::{
@@ -226,7 +228,7 @@ pub fn chat_rows<V: 'static>(
     failed: &[(String, String)],
     words: &str,
     all: Option<&str>,
-    order: &RefCell<Vec<String>>,
+    layout: &Rc<RefCell<Layout>>,
     on_pick: impl Fn(&mut V, Pick, &mut Window, &mut Context<V>) + Clone + 'static,
     cx: &mut Context<V>,
 ) -> Vec<AnyElement> {
@@ -237,8 +239,8 @@ pub fn chat_rows<V: 'static>(
         words.split_whitespace().all(|word| name.contains(word))
     };
     let settings = hub(cx).settings.clone();
-    // Провайдер: ключ, известен ли его список, строки.
-    let mut groups: Vec<(String, bool, Vec<Line>)> = Vec::new();
+    let mut lines = Vec::new();
+    let mut is_loading = false;
     // Только читаем: `default_global` при отрисовке заставил бы окна рисоваться без конца.
     let providers = cx.global::<Providers>();
     for kind in AGENTS {
@@ -276,13 +278,11 @@ pub fn chat_rows<V: 'static>(
         }
         let is_shown =
             words.is_empty() || is_whole || group.iter().any(|line| matches!(line, Line::Model(..)));
-        if !is_shown {
-            group.clear();
-        } else if !group.is_empty() {
-            group.insert(0, Line::Head(kind.name().to_owned()));
+        is_loading |= providers.is_checking(kind) || providers.state(kind).is_none();
+        if is_shown && !group.is_empty() {
+            lines.push(Line::Head(kind.name().to_owned()));
+            lines.extend(group);
         }
-        let is_settled = providers.is_signing(kind) || providers.state(kind).is_some();
-        groups.push((kind.name().to_owned(), is_settled, group));
     }
     let current = settings.agent.as_ref().filter(|_| settings.acp.is_none());
     for service in &settings.services {
@@ -306,7 +306,7 @@ pub fn chat_rows<V: 'static>(
             models.truncate(SHORT_LIST);
         }
         let mut group = Vec::new();
-        let is_settled = listed.is_some() || failed.iter().any(|(url, _)| *url == service.url);
+        is_loading |= listed.is_none() && !failed.iter().any(|(url, _)| *url == service.url);
         match listed.map(|known| &known.models) {
             None if failed.iter().any(|(url, _)| *url == service.url) => {
                 let why = failed.iter().filter(|(url, _)| *url == service.url).map(|(_, why)| why.as_str());
@@ -332,24 +332,24 @@ pub fn chat_rows<V: 'static>(
             }
         }
         if !group.is_empty() && (words.is_empty() || is_whole || !matches!(group[0], Line::Note(_))) {
-            group.insert(0, Line::Head(name));
-        } else {
-            group.clear();
+            lines.push(Line::Head(name));
+            lines.extend(group);
         }
-        groups.push((service.url.clone(), is_settled, group));
     }
-    let is_loading = groups.iter().any(|(_, is_settled, _)| !is_settled);
-    let mut lines = arrange(groups, &mut order.borrow_mut());
-    if !words.is_empty() && !is_loading && lines.is_empty() {
-        lines.push(Line::Note("Такой модели нет".into()));
+    if !words.is_empty() && lines.is_empty() {
+        let note =
+            if is_loading { "Загружаю модели" } else { "Такой модели нет" };
+        lines.push(Line::Note(note.into()));
     }
     lines.push(Line::Action("Добавить провайдера…".into(), Pick::Connect));
+    layout.borrow_mut().show(&words, all, lines.iter().map(Line::text));
 
     lines
         .into_iter()
         .enumerate()
         .map(|(i, line)| {
             let on_pick = on_pick.clone();
+            let layout = layout.clone();
             let plain = |text: String| div().px(px(10.0)).py(px(6.0)).child(ui::text(text));
             match line {
                 Line::Head(name) => div()
@@ -380,9 +380,11 @@ pub fn chat_rows<V: 'static>(
                                 .flex_none()
                                 .children(is_on.then(|| ui::icon("check", 16.0, c.ink))),
                         )
-                        .on_click(
-                            cx.listener(move |view, _, window, cx| on_pick(view, pick.clone(), window, cx)),
-                        )
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if !layout.borrow().has_just_moved() {
+                                on_pick(view, pick.clone(), window, cx);
+                            }
+                        }))
                         .into_any_element()
                 }
             }
@@ -390,16 +392,30 @@ pub fn chat_rows<V: 'static>(
         .collect()
 }
 
-/// Ответивший позже встаёт ниже уже показанных: строки под курсором не переезжают.
-fn arrange(mut groups: Vec<(String, bool, Vec<Line>)>, order: &mut Vec<String>) -> Vec<Line> {
-    order.retain(|key| groups.iter().any(|(group, is_settled, _)| group == key && *is_settled));
-    for (key, is_settled, _) in &groups {
-        if *is_settled && !order.contains(key) {
-            order.push(key.clone());
+/// Что сейчас стоит в меню: клик сразу после того, как строки переехали сами, не выбирает модель.
+#[derive(Default)]
+pub struct Layout {
+    asked: (String, Option<String>),
+    rows: Vec<String>,
+    moved: Option<Instant>,
+}
+
+impl Layout {
+    fn show<'a>(&mut self, words: &str, all: Option<&str>, rows: impl Iterator<Item = &'a str>) {
+        let asked = (words.to_owned(), all.map(str::to_owned));
+        let rows: Vec<String> = rows.map(str::to_owned).collect();
+        if asked != self.asked {
+            // Строки поменял сам человек: поиском или «Все модели».
+            self.moved = None;
+        } else if !self.rows.is_empty() && rows != self.rows {
+            self.moved = Some(Instant::now());
         }
+        (self.asked, self.rows) = (asked, rows);
     }
-    groups.sort_by_key(|(key, ..)| order.iter().position(|shown| shown == key).unwrap_or(order.len()));
-    groups.into_iter().flat_map(|(.., lines)| lines).collect()
+
+    fn has_just_moved(&self) -> bool {
+        self.moved.is_some_and(|at| at.elapsed() < Duration::from_millis(500))
+    }
 }
 
 enum Line {
@@ -409,4 +425,13 @@ enum Line {
     Action(String, Pick),
     /// Имя, цена, выбрана ли.
     Model(String, String, bool, Pick),
+}
+
+impl Line {
+    fn text(&self) -> &str {
+        match self {
+            Self::Head(text) | Self::Note(text) | Self::Trouble(text) => text,
+            Self::Action(text, _) | Self::Model(text, ..) => text,
+        }
+    }
 }

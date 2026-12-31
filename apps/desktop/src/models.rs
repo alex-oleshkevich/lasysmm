@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use gpui::{
     Anchor, AnyElement, Context, Entity, SharedString, Window, anchored, deferred, div, point, prelude::*, px,
@@ -10,7 +11,7 @@ use lasysmm_core::settings::{Model, Models, Service};
 
 use crate::app::{Menu, Workspace};
 use crate::hub::hub;
-use crate::providers::{self, Pick, chat_rows};
+use crate::providers::{self, Layout, Pick, chat_rows};
 use crate::settings::{Known, Page, Use, ask_models, found};
 use crate::theme::colors;
 use crate::ui;
@@ -61,8 +62,8 @@ pub struct Catalog {
     failed: Vec<(String, String)>,
     /// Адрес сервиса, у которого в чате показаны все модели.
     all: Option<String>,
-    /// Порядок провайдеров в открытом меню.
-    order: RefCell<Vec<String>>,
+    /// Что стоит в открытом меню чата.
+    layout: Rc<RefCell<Layout>>,
 }
 
 impl Catalog {
@@ -71,7 +72,7 @@ impl Catalog {
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
         Self {
             filter,
-            order: RefCell::default(),
+            layout: Rc::default(),
             known: Vec::new(),
             fresh: Vec::new(),
             asking: Vec::new(),
@@ -99,7 +100,7 @@ impl Workspace {
         }
         self.ask_catalog(cx);
         self.catalog.all = None;
-        self.catalog.order.borrow_mut().clear();
+        *self.catalog.layout.borrow_mut() = Layout::default();
         if !is_reel {
             providers::ask(cx);
         }
@@ -269,7 +270,7 @@ impl Workspace {
                 &catalog.failed,
                 &words,
                 catalog.all.as_deref(),
-                &catalog.order,
+                &catalog.layout,
                 pick,
                 cx,
             );

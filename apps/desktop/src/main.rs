@@ -93,6 +93,11 @@ fn start(cx: &mut App) -> Result<()> {
     });
     cx.set_global(providers::Providers::default());
     providers::ask_chosen(cx);
+    cx.on_app_quit(|_| {
+        acp::stop_sign_ins();
+        async {}
+    })
+    .detach();
     assets::load_fonts(cx)?;
     gpui_component::init(cx);
     theme::apply(choice, cx.window_appearance(), cx);

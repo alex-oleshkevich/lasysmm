@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, Pixels, SharedString,
@@ -19,7 +20,7 @@ use lasysmm_core::{RUNTIME, keys};
 
 use crate::app::{CloseSettings, Escape, titlebar};
 use crate::hub::{edit_settings, hub};
-use crate::providers::{self, Pick, Providers, chat_rows};
+use crate::providers::{self, Layout, Pick, Providers, chat_rows};
 use crate::sidebar;
 use crate::theme::{self, colors};
 use crate::ui;
@@ -90,6 +91,10 @@ pub fn open(page: Option<Page>, cx: &mut App) {
             let mut view = SettingsView::new(window, cx);
             if let Some(page) = page {
                 view.turn_to(page, cx);
+            }
+            // Не в `new`: им же строится первый запуск, где агентов не видно.
+            if view.page == Page::Connections {
+                providers::ask(cx);
             }
             view
         });
@@ -248,8 +253,8 @@ pub struct SettingsView {
     has_theme_menu: bool,
     /// Адрес сервиса, у которого в строке «Чат» показаны все модели.
     all: Option<String>,
-    /// Порядок провайдеров в открытом списке строки «Чат».
-    order: RefCell<Vec<String>>,
+    /// Что стоит в открытом списке строки «Чат».
+    layout: Rc<RefCell<Layout>>,
     has_kinds: bool,
     picking: Option<Picking>,
     search_key: Entity<InputState>,
@@ -372,7 +377,7 @@ impl SettingsView {
             removing: None,
             service_menu: None,
             all: None,
-            order: RefCell::default(),
+            layout: Rc::default(),
             has_theme_menu: false,
             has_kinds: false,
             picking: None,
@@ -402,9 +407,6 @@ impl SettingsView {
         }
         for service in settings.services {
             view.learn(service, cx);
-        }
-        if view.page == Page::Connections {
-            providers::ask(cx);
         }
         view
     }
@@ -1147,7 +1149,7 @@ impl SettingsView {
 
     fn pick(&mut self, kind: Use, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
-        self.order.borrow_mut().clear();
+        *self.layout.borrow_mut() = Layout::default();
         if self.picking.take().is_some_and(|picking| picking.kind == kind) {
             return;
         }
@@ -1244,7 +1246,7 @@ impl SettingsView {
                 }
                 cx.notify();
             };
-            items = chat_rows(&self.known, &[], &words, self.all.as_deref(), &self.order, pick, cx);
+            items = chat_rows(&self.known, &[], &words, self.all.as_deref(), &self.layout, pick, cx);
         }
         let is_empty = items.is_empty();
         let reset = matches!(kind, Use::Kind(_)).then(|| {

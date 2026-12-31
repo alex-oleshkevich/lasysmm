@@ -4,7 +4,7 @@ use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -115,7 +115,24 @@ pub(crate) async fn turn(
 ) -> Result<(), AcpError> {
     std::fs::create_dir_all(folder).map_err(|_| AcpError::Stopped(kind.name()))?;
     let done = session(kind, folder, model, tools, Some(prompt), events).await;
-    done.map(drop).map_err(|error| explain(kind, model, error))
+    let done = done.map(drop).map_err(|error| explain(kind, model, error));
+    match done {
+        Ok(()) => set_refused(kind, false),
+        Err(AcpError::SignIn(_)) => set_refused(kind, true),
+        Err(_) => {}
+    }
+    done
+}
+
+/// Кому ход отказал во входе: новый процесс агента об этом не знает и отвечает, что вход есть.
+static REFUSED: Mutex<Vec<AcpKind>> = Mutex::new(Vec::new());
+
+fn set_refused(kind: AcpKind, is_refused: bool) {
+    let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+    refused.retain(|other| *other != kind);
+    if is_refused {
+        refused.push(kind);
+    }
 }
 
 /// Что с агентом на этом компьютере.
@@ -131,6 +148,9 @@ pub async fn probe(kind: AcpKind, folder: &Path) -> Result<AgentState, AcpError>
     let program = address("LASYSMM_ACP_PROGRAM", kind.program());
     if !tokio::task::spawn_blocking(move || is_installed(&program)).await.unwrap_or(false) {
         return Ok(AgentState::NotInstalled);
+    }
+    if REFUSED.lock().unwrap_or_else(PoisonError::into_inner).contains(&kind) {
+        return Ok(AgentState::SignedOut);
     }
     std::fs::create_dir_all(folder).map_err(|_| AcpError::Stopped(kind.name()))?;
     let (events, _received) = events::unbounded_channel();
@@ -151,7 +171,9 @@ pub async fn sign_in(kind: AcpKind, folder: &Path) -> Result<(), AcpError> {
     done.map_err(|error| match explain(kind, None, error) {
         missing @ AcpError::NoProgram(_) => missing,
         _ => AcpError::Login(kind.name()),
-    })
+    })?;
+    set_refused(kind, false);
+    Ok(())
 }
 
 async fn log_in(kind: AcpKind) -> Result<(), Error> {
@@ -176,7 +198,7 @@ async fn log_in(kind: AcpKind) -> Result<(), Error> {
             let mut child =
                 command.spawn().map_err(|error| Error::internal_error().data(error.to_string()))?;
             // Объявлен после `child`: при отмене сработает раньше него.
-            let _login = child.id().map(Login);
+            let _login = child.id().map(Login::new);
             // `wait` закрыл бы ввод сам: держим его у себя.
             let _input = child.stdin.take();
             let status = child.wait().await;
@@ -198,14 +220,36 @@ async fn log_in(kind: AcpKind) -> Result<(), Error> {
     }
 }
 
-/// `npx` потомков не завершает, а в его группе и браузер: гасим только процессы с `auth login`.
+/// Группы идущих входов: при выходе из приложения их некому бросить.
+static LOGINS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
 struct Login(u32);
+
+impl Login {
+    fn new(group: u32) -> Self {
+        LOGINS.lock().unwrap_or_else(PoisonError::into_inner).push(group);
+        Self(group)
+    }
+}
 
 impl Drop for Login {
     fn drop(&mut self) {
-        let group = self.0.to_string();
-        let _ =
-            std::process::Command::new("pkill").args(["-KILL", "-g", &group, "-f", "auth login"]).status();
+        LOGINS.lock().unwrap_or_else(PoisonError::into_inner).retain(|group| *group != self.0);
+        stop_login(self.0);
+    }
+}
+
+/// `npx` потомков не завершает, а в его группе и браузер: гасим только процессы с `auth login`.
+fn stop_login(group: u32) {
+    let group = group.to_string();
+    if let Err(error) = Command::new("pkill").args(["-KILL", "-g", &group, "-f", "auth login"]).status() {
+        tracing::warn!(error = error.to_string(), "вход не остановился");
+    }
+}
+
+pub fn stop_sign_ins() {
+    for group in LOGINS.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+        stop_login(*group);
     }
 }
 
