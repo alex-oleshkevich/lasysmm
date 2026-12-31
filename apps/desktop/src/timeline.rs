@@ -295,7 +295,7 @@ impl Workspace {
         x: impl Fn(u64) -> f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (from, to) = self.span_on_tracks(mark.at_ms?, mark.to_ms?);
+        let (from, to) = self.span_on_tracks(mark.at_ms?, mark.to_ms?)?;
         let (_, _, top, height) = row_of(mark);
         let band = div()
             .id(("range", i))
@@ -375,7 +375,11 @@ impl Workspace {
         let mut to = self.snapped(pull.from.max(pull.to));
         // Пока ролик собирается, дорожки уже новые, а метка ставится на прежний.
         if let (Some(scene), Some(built)) = (self.reel_scene(), self.scene()) {
-            (from, to) = cut::span(&scene.clips, &built.clips, from, to);
+            let Some(found) = cut::span(&scene.clips, &built.clips, from, to) else {
+                self.notice = Some("Этот кусок ещё собирается: поставьте метку чуть позже".into());
+                return;
+            };
+            (from, to) = found;
         }
         if to <= from {
             return;
@@ -396,10 +400,10 @@ impl Workspace {
     }
 
     /// Метки живут во времени сборки, а дорожки под ними могут быть уже новыми.
-    fn span_on_tracks(&self, from: u64, to: u64) -> (u64, u64) {
+    fn span_on_tracks(&self, from: u64, to: u64) -> Option<(u64, u64)> {
         match (self.scene(), self.reel_scene()) {
             (Some(built), Some(scene)) => cut::span(&built.clips, &scene.clips, from, to),
-            _ => (from, to),
+            _ => Some((from, to)),
         }
     }
 

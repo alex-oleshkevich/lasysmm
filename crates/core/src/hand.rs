@@ -84,7 +84,8 @@ pub fn commit(
     } else {
         "кадр поправлен"
     });
-    let before = store.version(chat_id, from)?;
+    let mut before = store.version(chat_id, from)?;
+    before.scene.part_ids();
     // Чужие слова после правки или утверждение закрывают версию: дальше новая.
     let is_open = chat.messages.len() > chat.foreign
         && matches!(chat.messages.last(), Some(Message::Version { n, by_hand: true, .. }) if *n == from)

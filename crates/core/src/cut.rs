@@ -19,21 +19,41 @@ fn starts(clips: &[Clip]) -> Vec<u64> {
     ends.collect()
 }
 
-/// Из какого прежнего куска взят каждый новый: тот же самый, иначе кусок того же файла с общим отрезком.
-fn segments(old: &[Clip], new: &[Clip], kept: &[Option<usize>]) -> Vec<Seg> {
-    let shared =
-        |a: &Clip, b: &Clip| (a.file == b.file).then(|| (a.from_ms.max(b.from_ms), a.to_ms.min(b.to_ms)));
-    let (old_at, new_at) = (starts(old), starts(new));
+/// Даёт кускам номера: по ним различаются одинаковые. Половины разрезанного куска носят один.
+pub(crate) fn number(clips: &mut [Clip]) {
+    let mut last = clips.iter().map(|clip| clip.id).max().unwrap_or(0);
+    for i in 0..clips.len() {
+        let (before, rest) = clips.split_at_mut(i);
+        let clip = &mut rest[0];
+        let is_taken = before.iter().any(|other| {
+            other.id == clip.id
+                && (other.file != clip.file || other.from_ms < clip.to_ms && clip.from_ms < other.to_ms)
+        });
+        if clip.id == 0 || is_taken {
+            last = last.saturating_add(1);
+            clip.id = last;
+        }
+    }
+}
+
+fn numbered(clips: &[Clip]) -> Vec<Clip> {
+    let mut clips = clips.to_vec();
+    number(&mut clips);
+    clips
+}
+
+/// Из какого прежнего куска взят каждый новый: тот же самый, иначе с тем же номером и общим отрезком.
+fn segments(old: &[Clip], new: &[Clip]) -> Vec<Seg> {
+    // Ролики, собранные до номеров, получают их так же, как при правке.
+    let (old, new) = (numbered(old), numbered(new));
+    let shared = |a: &Clip, b: &Clip| {
+        (a.id == b.id && a.file == b.file).then(|| (a.from_ms.max(b.from_ms), a.to_ms.min(b.to_ms)))
+    };
+    let (old_at, new_at) = (starts(&old), starts(&new));
     let mut taken = vec![false; old.len()];
     let same: Vec<Option<usize>> = new
         .iter()
-        .enumerate()
-        .map(|(j, clip)| {
-            // Монтаж сам знает, какой кусок куда встал: два одинаковых по содержимому не различить.
-            if let Some(i) = kept.get(j).copied().flatten().filter(|i| *i < old.len()) {
-                taken[i] = true;
-                return Some(i);
-            }
+        .map(|clip| {
             let i = (0..old.len()).find(|i| !taken[*i] && old[*i] == *clip)?;
             taken[i] = true;
             Some(i)
@@ -60,7 +80,7 @@ fn segments(old: &[Clip], new: &[Clip], kept: &[Option<usize>]) -> Vec<Seg> {
 
 /// Куда переехал миг прежнего ролика. Вырезанный встаёт на место разреза: метка не теряется.
 pub fn moment(old: &[Clip], new: &[Clip], ms: u64) -> u64 {
-    let segments = segments(old, new, &[]);
+    let segments = segments(old, new);
     if let Some(seg) = segments.iter().find(|seg| (seg.old_from..seg.old_to).contains(&ms)) {
         return seg.new_from + (ms - seg.old_from);
     }
@@ -68,54 +88,52 @@ pub fn moment(old: &[Clip], new: &[Clip], ms: u64) -> u64 {
     before.map_or(0, |seg| seg.new_from + (seg.old_to - seg.old_from))
 }
 
-/// Куда уезжает отрезок: конец держится за кусок, в котором он стоял, а не за начало следующего.
-pub fn span(old: &[Clip], new: &[Clip], from: u64, to: u64) -> (u64, u64) {
-    let start = moment(old, new, from);
-    let end = moment(old, new, to.saturating_sub(1)).saturating_add(1);
-    if end > start {
-        return (start, end);
-    }
-    // Куски отрезка разъехались: он остаётся у своего начала той же длины.
-    let total = new.iter().map(Clip::length_ms).sum();
-    (start, start.saturating_add(to.saturating_sub(from)).min(total))
+/// Где в новом ролике оказался отрезок прежнего; `None` — этих кадров больше нет.
+fn carried(segments: &[Seg], from: u64, to: u64) -> Option<(u64, u64)> {
+    let mut parts: Vec<(u64, u64)> = segments
+        .iter()
+        .filter_map(|seg| {
+            let (start, end) = (from.max(seg.old_from), to.min(seg.old_to));
+            (start < end)
+                .then(|| (seg.new_from + (start - seg.old_from), seg.new_from + (end - seg.old_from)))
+        })
+        .collect();
+    parts.sort_unstable();
+    // Разрезанный посередине кусок оставляет отрезок целым.
+    parts.dedup_by(|next, last| {
+        let is_joined = next.0 <= last.1;
+        if is_joined {
+            last.1 = last.1.max(next.1);
+        }
+        is_joined
+    });
+    let (start, end) = parts.into_iter().max_by_key(|(start, end)| end - start)?;
+    // Хвостик, заехавший на соседний кусок, без своего куска не переезжает на чужой.
+    (end - start >= MIN_MS.min(to.saturating_sub(from))).then_some((start, end))
 }
 
-/// Метка на времени едет вместе со своим куском.
+/// То же для метки: время за концом ролика считается его последним мигом.
+pub fn span(old: &[Clip], new: &[Clip], from: u64, to: u64) -> Option<(u64, u64)> {
+    let total: u64 = old.iter().map(Clip::length_ms).sum();
+    let from = from.min(total.saturating_sub(1));
+    carried(&segments(old, new), from, to.min(total).max(from + 1))
+}
+
+/// Метка на времени едет со своим куском. Кусок убрали — слова остаются без времени, не на чужом.
 pub fn move_mark(mark: &mut Mark, old: &[Clip], new: &[Clip]) {
-    match (mark.at_ms, mark.to_ms) {
-        (Some(at), Some(to)) => {
-            let (at, to) = span(old, new, at, to);
-            (mark.at_ms, mark.to_ms) = (Some(at), Some(to));
-        }
-        _ => mark.at_ms = mark.at_ms.map(|ms| moment(old, new, ms)),
-    }
+    let Some(at) = mark.at_ms else { return };
+    let moved = span(old, new, at, mark.to_ms.unwrap_or(at.saturating_add(1)));
+    mark.at_ms = moved.map(|(from, _)| from);
+    mark.to_ms = mark.to_ms.and(moved.map(|(_, to)| to));
 }
 
 /// Новые куски и субтитры при них: фраза едет со своим куском и уходит вместе с ним.
-pub fn recut(scene: &Scene, clips: Vec<Clip>, kept: &[Option<usize>]) -> Scene {
-    let segments = segments(&scene.clips, &clips, kept);
+pub fn recut(scene: &Scene, mut clips: Vec<Clip>) -> Scene {
+    number(&mut clips);
+    let segments = segments(&scene.clips, &clips);
     let subtitles = scene.subtitles.iter().filter_map(|line| {
-        let mut parts: Vec<(u64, u64)> = segments
-            .iter()
-            .filter_map(|seg| {
-                let (from, to) = (line.from_ms.max(seg.old_from), line.to_ms.min(seg.old_to));
-                (from < to)
-                    .then(|| (seg.new_from + (from - seg.old_from), seg.new_from + (to - seg.old_from)))
-            })
-            .collect();
-        parts.sort_unstable();
-        // Разрезанный посередине кусок оставляет фразу целой.
-        parts.dedup_by(|next, last| {
-            let is_joined = next.0 <= last.1;
-            if is_joined {
-                last.1 = last.1.max(next.1);
-            }
-            is_joined
-        });
-        let (from_ms, to_ms) = parts.into_iter().max_by_key(|(from, to)| to - from)?;
-        // Хвостик, заехавший на соседний кусок, без своего куска не остаётся пустой полоской.
-        let is_scrap = to_ms - from_ms < MIN_MS.min(line.to_ms.saturating_sub(line.from_ms));
-        (!is_scrap).then(|| Subtitle { from_ms, to_ms, text: line.text.clone() })
+        let (from_ms, to_ms) = carried(&segments, line.from_ms, line.to_ms)?;
+        Some(Subtitle { from_ms, to_ms, text: line.text.clone() })
     });
     let mut subtitles: Vec<Subtitle> = subtitles.collect();
     subtitles.sort_by_key(|line| line.from_ms);
@@ -123,8 +141,9 @@ pub fn recut(scene: &Scene, clips: Vec<Clip>, kept: &[Option<usize>]) -> Scene {
 }
 
 /// Режет кусок под `at`; `None` — резать негде.
-pub fn split(clips: &[Clip], at: u64) -> Option<(Vec<Clip>, Vec<Option<usize>>)> {
-    let starts = starts(clips);
+pub fn split(clips: &[Clip], at: u64) -> Option<Vec<Clip>> {
+    let mut clips = numbered(clips);
+    let starts = starts(&clips);
     let (i, clip) = clips
         .iter()
         .enumerate()
@@ -133,12 +152,10 @@ pub fn split(clips: &[Clip], at: u64) -> Option<(Vec<Clip>, Vec<Option<usize>>)>
     if cut < clip.from_ms + MIN_MS || cut + MIN_MS > clip.to_ms {
         return None;
     }
-    let mut kept: Vec<Option<usize>> = (0..clips.len()).map(Some).collect();
-    kept.insert(i + 1, Some(i));
-    let mut clips = clips.to_vec();
+    let half = Clip { from_ms: cut, ..clip.clone() };
     clips[i].to_ms = cut;
-    clips.insert(i + 1, Clip { from_ms: cut, ..clip.clone() });
-    Some((clips, kept))
+    clips.insert(i + 1, half);
+    Some(clips)
 }
 
 #[cfg(test)]
@@ -149,28 +166,43 @@ mod tests {
     fn subtitles_follow_their_clips() {
         let clip = |file: &str| Clip { file: file.into(), from_ms: 0, to_ms: 4_000, ..Clip::default() };
         let line = |from_ms, to_ms, text: &str| Subtitle { from_ms, to_ms, text: text.into() };
-        let scene = Scene {
+        let mut scene = Scene {
             clips: vec![clip("a"), clip("b")],
             subtitles: vec![line(1_000, 3_000, "первая"), line(5_000, 6_000, "вторая")],
             ..Scene::default()
         };
-        let (clips, kept) = split(&scene.clips, 2_000).unwrap();
-        let cut = recut(&scene, clips, &kept);
+        scene.part_ids();
+        let (a, b) = (scene.clips[0].clone(), scene.clips[1].clone());
+        let cut = recut(&scene, split(&scene.clips, 2_000).unwrap());
         assert_eq!(cut.subtitles, scene.subtitles);
-        let swapped = recut(&scene, vec![clip("b"), clip("a")], &[Some(1), Some(0)]);
+        let swapped = recut(&scene, vec![b.clone(), a]);
         assert_eq!(swapped.subtitles, [line(1_000, 2_000, "вторая"), line(5_000, 7_000, "первая")]);
-        let alone = recut(&scene, vec![clip("b")], &[Some(1)]);
+        let alone = recut(&scene, vec![b.clone()]);
         assert_eq!(alone.subtitles, [line(1_000, 2_000, "вторая")]);
         assert_eq!(moment(&scene.clips, &alone.clips, 2_000), 0);
         assert_eq!(moment(&scene.clips, &alone.clips, 5_500), 1_500);
-        assert_eq!(span(&scene.clips, &swapped.clips, 1_000, 4_000), (5_000, 8_000));
-        assert_eq!(span(&scene.clips, &swapped.clips, 3_000, 5_000), (7_000, 8_000));
-        // Из двух одинаковых убрали первый: его фраза уходит, фраза второго остаётся.
-        let twins = Scene { clips: vec![clip("a"), clip("a")], ..scene.clone() };
-        let second = recut(&twins, vec![clip("a")], &[Some(1)]);
-        assert_eq!(second.subtitles, [line(1_000, 2_000, "вторая")]);
+        assert_eq!(span(&scene.clips, &swapped.clips, 1_000, 4_000), Some((5_000, 8_000)));
+        assert_eq!(span(&scene.clips, &swapped.clips, 3_000, 5_000), Some((7_000, 8_000)));
         // Фраза чуть заехала на второй кусок: без первого от неё не остаётся обрывок.
         let over = Scene { subtitles: vec![line(0, 4_100, "первая")], ..scene.clone() };
-        assert!(recut(&over, vec![clip("b")], &[Some(1)]).subtitles.is_empty());
+        assert!(recut(&over, vec![b]).subtitles.is_empty());
+    }
+
+    #[test]
+    fn marks_tell_twin_clips_apart() {
+        let clip = |file: &str| Clip { file: file.into(), from_ms: 0, to_ms: 3_000, ..Clip::default() };
+        let mut scene = Scene { clips: vec![clip("a"), clip("a"), clip("b")], ..Scene::default() };
+        // Ролик, собранный до номеров: прежние куски приходят без них.
+        let stored = scene.clips.clone();
+        scene.part_ids();
+        let [first, second, other] = [0, 1, 2].map(|i| scene.clips[i].clone());
+        let on_second = |new: &[Clip]| span(&stored, new, 3_400, 5_500);
+        assert_eq!(on_second(&[second.clone(), other.clone()]), Some((400, 2_500)));
+        assert_eq!(on_second(&[first.clone(), other.clone()]), None);
+        assert_eq!(on_second(&[second, first.clone(), other]), Some((400, 2_500)));
+        assert_eq!(on_second(&split(&scene.clips, 4_500).unwrap()), Some((3_400, 5_500)));
+        let mut mark = Mark { at_ms: Some(3_400), to_ms: Some(5_500), ..Mark::default() };
+        move_mark(&mut mark, &stored, &[first]);
+        assert_eq!((mark.at_ms, mark.to_ms), (None, None));
     }
 }

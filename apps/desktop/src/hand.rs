@@ -600,6 +600,10 @@ impl Workspace {
                     && old != new
                 {
                     cut::move_mark(&mut field.mark, &old, &new);
+                    // Кусок убрали: поле без времени на дорожке не показать, слова сохраняются сразу.
+                    if field.mark.at_ms.is_none() {
+                        view.save_field(cx);
+                    }
                 }
                 match done {
                     Ok((n, gone)) => {

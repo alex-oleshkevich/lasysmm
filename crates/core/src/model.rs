@@ -520,6 +520,7 @@ impl Scene {
     /// Что уходит в Инстаграм, по порядку.
     /// Повторный `id` внутри кадра правил бы два текста сразу.
     pub fn part_ids(&mut self) {
+        crate::cut::number(&mut self.clips);
         for slide in &mut self.slides {
             for at in 1..slide.texts.len() {
                 let (before, rest) = slide.texts.split_at_mut(at);
@@ -549,6 +550,9 @@ impl Scene {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Clip {
+    /// Различает одинаковые куски; 0 — номер ещё не дан.
+    #[serde(skip_serializing_if = "is_unnumbered")]
+    pub id: u32,
     pub file: String,
     pub from_ms: u64,
     pub to_ms: u64,
@@ -560,8 +564,21 @@ pub struct Clip {
 
 impl Default for Clip {
     fn default() -> Self {
-        Self { file: String::new(), from_ms: 0, to_ms: 0, volume: 1.0, focus_x: 0.5, focus_y: 0.5, zoom: 1.0 }
+        Self {
+            id: 0,
+            file: String::new(),
+            from_ms: 0,
+            to_ms: 0,
+            volume: 1.0,
+            focus_x: 0.5,
+            focus_y: 0.5,
+            zoom: 1.0,
+        }
     }
+}
+
+fn is_unnumbered(id: &u32) -> bool {
+    *id == 0
 }
 
 impl Clip {
