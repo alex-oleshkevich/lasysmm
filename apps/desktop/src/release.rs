@@ -844,13 +844,13 @@ impl Workspace {
                 // В узкой карточке кнопки встают друг под другом и тянутся на всю ширину.
                 let now = is_new.then(|| {
                     ui::outlined("publish-now", "Опубликовать сейчас", cx)
-                        .flex_grow()
+                        .flex_grow(1.0)
                         .on_click(cx.listener(|view, _, _, cx| view.publish_now(cx)))
                 });
                 row.child(
-                    div().flex_grow().flex().flex_wrap().justify_end().gap(px(8.0)).children(now).child(
+                    div().flex_grow(1.0).flex().flex_wrap().justify_end().gap(px(8.0)).children(now).child(
                         ui::primary("approve", label, cx)
-                            .when(is_new, |button| button.flex_grow())
+                            .when(is_new, |button| button.flex_grow(1.0))
                             .on_click(cx.listener(|view, _, _, cx| view.approve(cx))),
                     ),
                 )
