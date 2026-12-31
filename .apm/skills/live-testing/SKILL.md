@@ -32,6 +32,8 @@ live down
   refused; `code`: the code did not fit; an empty `way`: works again.
 - **Publishing**: turn it on in Settings with the server `http://127.0.0.1:8090` and the key `server-key-1234567890`. The login passes
   by itself.
+- **The shared server** («Через lasysmm»): `live up` starts `apps/cloud` on port 8092 when `apps/cloud/node_modules` is there (`npm ci`) and
+  the container has node. Its cron ticks every 3 seconds. `live cloud_down` and `live cloud_up` stop it and bring it back with its data.
 - **Instagram breaks** on request: `curl -d '{"code": 190}' http://127.0.0.1:9100/insta/break` in the container. The other cases are in
   the docstring of `Insta`. `GET /insta` shows what really came out.
 - **The answer gets lost**: start `dev/lossy.py` in the container, give the app the server `http://127.0.0.1:8091`, and
