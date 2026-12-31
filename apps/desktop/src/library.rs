@@ -114,7 +114,10 @@ impl Workspace {
         let ready = &self.library.ready;
         let mut waiting: Vec<(String, SystemTime)> = found
             .iter()
-            .filter(|asset| asset.kind != Kind::Sound && ready.get(&asset.name) != Some(&asset.modified))
+            .filter(|asset| {
+                matches!(asset.kind, Kind::Picture | Kind::Video)
+                    && ready.get(&asset.name) != Some(&asset.modified)
+            })
             .map(|asset| (asset.name.clone(), asset.modified))
             .collect();
         self.library.assets = found;
@@ -292,6 +295,9 @@ impl Workspace {
         let is_picked = place.is_some();
         let picture = div().size_full().rounded(px(7.0)).bg(c.track).map(|frame| match asset.kind {
             Kind::Sound => frame.flex().items_center().justify_center().child(ui::icon("music", 44.0, c.ink)),
+            Kind::Document => {
+                frame.flex().items_center().justify_center().child(ui::icon("file", 44.0, c.ink))
+            }
             _ if self.library.ready.get(&asset.name) == Some(&asset.modified) => {
                 frame.child(ui::photo(poster).size_full().rounded(px(7.0)))
             }

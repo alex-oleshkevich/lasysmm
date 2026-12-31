@@ -15,6 +15,8 @@ pub enum Kind {
     Picture,
     Video,
     Sound,
+    /// Его читают, а не показывают.
+    Document,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +35,7 @@ pub fn kind(name: &str) -> Option<Kind> {
         | "ogv" => Some(Kind::Video),
         "mp3" | "wav" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "flac" | "aif" | "aiff" | "wma" | "amr"
         | "mka" | "weba" => Some(Kind::Sound),
+        "pdf" | "docx" | "txt" | "md" | "csv" | "tsv" | "json" | "html" | "htm" => Some(Kind::Document),
         _ => None,
     }
 }

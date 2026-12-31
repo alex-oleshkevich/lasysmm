@@ -1027,17 +1027,17 @@ impl Workspace {
                         .iter()
                         .map(|path| {
                             // Библиотека узнаёт файлы по имени: неизвестное имя в ней потерялось бы.
-                            if kind(&path.to_string_lossy()).is_none() {
-                                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                                anyhow::bail!("«{name}» не подойдёт: нужны снимки, видео или музыка");
-                            }
-                            if render::open(path).is_ok() {
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            let unfit = || {
+                                anyhow::anyhow!(
+                                    "«{name}» не подойдёт: нужны снимки, видео, музыка или документы (PDF, Word, текст, CSV)"
+                                )
+                            };
+                            let Some(what) = kind(&path.to_string_lossy()) else { return Err(unfit()) };
+                            if what == lasysmm_core::library::Kind::Document || render::open(path).is_ok() {
                                 return store.import_file(client, path);
                             }
-                            let Ok(info) = media::probe(path) else {
-                                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                                anyhow::bail!("«{name}» не подойдёт: нужны снимки, видео или музыка");
-                            };
+                            let Ok(info) = media::probe(path) else { return Err(unfit()) };
                             if info.width == 0 {
                                 return store.import_sound(client, path);
                             }

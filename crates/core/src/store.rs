@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
+use crate::documents;
 use crate::library;
 use crate::memory::State;
 use crate::model::{Chat, ChatKind, Client, Draft, Fix, Format, Layer, Message, Scene, Status, Version};
@@ -901,12 +902,21 @@ impl Store {
         {
             bail!("документ о клиенте уже есть в начале разговора");
         }
-        if fs::metadata(&path)?.len() > MAX_TEXT_BYTES {
+        let size = fs::metadata(&path)?.len();
+        if size > documents::MAX_BYTES {
             bail!("файл «{name}» слишком большой");
         }
         let bytes = fs::read(path)?;
-        if bytes.contains(&0) || bytes.starts_with(b"%PDF") {
-            bail!("«{name}» — не текст; снимки, видео и звук открывает look, PDF и Word прочитать нельзя");
+        if let Some(text) = documents::text(name, &bytes) {
+            return text;
+        }
+        if bytes.contains(&0) {
+            bail!(
+                "«{name}» — не текст; снимки, видео и звук открывает look, а Excel и старый Word прочитать нельзя"
+            );
+        }
+        if size > MAX_TEXT_BYTES {
+            bail!("файл «{name}» слишком большой");
         }
         Ok(String::from_utf8(bytes)
             .unwrap_or_else(|error| encoding_rs::WINDOWS_1251.decode(error.as_bytes()).0.into_owned()))

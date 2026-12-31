@@ -544,6 +544,21 @@ pub fn tile(client_id: i64, name: &str, size: f32, store: &Store, cx: &App) -> O
     };
     let c = colors(cx);
     let tile = div().size(px(size)).flex_none().rounded(px(6.0)).overflow_hidden();
+    // Документ по значку не узнать, поэтому под значком стоит его имя.
+    if kind(name) == Some(Kind::Document) {
+        let file = Path::new(name).file_name().unwrap_or_default().to_string_lossy().into_owned();
+        return Some(
+            tile.bg(c.track)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(4.0))
+                .px(px(4.0))
+                .child(icon("file", size * 0.35, c.ink))
+                .child(div().w_full().truncate().text_size(px(10.0)).text_color(c.dim).child(text(file))),
+        );
+    }
     Some(match picture {
         Some(picture) => tile.child(photo(picture).size_full().rounded(px(6.0))),
         None => {
