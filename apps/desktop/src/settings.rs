@@ -893,8 +893,12 @@ impl SettingsView {
         let c = colors(cx);
         let settings = &hub(cx).settings;
         let uses = |kind: Use| kind.of(settings).is_some_and(|model| model.service == service.url);
+        let has_agent = settings.acp.is_some();
+        let name = |kind: Use, name| {
+            if has_agent && kind == Use::Agent { "Фоновые задачи" } else { name }
+        };
         let mut lost: Vec<&str> =
-            MODELS.iter().filter(|(kind, _)| uses(*kind)).map(|(_, name)| *name).collect();
+            MODELS.iter().filter(|(kind, _)| uses(*kind)).map(|(kind, label)| name(*kind, *label)).collect();
         lost.extend(IMAGE_KINDS.iter().filter(|(kind, _)| uses(Use::Kind(*kind))).map(|(_, name)| *name));
         let note = if lost.is_empty() {
             "Ключ сотрётся.".to_owned()
@@ -1224,6 +1228,7 @@ impl SettingsView {
                 match pick {
                     Pick::All(url) => view.all = Some(url),
                     Pick::SignIn(kind) => providers::sign_in(kind, cx),
+                    Pick::CancelSignIn(kind) => providers::cancel_sign_in(kind, cx),
                     pick => {
                         view.picking = None;
                         providers::choose(pick, cx);
@@ -1231,7 +1236,7 @@ impl SettingsView {
                 }
                 cx.notify();
             };
-            items = chat_rows(&self.known, &words, self.all.as_deref(), pick, cx);
+            items = chat_rows(&self.known, &[], &words, self.all.as_deref(), pick, cx);
         }
         let is_empty = items.is_empty();
         let reset = matches!(kind, Use::Kind(_)).then(|| {
@@ -1360,7 +1365,7 @@ impl SettingsView {
     /// Установлен ли агент, выполнен ли вход и под каким аккаунтом.
     fn agents(&self, cx: &mut Context<Self>) -> Div {
         let c = colors(cx);
-        let providers = cx.default_global::<Providers>();
+        let providers = cx.global::<Providers>();
         let found = [AcpKind::Claude, AcpKind::Codex].map(|kind| {
             let state = providers.state(kind).cloned();
             (kind, state, providers.is_signing(kind), providers.failure(kind).map(str::to_owned))
@@ -1401,6 +1406,10 @@ impl SettingsView {
                         .child(hint(note, cx).when(trouble, |note| note.text_color(c.bad))),
                 )
                 .children(ready.then(|| ui::icon("check", 18.0, c.ok)))
+                .children(is_signing.then(|| {
+                    ui::quiet(("sign-in-stop", i), "Отменить", cx)
+                        .on_click(cx.listener(move |_, _, _, cx| providers::cancel_sign_in(kind, cx)))
+                }))
                 .children(signed_out.then(|| {
                     ui::outlined(kind.name(), "Войти", cx)
                         .h(px(30.0))

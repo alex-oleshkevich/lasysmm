@@ -88,6 +88,8 @@ pub enum AcpError {
     Slow(&'static str),
     #[error("Войти в {0} не получилось")]
     Login(&'static str),
+    #[error("Вход в {0} не завершён за десять минут")]
+    LoginTimeout(&'static str),
 }
 
 impl AcpError {
@@ -145,7 +147,11 @@ pub async fn probe(kind: AcpKind, folder: &Path) -> Result<AgentState, AcpError>
 pub async fn sign_in(kind: AcpKind, folder: &Path) -> Result<(), AcpError> {
     std::fs::create_dir_all(folder).map_err(|_| AcpError::Login(kind.name()))?;
     let done = tokio::time::timeout(LOGIN_TIMEOUT, log_in(kind)).await;
-    done.ok().and_then(Result::ok).ok_or(AcpError::Login(kind.name()))
+    let done = done.map_err(|_| AcpError::LoginTimeout(kind.name()))?;
+    done.map_err(|error| match explain(kind, None, error) {
+        missing @ AcpError::NoProgram(_) => missing,
+        _ => AcpError::Login(kind.name()),
+    })
 }
 
 async fn log_in(kind: AcpKind) -> Result<(), Error> {
@@ -166,7 +172,8 @@ async fn log_in(kind: AcpKind) -> Result<(), Error> {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .kill_on_drop(true);
-            let mut child = command.spawn().map_err(|_| Error::internal_error())?;
+            let mut child =
+                command.spawn().map_err(|error| Error::internal_error().data(error.to_string()))?;
             // `wait` закрыл бы ввод сам: держим его у себя.
             let _input = child.stdin.take();
             let status = child.wait().await;

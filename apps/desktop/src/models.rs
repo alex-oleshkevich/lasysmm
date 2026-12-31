@@ -234,13 +234,18 @@ impl Workspace {
                     return cx.notify();
                 }
                 // После «Войти» меню остаётся: в нём появятся модели.
-                let is_stay = matches!(pick, Pick::SignIn(_));
+                if matches!(pick, Pick::Retry) {
+                    view.ask_catalog(cx);
+                    return cx.notify();
+                }
+                let is_stay = matches!(pick, Pick::SignIn(_) | Pick::CancelSignIn(_));
                 providers::choose(pick, cx);
                 if !is_stay {
                     view.close_models(window, cx);
                 }
             };
-            return chat_rows(&self.catalog.known, &words, self.catalog.all.as_deref(), pick, cx);
+            let catalog = &self.catalog;
+            return chat_rows(&catalog.known, &catalog.failed, &words, catalog.all.as_deref(), pick, cx);
         }
         let c = colors(cx);
         let settings = &hub(cx).settings;

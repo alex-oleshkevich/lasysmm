@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures::future::{AbortHandle, abortable};
 use gpui::{
     AnyElement, App, BorrowAppContext, Context, FontWeight, Global, SharedString, Window, div, prelude::*, px,
 };
@@ -21,6 +22,7 @@ const COMMON: [&str; 4] = [
     "anthropic/claude-haiku-5.5",
 ];
 const SHORT_LIST: usize = 5;
+const MOST_ROWS: usize = 60;
 
 pub type State = Result<AgentState, String>;
 
@@ -30,8 +32,12 @@ pub struct Providers {
     states: BTreeMap<AcpKind, State>,
     /// Ответ поверх показанного списка ждёт следующего вопроса: строки не переезжают под курсором.
     fresh: BTreeMap<AcpKind, State>,
-    asking: BTreeSet<AcpKind>,
-    signing: BTreeSet<AcpKind>,
+    /// Номер последнего вопроса: ответы на прежние не в счёт.
+    asking: BTreeMap<AcpKind, u64>,
+    asked: u64,
+    signing: BTreeMap<AcpKind, AbortHandle>,
+    /// Вход прошёл, ждём, увидит ли его агент.
+    signed: BTreeSet<AcpKind>,
     failed: BTreeMap<AcpKind, String>,
 }
 
@@ -43,7 +49,7 @@ impl Providers {
     }
 
     pub fn is_signing(&self, kind: AcpKind) -> bool {
-        self.signing.contains(&kind)
+        self.signing.contains_key(&kind)
     }
 
     /// Чем кончился прошлый вход, если не вышел.
@@ -54,13 +60,14 @@ impl Providers {
 
 pub fn ask(cx: &mut App) {
     for kind in AGENTS {
-        ask_one(kind, cx);
+        ask_one(kind, false, cx);
     }
 }
 
-fn ask_one(kind: AcpKind, cx: &mut App) {
+/// `again` — спросить заново, даже если ответа на прошлый вопрос ещё нет.
+fn ask_one(kind: AcpKind, again: bool, cx: &mut App) {
     let folder = hub(cx).store.root().join("acp");
-    let is_new = cx.update_global(|providers: &mut Providers, _| {
+    let number = cx.update_global(|providers: &mut Providers, _| {
         if let Some(fresh) = providers.fresh.remove(&kind) {
             providers.states.insert(kind, fresh);
         }
@@ -68,11 +75,14 @@ fn ask_one(kind: AcpKind, cx: &mut App) {
         if providers.states.get(&kind).is_some_and(Result::is_err) {
             providers.states.remove(&kind);
         }
-        providers.asking.insert(kind)
+        if !again && providers.asking.contains_key(&kind) {
+            return None;
+        }
+        providers.asked += 1;
+        providers.asking.insert(kind, providers.asked);
+        Some(providers.asked)
     });
-    if !is_new {
-        return;
-    }
+    let Some(number) = number else { return };
     let asked = RUNTIME.spawn(async move { acp::probe(kind, &folder).await });
     cx.spawn(async move |cx| {
         let state = match asked.await {
@@ -81,9 +91,15 @@ fn ask_one(kind: AcpKind, cx: &mut App) {
         };
         cx.update(|cx| {
             cx.update_global(|providers: &mut Providers, _| {
+                if providers.asking.get(&kind) != Some(&number) {
+                    return;
+                }
                 providers.asking.remove(&kind);
-                let is_ready = |state: &State| matches!(state, Ok(AgentState::Ready { .. }));
-                let is_shown = providers.states.get(&kind).is_some_and(is_ready) && is_ready(&state);
+                if providers.signed.remove(&kind) && state == Ok(AgentState::SignedOut) {
+                    let why = format!("Вход прошёл, но {} его не видит", kind.name());
+                    providers.failed.insert(kind, why);
+                }
+                let is_shown = matches!(providers.states.get(&kind), Some(Ok(AgentState::Ready { .. })));
                 let states = if is_shown { &mut providers.fresh } else { &mut providers.states };
                 states.insert(kind, state);
             });
@@ -93,31 +109,44 @@ fn ask_one(kind: AcpKind, cx: &mut App) {
 }
 
 pub fn sign_in(kind: AcpKind, cx: &mut App) {
-    let folder = hub(cx).store.root().join("acp");
-    let is_new = cx.update_global(|providers: &mut Providers, _| {
-        providers.failed.remove(&kind);
-        providers.signing.insert(kind)
-    });
-    if !is_new {
+    if cx.global::<Providers>().is_signing(kind) {
         return;
     }
-    let asked = RUNTIME.spawn(async move { acp::sign_in(kind, &folder).await });
+    let folder = hub(cx).store.root().join("acp");
+    let (signing, stop) = abortable(async move { acp::sign_in(kind, &folder).await });
+    let asked = RUNTIME.spawn(signing);
+    cx.update_global(|providers: &mut Providers, _| {
+        providers.failed.remove(&kind);
+        providers.signing.insert(kind, stop);
+    });
     cx.spawn(async move |cx| {
         let done = match asked.await {
-            Ok(done) => done.map_err(|error| error.to_string()),
+            Ok(Ok(done)) => done.map_err(|error| error.to_string()),
+            // Отменили сами.
+            Ok(Err(_)) => return,
             Err(_) => Err("Вход прервался".into()),
         };
         cx.update(|cx| {
             cx.update_global(|providers: &mut Providers, _| {
                 providers.signing.remove(&kind);
-                if let Err(why) = done {
-                    providers.failed.insert(kind, why);
+                match done {
+                    Ok(()) => drop(providers.signed.insert(kind)),
+                    Err(why) => drop(providers.failed.insert(kind, why)),
                 }
             });
-            ask_one(kind, cx);
+            ask_one(kind, true, cx);
         });
     })
     .detach();
+}
+
+/// Брошенный вход закрывает его программу.
+pub fn cancel_sign_in(kind: AcpKind, cx: &mut App) {
+    cx.update_global(|providers: &mut Providers, _| {
+        if let Some(task) = providers.signing.remove(&kind) {
+            task.abort();
+        }
+    });
 }
 
 /// Строка меню моделей чата.
@@ -126,6 +155,9 @@ pub enum Pick {
     Model(Model),
     Agent(AcpKind, Option<AcpModel>),
     SignIn(AcpKind),
+    CancelSignIn(AcpKind),
+    /// Спросить модели сервиса ещё раз.
+    Retry,
     /// Показать все модели сервиса с этим адресом.
     All(String),
     Connect,
@@ -146,8 +178,9 @@ pub fn choose(pick: Pick, cx: &mut App) {
             };
         }),
         Pick::SignIn(kind) => sign_in(kind, cx),
+        Pick::CancelSignIn(kind) => cancel_sign_in(kind, cx),
         Pick::Connect => crate::settings::open(Some(crate::settings::Page::Connections), cx),
-        Pick::All(_) => {}
+        Pick::All(_) | Pick::Retry => {}
     }
 }
 
@@ -164,6 +197,7 @@ pub fn chosen(settings: &Settings) -> (Option<String>, Option<String>) {
 /// Группы по провайдерам: сначала установленные агенты, потом сервисы моделей.
 pub fn chat_rows<V: 'static>(
     known: &[Known],
+    failed: &[(String, String)],
     words: &str,
     all: Option<&str>,
     on_pick: impl Fn(&mut V, Pick, &mut Window, &mut Context<V>) + Clone + 'static,
@@ -177,12 +211,14 @@ pub fn chat_rows<V: 'static>(
     };
     let settings = hub(cx).settings.clone();
     let mut lines = Vec::new();
-    let providers = cx.default_global::<Providers>();
+    // Только читаем: `default_global` при отрисовке заставил бы окна рисоваться без конца.
+    let providers = cx.global::<Providers>();
     for kind in AGENTS {
         let is_whole = is_found(kind.name());
         let mut group = Vec::new();
         if providers.is_signing(kind) {
             group.push(Line::Note("Жду вход в браузере…".into()));
+            group.push(Line::Action("Отменить вход".into(), Pick::CancelSignIn(kind)));
         } else {
             match providers.state(kind) {
                 None => group.push(Line::Note("Загружаю модели".into())),
@@ -238,12 +274,22 @@ pub fn chat_rows<V: 'static>(
         }
         let mut group = Vec::new();
         match listed.map(|known| &known.models) {
+            None if failed.iter().any(|(url, _)| *url == service.url) => {
+                let why = failed.iter().filter(|(url, _)| *url == service.url).map(|(_, why)| why.as_str());
+                let why = why.collect::<Vec<_>>().join(". ");
+                group.push(Line::Trouble(why));
+                group.push(Line::Action("Повторить".into(), Pick::Retry));
+            }
             None => group.push(Line::Note("Загружаю модели".into())),
             Some(Err(why)) => group.push(Line::Action(why.clone(), Pick::Connect)),
             Some(Ok(_)) => {
-                for (model, _, note) in models.into_iter().take(60) {
+                let hidden = models.len().saturating_sub(MOST_ROWS);
+                for (model, _, note) in models.into_iter().take(MOST_ROWS) {
                     let is_on = is_on(&model);
                     group.push(Line::Model(model.name.clone(), note, is_on, Pick::Model(model)));
+                }
+                if hidden > 0 {
+                    group.push(Line::Note("Остальные — через поиск".into()));
                 }
                 if is_short {
                     let label = format!("Все модели {name}…");
@@ -255,6 +301,9 @@ pub fn chat_rows<V: 'static>(
             lines.push(Line::Head(name));
             lines.extend(group);
         }
+    }
+    if !words.is_empty() && !lines.iter().any(|line| matches!(line, Line::Model(..))) {
+        lines.push(Line::Note("Такой модели нет".into()));
     }
     lines.push(Line::Action("Добавить провайдера…".into(), Pick::Connect));
 
