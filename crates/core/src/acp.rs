@@ -2,7 +2,7 @@
 
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
@@ -12,10 +12,11 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     ContentBlock, EnvVariable, ErrorCode, ImageContent, InitializeRequest, McpServer, McpServerStdio,
-    NewSessionRequest, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOptions, SessionConfigValueId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, TextContent,
+    NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions, SessionConfigValueId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason,
+    TextContent,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent as AcpRole, Client, Error};
 use base64::Engine;
@@ -57,7 +58,9 @@ const BAD_CONFIG: &str = "cannot check Codex configuration";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AcpError {
-    #[error("Нет программы {0}. Для Claude Code нужен Node.js, для Codex — codex-acp")]
+    #[error(
+        "Нет программы {0}. Для Claude Code нужен Node.js, для Codex — «npm install -g @agentclientprotocol/codex-acp»"
+    )]
     NoProgram(&'static str),
     #[error("Войдите в {0}: в терминале «{1}»")]
     SignIn(&'static str, &'static str),
@@ -138,8 +141,8 @@ async fn session(
         )
         .on_receive_request(
             // Свои инструменты разрешены заранее, всё остальное агенту нельзя.
-            async move |_: RequestPermissionRequest, responder, _connection| {
-                responder.respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled))
+            async move |request: RequestPermissionRequest, responder, _connection| {
+                responder.respond(RequestPermissionResponse::new(refusal(request)))
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -168,7 +171,10 @@ async fn session(
                         let id = mode_id(options).ok_or_else(not_asking)?;
                         let value = SessionConfigValueId::new(CODEX_MODE);
                         let ask = SetSessionConfigOptionRequest::new(session.session_id.clone(), id, value);
-                        connection.send_request(ask).block_task().await?;
+                        let answer = connection.send_request(ask).block_task().await?;
+                        if mode_option(&answer.config_options).is_none_or(|(_, mode)| mode != CODEX_MODE) {
+                            return Err(not_asking());
+                        }
                     } else if reported.any(|mode| mode != CODEX_MODE) {
                         return Err(not_asking());
                     }
@@ -183,6 +189,14 @@ async fn session(
             }
         })
         .await
+}
+
+// «Отменено» Codex понимает как «прервать ход», поэтому сначала обычный отказ.
+fn refusal(request: RequestPermissionRequest) -> RequestPermissionOutcome {
+    let once = request.options.into_iter().find(|option| option.kind == PermissionOptionKind::RejectOnce);
+    once.map_or(RequestPermissionOutcome::Cancelled, |option| {
+        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option.option_id))
+    })
 }
 
 fn mode_id(options: &[SessionConfigOption]) -> Option<agent_client_protocol::v1::schema::SessionConfigId> {
@@ -247,7 +261,8 @@ async fn program_config(kind: AcpKind, folder: &Path) -> Result<AcpAgentConfig, 
     }
 
     let failed = || Error::internal_error().data(BAD_CONFIG);
-    let launch = launch.env("INITIAL_AGENT_MODE", CODEX_MODE);
+    let home = codex_home(folder).map_err(|_| failed())?;
+    let launch = launch.env("INITIAL_AGENT_MODE", CODEX_MODE).env("CODEX_HOME", home);
     let mut servers = Map::new();
     let current = std::env::current_dir().map_err(|_| failed())?;
     for folder in [current.as_path(), folder] {
@@ -288,6 +303,8 @@ async fn program_config(kind: AcpKind, folder: &Path) -> Result<AcpAgentConfig, 
         "approval_policy": "on-request",
         "web_search": "disabled",
         "hooks": {},
+        "notify": [],
+        "project_doc_max_bytes": 0,
         "mcp_servers": servers,
         "features": {
             "apps": false, "browser_use": false, "code_mode": false, "code_mode_only": false,
@@ -301,13 +318,31 @@ async fn program_config(kind: AcpKind, folder: &Path) -> Result<AcpAgentConfig, 
     Ok(launch.env("CODEX_CONFIG", config.to_string()))
 }
 
-/// PATH из оболочки входа: приложению, открытому из Finder, macOS даёт короткий, без npm.
+// Своя папка Codex: личные настройки, AGENTS.md и notify человека в неё не попадают. Вход — ссылкой на его файл.
+fn codex_home(folder: &Path) -> io::Result<String> {
+    let own = folder.join("codex");
+    std::fs::create_dir_all(&own)?;
+    let theirs = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".codex")))
+        .ok_or(io::ErrorKind::NotFound)?;
+    let link = own.join("auth.json");
+    if link.is_symlink() {
+        std::fs::remove_file(&link)?;
+    }
+    if !link.exists() {
+        std::os::unix::fs::symlink(theirs.join("auth.json"), &link)?;
+    }
+    own.into_os_string().into_string().map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+/// PATH из оболочки входа: приложению, открытому из меню или Finder, достаётся короткий, без npm.
 fn login_path() -> Option<&'static str> {
     static LOGIN_PATH: OnceLock<Option<String>> = OnceLock::new();
     LOGIN_PATH
         .get_or_init(|| {
             // Из терминала PATH уже верный, а интерактивная оболочка забрала бы терминал.
-            if !cfg!(target_os = "macos") || io::stdin().is_terminal() {
+            if io::stdin().is_terminal() {
                 return None;
             }
             ask_shell()

@@ -1,5 +1,6 @@
 use gpui::{
-    Anchor, AnyElement, Context, Entity, SharedString, Window, anchored, deferred, div, point, prelude::*, px,
+    Anchor, AnyElement, App, Context, Entity, SharedString, Window, anchored, deferred, div, point,
+    prelude::*, px,
 };
 use gpui_component::input::{Input, InputState};
 use lasysmm_core::RUNTIME;
@@ -38,6 +39,11 @@ impl Use {
     }
 }
 
+/// Отвечает свой агент: выбирать тут нечего.
+fn is_answerer_fixed(kind: Use, cx: &App) -> bool {
+    kind == Use::Agent && hub(cx).settings.acp.is_some()
+}
+
 /// Списки моделей для меню: прежние видны, пока идут новые.
 pub struct Catalog {
     filter: Entity<InputState>,
@@ -61,10 +67,8 @@ impl Workspace {
     fn open_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_reel = self.scene().is_some_and(|scene| scene.is_video());
         self.menu = Some(Menu::Models(if is_reel { Use::Video } else { Use::Agent }));
-        self.catalog.filter.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-            input.focus(window, cx);
-        });
+        self.catalog.filter.update(cx, |input, cx| input.set_value("", window, cx));
+        self.focus_models(window, cx);
         for fresh in std::mem::take(&mut self.catalog.fresh) {
             let mut known = self.catalog.known.iter_mut();
             if let Some(known) = known.find(|known| known.service.url == fresh.service.url) {
@@ -73,6 +77,14 @@ impl Workspace {
         }
         self.ask_catalog(cx);
         cx.notify();
+    }
+
+    // Фокус на поле, которого нет на экране, лишил бы меню клавиши Esc.
+    fn focus_models(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.menu {
+            Some(Menu::Models(kind)) if is_answerer_fixed(kind, cx) => self.focus.focus(window, cx),
+            _ => self.catalog.filter.update(cx, |input, cx| input.focus(window, cx)),
+        }
     }
 
     fn ask_catalog(&mut self, cx: &mut Context<Self>) {
@@ -159,7 +171,7 @@ impl Workspace {
             ui::segment(label, label, tab == kind, cx).flex_1().px(px(4.0)).on_click(cx.listener(
                 move |view, _, window, cx| {
                     view.menu = Some(Menu::Models(tab));
-                    view.catalog.filter.update(cx, |input, cx| input.focus(window, cx));
+                    view.focus_models(window, cx);
                     cx.notify();
                 },
             ))
@@ -172,13 +184,15 @@ impl Workspace {
         let menu = ui::menu(cx)
             .w(px(width))
             .child(ui::segments(cx).m(px(3.0)).children(tabs))
-            .child(
-                div()
-                    .border_b_1()
-                    .border_color(c.line)
-                    .mb(px(4.0))
-                    .child(Input::new(&self.catalog.filter).aria_label("Найти модель").appearance(false)),
-            )
+            .when(!is_answerer_fixed(kind, cx), |menu| {
+                menu.child(
+                    div()
+                        .border_b_1()
+                        .border_color(c.line)
+                        .mb(px(4.0))
+                        .child(Input::new(&self.catalog.filter).aria_label("Найти модель").appearance(false)),
+                )
+            })
             .child(
                 div().id("model-list").h(px(208.0)).overflow_y_scroll().children(self.model_rows(kind, cx)),
             )
