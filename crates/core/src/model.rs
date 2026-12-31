@@ -171,7 +171,7 @@ pub struct Chat {
     pub noted_at: i64,
     /// Прежняя граница разбора на время запроса: к ней возвращаются, если сервис отказал до ответа.
     pub noting: usize,
-    /// Сколько разборов подряд сервис сорвал своей ошибкой. Новые слова начинают счёт заново.
+    /// Сколько разборов подряд сервис сорвал своей ошибкой. Новые слова человека начинают счёт заново.
     pub failed_notes: u32,
     /// Пост подтверждён к выпуску: разобрать сразу.
     pub is_released: bool,
@@ -249,7 +249,6 @@ impl Chat {
             self.noted = self.messages.len();
         }
         self.said_at = chrono::Utc::now().timestamp();
-        self.failed_notes = 0;
     }
 
     /// Граница чужой переписки сдвигается вместе с сообщениями, иначе за неё попадут слова человека.
@@ -298,6 +297,7 @@ impl Chat {
             return;
         }
         self.stamp();
+        self.failed_notes = 0;
         // У другой версии свой текст: правки двух версий в одну запись не складываются.
         let version = self.version;
         let is_same = |message: &Message| match message {
