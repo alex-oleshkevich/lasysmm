@@ -2214,7 +2214,7 @@ impl Work {
         Ok(Done::Over(asked.say))
     }
 
-    async fn build(&self, asked: AskedBuild) -> Result<Done, Failed> {
+    async fn build(&self, mut asked: AskedBuild) -> Result<Done, Failed> {
         let chat = self.store.chat(self.chat_id)?;
         // Не прислала текст — оставила прежний. Стирает его только пустая строка.
         // Человек мог открыть другую версию: тексты берём у той, от которой идёт сборка.
@@ -2223,8 +2223,8 @@ impl Work {
         if let Some(n) = base.filter(|_| base != chat.version) {
             own = self.store.version(self.chat_id, n)?.texts.unwrap_or(own);
         }
-        let caption = asked.caption.unwrap_or(own.0);
-        let comment = asked.comment.unwrap_or(own.1);
+        let caption = asked.caption.take().unwrap_or(own.0);
+        let comment = asked.comment.take().unwrap_or(own.1);
         self.check_text(&caption, &comment)?;
         let touch = Touch::Build(Box::new(asked.scene.clone()));
         self.touching(touch, self.add_build(asked, chat.version, caption, comment)).await
