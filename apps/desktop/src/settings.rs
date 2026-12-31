@@ -1025,7 +1025,7 @@ impl SettingsView {
         let c = colors(cx);
         let is_kind = matches!(kind, Use::Kind(_));
         let (left, width, height) = if is_kind { (28.0, 104.0, 38.0) } else { (14.0, 118.0, 44.0) };
-        let face = self.model_face(kind, cx);
+        let [name, price, chevron] = self.model_face(kind, cx);
         div()
             .relative()
             .border_b_1()
@@ -1033,7 +1033,7 @@ impl SettingsView {
             .child(
                 div()
                     .id(label)
-                    .h(px(height))
+                    .min_h(px(height))
                     .pl(px(left))
                     .pr(px(14.0))
                     .flex()
@@ -1043,7 +1043,20 @@ impl SettingsView {
                     .cursor_pointer()
                     .hover(|style| style.bg(c.stage))
                     .child(div().w(px(width)).flex_none().child(ui::text(label)))
-                    .children(face)
+                    // Не хватило ширины: цена встаёт под название.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .py(px(3.0))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x(px(7.0))
+                            .child(name.max_w_full())
+                            .child(price),
+                    )
+                    .child(chevron)
                     .on_click(cx.listener(move |view, event, window, cx| view.pick(kind, event, window, cx))),
             )
             .children(self.model_list(kind, cx))
