@@ -4,13 +4,13 @@ A desktop app for a social media manager who runs several Instagram clients: a c
 Instagram shows it on the right. Rust on GPUI, for Linux and Mac.
 
 `crates/core` has no window: the agent, storage, search, rendering, releases. `apps/desktop` is the window. `apps/server` is the
-optional publishing server that the user hosts.
+optional publishing server that the user hosts, `apps/cloud` the one we host for everybody (TypeScript on Cloudflare Workers).
 
 | Before you touch | Read |
 |---|---|
 | any feature | `docs/product.md`: what the app promises, and what was cut on purpose |
 | a screen or words a person reads | the `interface` skill, `docs/mockups` |
-| releases, the schedule, `apps/server` | the `publishing` skill |
+| releases, the schedule, `apps/server`, `apps/cloud` | the `publishing` skill |
 | an issue, an epic, a feature page or a version | Tracking below |
 | GPUI code | the `gpui-kit` skill; this app imports `gpui` and `gpui_component` directly |
 
@@ -53,6 +53,8 @@ sh dev/box.sh cargo build --workspace --locked
 - `cargo fmt --all` does not wait in the queue.
 - `docker build -f dev/AppImage.Dockerfile` runs cargo past the queue. Here build `--target tools`, run `cargo build --release` in that image
   with `~/.cargo` and `~/.rustup` mounted, then `sh dev/appimage.sh target/release/lasysmm target/dist/lasysmm-x86_64.AppImage`.
+
+`apps/cloud` needs only node: `npm ci`, `npm run check`, `npm test` (a real workerd with `dev/fake.py`, the files side by side).
 
 ## Tracking
 

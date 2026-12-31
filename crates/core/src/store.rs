@@ -467,6 +467,10 @@ impl Store {
         if let Some(chat) = chats.iter().find(|chat| chat.sent.is_some()) {
             bail!("сервер публикации ещё не ответил, принял ли он «{}»", chat.title);
         }
+        let is_unknown = |chat: &&Chat| chat.trouble.as_ref().is_some_and(|trouble| trouble.is_unknown);
+        if let Some(chat) = chats.iter().find(is_unknown) {
+            bail!("сначала ответьте, вышел ли «{}»", chat.title);
+        }
         Ok(())
     }
 
