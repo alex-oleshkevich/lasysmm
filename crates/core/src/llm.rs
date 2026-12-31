@@ -67,6 +67,8 @@ impl LlmError {
     pub fn fix(&self) -> Fix {
         match self {
             Self::Key | Self::Money | Self::Keychain(_) => Fix::Connections,
+            // Вход и программа агента чинятся там же, где сервисы.
+            Self::Acp(error) if error.needs_settings() => Fix::Connections,
             _ if self.needs_settings() => Fix::Settings,
             _ => Fix::Retry,
         }

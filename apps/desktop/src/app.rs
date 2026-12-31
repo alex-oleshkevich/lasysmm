@@ -33,6 +33,7 @@ use crate::hub::{Hub, edit_settings, hub};
 use crate::library::Library;
 use crate::models::Catalog;
 use crate::player::PlayerView;
+use crate::providers::Providers;
 use crate::release::Download;
 use crate::release::{Login, ReleaseForm};
 use crate::schedule::Schedule;
@@ -314,6 +315,7 @@ impl Workspace {
                 cx.quit();
             }
         });
+        cx.observe_global::<Providers>(|_, cx| cx.notify()).detach();
         let mut changes = hub(cx).store.watch();
         let watch = cx.spawn_in(window, async move |view, cx| {
             while changes.changed().await.is_ok() {
@@ -423,7 +425,6 @@ impl Workspace {
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hub = hub(cx).clone();
         self.catalog.known.retain(|known| hub.settings.services.contains(&known.service));
-        self.ask_missing_agent(cx);
         self.clients = hub.store.clients().unwrap_or_default();
         let before = std::mem::replace(&mut self.chats, hub.store.chats().unwrap_or_default());
         if self.tab == Tab::Schedule {

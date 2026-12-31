@@ -1,16 +1,14 @@
-use std::collections::{BTreeMap, BTreeSet};
-
 use gpui::{
     Anchor, AnyElement, Context, Entity, SharedString, Window, anchored, deferred, div, point, prelude::*, px,
 };
 use gpui_component::input::{Input, InputState};
 use lasysmm_core::RUNTIME;
-use lasysmm_core::acp;
 use lasysmm_core::llm::ModelInfo;
-use lasysmm_core::settings::{AcpKind, AcpModel, Model, Models, Service};
+use lasysmm_core::settings::{Model, Models, Service};
 
 use crate::app::{Menu, Workspace};
-use crate::hub::{edit_settings, hub};
+use crate::hub::hub;
+use crate::providers::{self, Pick, chat_rows};
 use crate::settings::{Known, Page, Use, ask_models, found};
 use crate::theme::colors;
 use crate::ui;
@@ -24,7 +22,8 @@ impl Use {
             Self::Images => models.images.as_ref(),
             Self::Video => models.video.as_ref(),
             Self::Music => models.music.as_ref(),
-            _ => models.agent.as_ref(),
+            // Модель чата общая, в чате она не хранится.
+            _ => None,
         }
     }
 
@@ -36,7 +35,7 @@ impl Use {
             }
             Self::Video => models.video = model,
             Self::Music => models.music = model,
-            _ => models.agent = model,
+            _ => {}
         }
     }
 }
@@ -50,11 +49,8 @@ pub struct Catalog {
     asking: Vec<String>,
     /// Адрес сервиса и почему его список не обновился.
     failed: Vec<(String, String)>,
-    /// Модели агентов или почему их не узнать.
-    agents: BTreeMap<AcpKind, Result<Vec<AcpModel>, String>>,
-    /// Ответ поверх показанного списка ждёт следующего открытия.
-    fresh_agents: BTreeMap<AcpKind, Result<Vec<AcpModel>, String>>,
-    asking_agents: BTreeSet<AcpKind>,
+    /// Адрес сервиса, у которого в чате показаны все модели.
+    all: Option<String>,
 }
 
 impl Catalog {
@@ -67,9 +63,7 @@ impl Catalog {
             fresh: Vec::new(),
             asking: Vec::new(),
             failed: Vec::new(),
-            agents: BTreeMap::new(),
-            fresh_agents: BTreeMap::new(),
-            asking_agents: BTreeSet::new(),
+            all: None,
         }
     }
 }
@@ -89,47 +83,11 @@ impl Workspace {
             }
         }
         self.ask_catalog(cx);
-        self.catalog.agents.append(&mut self.catalog.fresh_agents);
+        self.catalog.all = None;
         if !is_reel {
-            self.ask_agent(cx);
+            providers::ask(cx);
         }
         cx.notify();
-    }
-
-    /// Агента сменили при открытом меню: его модели ещё не спрашивали.
-    pub fn ask_missing_agent(&mut self, cx: &mut Context<Self>) {
-        let is_shown = matches!(self.menu, Some(Menu::Models(Use::Agent)));
-        if is_shown && hub(cx).settings.acp.is_some_and(|kind| !self.catalog.agents.contains_key(&kind)) {
-            self.ask_agent(cx);
-        }
-    }
-
-    fn ask_agent(&mut self, cx: &mut Context<Self>) {
-        let Some(kind) = hub(cx).settings.acp else { return };
-        if !self.catalog.asking_agents.insert(kind) {
-            return;
-        }
-        // Прежнюю беду не показываем: идёт новая попытка.
-        if self.catalog.agents.get(&kind).is_some_and(Result::is_err) {
-            self.catalog.agents.remove(&kind);
-        }
-        let folder = hub(cx).store.root().join("acp");
-        let asked = RUNTIME.spawn(async move { acp::models(kind, &folder).await });
-        cx.spawn(async move |view, cx| {
-            let models = match asked.await {
-                Ok(models) => models.map_err(|error| error.to_string()),
-                Err(_) => Err("Проверка прервалась".into()),
-            };
-            let _ = view.update(cx, |view: &mut Self, cx| {
-                view.catalog.asking_agents.remove(&kind);
-                // Строки не переезжают под курсором.
-                let shown = matches!(view.catalog.agents.get(&kind), Some(Ok(_)));
-                let lists = if shown { &mut view.catalog.fresh_agents } else { &mut view.catalog.agents };
-                lists.insert(kind, models);
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn ask_catalog(&mut self, cx: &mut Context<Self>) {
@@ -196,12 +154,10 @@ impl Workspace {
         let settings = &hub(cx).settings;
         let own = settings.with(&self.draft().models);
         let changed = TABS[1..].iter().filter(|(kind, _)| kind.of(&own) != kind.of(settings));
-        let chat = match own.acp {
-            Some(kind) => Some(match settings.acp_models.get(&kind) {
-                Some(model) => format!("{} · {}", kind.name(), model.name),
-                None => kind.name().to_owned(),
-            }),
-            None => own.agent.as_ref().map(|model| model.name.clone()),
+        let chat = match providers::chosen(settings) {
+            (Some(agent), Some(model)) if settings.acp.is_some() => Some(format!("{agent} · {model}")),
+            (agent, None) => agent,
+            (_, model) => model,
         };
         let names: Vec<String> = changed
             .filter_map(|(kind, _)| kind.of(&own))
@@ -224,7 +180,7 @@ impl Workspace {
                 move |view, _, window, cx| {
                     view.menu = Some(Menu::Models(tab));
                     if tab == Use::Agent {
-                        view.ask_agent(cx);
+                        providers::ask(cx);
                     }
                     view.catalog.filter.update(cx, |input, cx| input.focus(window, cx));
                     cx.notify();
@@ -239,17 +195,20 @@ impl Workspace {
         let menu = ui::menu(cx)
             .w(px(width))
             .child(ui::segments(cx).m(px(3.0)).children(tabs))
-            .child({
-                let filter = Input::new(&self.catalog.filter).aria_label("Найти модель").appearance(false);
-                // Свой агент отвечает: искать нечего, но поле держит фокус, иначе буквы и Backspace попадут в пост.
-                if kind == Use::Agent && hub(cx).settings.acp.is_some() {
-                    div().h_0().overflow_hidden().opacity(0.0).child(filter)
-                } else {
-                    div().border_b_1().border_color(c.line).mb(px(4.0)).child(filter)
-                }
-            })
             .child(
-                div().id("model-list").h(px(208.0)).overflow_y_scroll().children(self.model_rows(kind, cx)),
+                div()
+                    .border_b_1()
+                    .border_color(c.line)
+                    .mb(px(4.0))
+                    .child(Input::new(&self.catalog.filter).aria_label("Найти модель").appearance(false)),
+            )
+            .child(
+                div()
+                    .id("model-list")
+                    // Группам провайдеров нужно больше места, чем одному списку.
+                    .h(px(if kind == Use::Agent { 320.0 } else { 208.0 }))
+                    .overflow_y_scroll()
+                    .children(self.model_rows(kind, cx)),
             )
             .on_mouse_down_out(cx.listener(|view, _, window, cx| {
                 // Нажатие, что закрыло список, до кнопки не доходит: иначе она открыла бы его снова.
@@ -267,13 +226,24 @@ impl Workspace {
     }
 
     fn model_rows(&self, kind: Use, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if kind == Use::Agent {
+            let words = self.catalog.filter.read(cx).value();
+            let pick = |view: &mut Self, pick: Pick, window: &mut Window, cx: &mut Context<Self>| {
+                if let Pick::All(url) = pick {
+                    view.catalog.all = Some(url);
+                    return cx.notify();
+                }
+                // После «Войти» меню остаётся: в нём появятся модели.
+                let is_stay = matches!(pick, Pick::SignIn(_));
+                providers::choose(pick, cx);
+                if !is_stay {
+                    view.close_models(window, cx);
+                }
+            };
+            return chat_rows(&self.catalog.known, &words, self.catalog.all.as_deref(), pick, cx);
+        }
         let c = colors(cx);
         let settings = &hub(cx).settings;
-        if kind == Use::Agent
-            && let Some(acp) = settings.acp
-        {
-            return self.agent_rows(acp, cx);
-        }
         let words = self.catalog.filter.read(cx).value().to_lowercase();
         let own = settings.with(&self.draft().models);
         // Модель убранного сервиса не работает, галочка у неё обманула бы.
@@ -350,65 +320,5 @@ impl Workspace {
             rows.push(line().child(say("Такой модели нет".into())).into_any_element());
         }
         rows
-    }
-
-    /// Модели самого агента: первая строка — не выбирать за него.
-    fn agent_rows(&self, kind: AcpKind, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let c = colors(cx);
-        let chosen = hub(cx).settings.acp_models.get(&kind).map(|model| model.id.clone());
-        let listed = match self.catalog.agents.get(&kind) {
-            Some(Ok(models)) => models,
-            Some(Err(why)) => {
-                let open = ui::outlined("open-settings", "Открыть настройки", cx).on_click(cx.listener(
-                    |view, _, window, cx| {
-                        view.close_models(window, cx);
-                        crate::settings::open(Some(Page::Models), cx);
-                    },
-                ));
-                let trouble = div()
-                    .p(px(10.0))
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap(px(10.0))
-                    .child(div().text_color(c.bad).child(ui::text(why.clone())))
-                    .child(open);
-                return vec![trouble.into_any_element()];
-            }
-            None => {
-                let line = div().p(px(10.0)).flex().items_center().gap(px(10.0));
-                let text = div().text_color(c.dim).child(ui::text("Загружаю модели"));
-                return vec![line.child(ui::spinner(16.0, cx)).child(text).into_any_element()];
-            }
-        };
-        let own = AcpModel { id: String::new(), name: format!("Как решит {}", kind.name()) };
-        std::iter::once(&own)
-            .chain(listed)
-            .map(|model| {
-                let pick = (!model.id.is_empty()).then(|| model.clone());
-                let is_on = chosen.as_deref() == pick.as_ref().map(|model| model.id.as_str());
-                let id = SharedString::from(format!("acp-model {}", model.id));
-                ui::menu_item(id, model.name.clone(), cx)
-                    .aria_selected(is_on)
-                    .child(div().flex_1().truncate().child(ui::text(model.name.clone())))
-                    .child(
-                        div()
-                            .w(px(16.0))
-                            .flex_none()
-                            .when(is_on, |slot| slot.child(ui::icon("check", 16.0, c.ink))),
-                    )
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        let pick = pick.clone();
-                        edit_settings(cx, |settings| {
-                            match pick {
-                                Some(model) => settings.acp_models.insert(kind, model),
-                                None => settings.acp_models.remove(&kind),
-                            };
-                        });
-                        view.close_models(window, cx);
-                    }))
-                    .into_any_element()
-            })
-            .collect()
     }
 }

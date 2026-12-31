@@ -10,6 +10,7 @@ mod library;
 mod models;
 mod motion;
 mod player;
+mod providers;
 mod release;
 mod schedule;
 mod settings;

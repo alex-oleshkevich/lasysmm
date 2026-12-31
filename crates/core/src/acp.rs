@@ -11,12 +11,13 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, EnvVariable, ErrorCode, ImageContent, InitializeRequest, McpServer, McpServerStdio,
-    NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigId,
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
-    SessionConfigSelectOptions, SessionConfigValueId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, TextContent,
+    AuthAccount, AuthState, AuthStatusRequest, AuthenticateRequest, ContentBlock, EnvVariable, ErrorCode,
+    ImageContent, InitializeRequest, McpServer, McpServerStdio, NewSessionRequest, PermissionOptionKind,
+    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionConfigId, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOption, SessionConfigSelectOptions, SessionConfigValueId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason,
+    TextContent,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent as AcpRole, Client, Error};
 use base64::Engine;
@@ -58,6 +59,8 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_MODELS: usize = 30;
 const MAX_NAME: usize = 60;
 const MAX_ID: usize = 200;
+/// Столько ждём, пока человек входит в браузере.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
 const NOT_ASKING: &str = "the agent is not in its asking mode";
 const BAD_CONFIG: &str = "cannot check Codex configuration";
 const REFUSED: &str = "the agent gave up after a refusal";
@@ -69,8 +72,8 @@ pub enum AcpError {
         "Нет программы {0}. Для Claude Code нужен Node.js, для Codex — «npm install -g @agentclientprotocol/codex-acp»"
     )]
     NoProgram(&'static str),
-    #[error("Войдите в {0}: в терминале «{1}»")]
-    SignIn(&'static str, &'static str),
+    #[error("Войдите в {0}: настройки, раздел «Подключения»")]
+    SignIn(&'static str),
     #[error("{0} не перешёл в режим, где он спрашивает. Приложение ему ничего не послало")]
     NotAsking(&'static str),
     #[error("Не получилось проверить настройки Codex")]
@@ -83,11 +86,13 @@ pub enum AcpError {
     NoModel(&'static str, String),
     #[error("{0} не ответил за три минуты")]
     Slow(&'static str),
+    #[error("Войти в {0} не получилось")]
+    Login(&'static str),
 }
 
 impl AcpError {
     pub fn needs_settings(&self) -> bool {
-        matches!(self, Self::NoProgram(_) | Self::SignIn(..) | Self::NotAsking(_))
+        matches!(self, Self::NoProgram(_) | Self::SignIn(_) | Self::NotAsking(_))
     }
 }
 
@@ -111,14 +116,84 @@ pub(crate) async fn turn(
     done.map(drop).map_err(|error| explain(kind, model, error))
 }
 
-/// Какие модели предлагает агент. Ему ничего не пишут.
-pub async fn models(kind: AcpKind, folder: &Path) -> Result<Vec<AcpModel>, AcpError> {
+/// Что с агентом на этом компьютере.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AgentState {
+    NotInstalled,
+    SignedOut,
+    Ready { account: Option<String>, models: Vec<AcpModel> },
+}
+
+/// Узнаёт про агента, ничего ему не написав.
+pub async fn probe(kind: AcpKind, folder: &Path) -> Result<AgentState, AcpError> {
+    let program = address("LASYSMM_ACP_PROGRAM", kind.program());
+    if !tokio::task::spawn_blocking(move || is_installed(&program)).await.unwrap_or(false) {
+        return Ok(AgentState::NotInstalled);
+    }
     std::fs::create_dir_all(folder).map_err(|_| AcpError::Stopped(kind.name()))?;
     let (events, _received) = events::unbounded_channel();
     let listed = session(kind, folder, None, &[], None, events);
     let listed = tokio::time::timeout(LIST_TIMEOUT, listed).await;
-    let listed = listed.map_err(|_| AcpError::Slow(kind.name()))?;
-    listed.map_err(|error| explain(kind, None, error))
+    match listed.map_err(|_| AcpError::Slow(kind.name()))? {
+        Ok((account, models)) => Ok(AgentState::Ready { account, models }),
+        Err(error) if error.code == ErrorCode::AuthRequired => Ok(AgentState::SignedOut),
+        Err(error) => Err(explain(kind, None, error)),
+    }
+}
+
+/// Открывает вход в браузере и ждёт, пока человек войдёт.
+pub async fn sign_in(kind: AcpKind, folder: &Path) -> Result<(), AcpError> {
+    std::fs::create_dir_all(folder).map_err(|_| AcpError::Login(kind.name()))?;
+    let done = tokio::time::timeout(LOGIN_TIMEOUT, log_in(kind)).await;
+    done.ok().and_then(Result::ok).ok_or(AcpError::Login(kind.name()))
+}
+
+async fn log_in(kind: AcpKind) -> Result<(), Error> {
+    let path = tokio::task::spawn_blocking(login_path).await.ok().flatten();
+    let mut launch = AcpAgentConfig::new(address("LASYSMM_ACP_PROGRAM", kind.program()));
+    if let Some(path) = path {
+        launch = launch.env("PATH", path);
+    }
+    match kind {
+        // Адаптер запускает вход самого Claude Code, по ACP это сделать нельзя.
+        AcpKind::Claude => {
+            let mut command = tokio::process::Command::new(launch.command());
+            command
+                .args(["-y", CLAUDE_PACKAGE, "--cli", "auth", "login", "--claudeai"])
+                .envs(launch.environment())
+                // Открытый ввод: закрытый программа принимает за отказ от входа.
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let mut child = command.spawn().map_err(|_| Error::internal_error())?;
+            // `wait` закрыл бы ввод сам: держим его у себя.
+            let _input = child.stdin.take();
+            let status = child.wait().await;
+            status.ok().filter(|status| status.success()).map(drop).ok_or_else(Error::internal_error)
+        }
+        // Вход пишется в обычную папку Codex, откуда приложение берёт только его.
+        AcpKind::Codex => {
+            Client
+                .v1()
+                .on_close(async |_connection| Err(Error::internal_error()))
+                .connect_with(AcpAgent::new(launch), async |connection: ConnectionTo<AcpRole>| {
+                    let hello = InitializeRequest::new(ProtocolVersion::V1);
+                    connection.send_request(hello).block_task().await?;
+                    connection.send_request(AuthenticateRequest::new("chat-gpt")).block_task().await?;
+                    Ok(())
+                })
+                .await
+        }
+    }
+}
+
+fn is_installed(program: &str) -> bool {
+    if program.contains('/') {
+        return Path::new(program).is_file();
+    }
+    let path = login_path().map(Into::into).or_else(|| std::env::var_os("PATH"));
+    path.is_some_and(|path| std::env::split_paths(&path).any(|folder| folder.join(program).is_file()))
 }
 
 fn explain(kind: AcpKind, model: Option<&AcpModel>, error: Error) -> AcpError {
@@ -133,7 +208,7 @@ fn explain(kind: AcpKind, model: Option<&AcpModel>, error: Error) -> AcpError {
     } else if let Some(model) = model.filter(|_| data.contains(NO_MODEL)) {
         AcpError::NoModel(kind.name(), model.name.clone())
     } else if error.code == ErrorCode::AuthRequired {
-        AcpError::SignIn(kind.name(), kind.sign_in())
+        AcpError::SignIn(kind.name())
     } else if data.contains("os error 2)") || data.contains("program not found") {
         AcpError::NoProgram(kind.program())
     } else {
@@ -148,7 +223,7 @@ async fn session(
     tools: &[Value],
     prompt: Option<Vec<Value>>,
     events: events::UnboundedSender<Event>,
-) -> Result<Vec<AcpModel>, Error> {
+) -> Result<(Option<String>, Vec<AcpModel>), Error> {
     let process = AcpAgent::new(program_config(kind, folder).await?);
     let internal = |error: io::Error| Error::internal_error().data(error.to_string());
     let server = ToolServer::start(tools, events.clone()).await.map_err(internal)?;
@@ -183,6 +258,16 @@ async fn session(
             let initialized =
                 connection.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
             let takes_images = initialized.agent_capabilities.prompt_capabilities.image;
+            let mut account = None;
+            if prompt.is_none() {
+                // Не все отвечают на этот вопрос: тогда про вход скажет сама сессия.
+                if let Ok(status) = connection.send_request(AuthStatusRequest::new()).block_task().await {
+                    if status.state == AuthState::Unauthenticated {
+                        return Err(Error::auth_required());
+                    }
+                    account = status.accounts.first().and_then(account_name);
+                }
+            }
             let request = NewSessionRequest::new(folder)
                 .mcp_servers(vec![McpServer::Stdio(bridge)])
                 .meta(session_options(kind));
@@ -190,7 +275,7 @@ async fn session(
             let options = session.config_options.as_deref().unwrap_or_default();
             let offered = model_option(options);
             let Some(prompt) = prompt else {
-                return Ok(offered.map(|(_, models)| models).unwrap_or_default());
+                return Ok((account, offered.map(|(_, models)| models).unwrap_or_default()));
             };
             let not_asking = || Error::internal_error().data(NOT_ASKING);
             match kind {
@@ -232,7 +317,7 @@ async fn session(
             let request = PromptRequest::new(session.session_id, blocks);
             let response = connection.send_request(request).block_task().await?;
             match response.stop_reason {
-                StopReason::EndTurn => Ok(Vec::new()),
+                StopReason::EndTurn => Ok((None, Vec::new())),
                 StopReason::Cancelled => Err(Error::internal_error().data(REFUSED)),
                 _ => Err(Error::internal_error()),
             }
@@ -259,6 +344,13 @@ fn mode_option(options: &[SessionConfigOption]) -> Option<(SessionConfigSelectOp
     let option = options.iter().find(|option| option.category == Some(SessionConfigOptionCategory::Mode))?;
     let SessionConfigKind::Select(select) = &option.kind else { return None };
     Some((select.options.clone(), select.current_value.0.to_string()))
+}
+
+// Почта, а у ключа без почты — его название.
+fn account_name(account: &AuthAccount) -> Option<String> {
+    let name = account.email.as_deref().unwrap_or(&account.label);
+    let name: String = name.chars().filter(|c| is_printable(*c)).take(MAX_NAME).collect();
+    (!name.is_empty()).then_some(name)
 }
 
 // Список приходит от чужой программы: длину и число ограничиваем. «default» — это «как решит агент».

@@ -24,10 +24,8 @@ pub struct Settings {
     /// Разбирает надиктованное.
     pub voice: Option<Model>,
     pub search: Search,
-    /// Кто отвечает в чате вместо модели агента. Темам и памяти модель агента всё равно нужна.
+    /// Агент, который отвечает в чате. Поиск, темы и память всё равно делает `agent`.
     pub acp: Option<AcpKind>,
-    /// Агент, которого выбирали прошлый раз: переключатель «Агент» возвращает к нему.
-    pub last_acp: Option<AcpKind>,
     /// Модель самого агента; нет записи — решает он.
     pub acp_models: BTreeMap<AcpKind, AcpModel>,
     /// Выключено — в расписании напоминания, посты человек выкладывает сам.
@@ -61,7 +59,6 @@ pub struct Model {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Models {
-    pub agent: Option<Model>,
     pub images: Option<Model>,
     /// Та же, что для картинок, если она принимает фото.
     pub edit: Option<Model>,
@@ -135,13 +132,6 @@ impl AcpKind {
             Self::Codex => "codex-acp",
         }
     }
-
-    pub(crate) fn sign_in(self) -> &'static str {
-        match self {
-            Self::Claude => "claude auth login",
-            Self::Codex => "npx -y @openai/codex login",
-        }
-    }
 }
 
 impl Settings {
@@ -182,7 +172,6 @@ impl Settings {
             model.clone().filter(|model| self.services.iter().any(|service| service.url == model.service))
         };
         let mut settings = self.clone();
-        settings.agent = own(&chosen.agent).or(settings.agent);
         settings.video = own(&chosen.video).or(settings.video);
         settings.music = own(&chosen.music).or(settings.music);
         if let Some(images) = own(&chosen.images) {

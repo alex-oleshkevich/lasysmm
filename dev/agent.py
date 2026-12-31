@@ -2,12 +2,25 @@
 """Свой агент для стенда вместо Claude Code и Codex: ACP по stdio, инструменты приложения по MCP.
 Слова сообщения выбирают ответ: «нарисуй» — заказ картинки, «собери» — версия, «сам» — просит разрешение
 на свой инструмент, «долго» — молчит минуту, «не вошёл» — отказ входа.
-Пока есть файл /tmp/stand-agent-logged-out, не открывает сессию: так выглядит агент без входа."""
+Пока есть файл /tmp/stand-agent-logged-out, вход не выполнен; «Войти» его убирает."""
 import json, os, subprocess, sys, time
 
 # Так приложение спрашивает Codex о чужих MCP-серверах перед запуском.
 if "mcp" in sys.argv[1:]:
     print("[]")
+    sys.exit()
+
+LOGGED_OUT = "/tmp/stand-agent-logged-out"
+
+
+def log_in():
+    time.sleep(3)
+    if os.path.exists(LOGGED_OUT):
+        os.remove(LOGGED_OUT)
+
+
+if "--cli" in sys.argv[1:]:
+    log_in()
     sys.exit()
 
 bridge = None
@@ -99,8 +112,15 @@ while True:
     if method == "initialize":
         send(sys.stdout, {"id": id, "result": {"protocolVersion": 1, "agentCapabilities": {
             "promptCapabilities": {"image": True}}, "authMethods": []}})
+    elif method == "auth/status":
+        state = {"state": "unauthenticated"} if os.path.exists(LOGGED_OUT) else {
+            "state": "authenticated", "accounts": [{"label": "Max", "email": "stand@example.com"}]}
+        send(sys.stdout, {"id": id, "result": state})
+    elif method == "authenticate":
+        log_in()
+        send(sys.stdout, {"id": id, "result": {}})
     elif method == "session/new":
-        if os.path.exists("/tmp/stand-agent-logged-out"):
+        if os.path.exists(LOGGED_OUT):
             send(sys.stdout, {"id": id, "error": {"code": -32000, "message": "Authentication required"}})
             continue
         model = "default"

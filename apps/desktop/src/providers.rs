@@ -1,0 +1,313 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use gpui::{
+    AnyElement, App, BorrowAppContext, Context, FontWeight, Global, SharedString, Window, div, prelude::*, px,
+};
+use lasysmm_core::RUNTIME;
+use lasysmm_core::acp::{self, AgentState};
+use lasysmm_core::settings::{AcpKind, AcpModel, Model, Settings};
+
+use crate::hub::{edit_settings, hub};
+use crate::settings::{Known, Use, found, service_name};
+use crate::theme::colors;
+use crate::ui;
+
+const AGENTS: [AcpKind; 2] = [AcpKind::Claude, AcpKind::Codex];
+/// Эти модели сервиса видны в меню сразу, остальные — по «Все модели».
+const COMMON: [&str; 4] = [
+    "google/gemini-helium",
+    "anthropic/claude-opus-5.6",
+    "anthropic/claude-sonnet-5.6",
+    "anthropic/claude-haiku-5.5",
+];
+const SHORT_LIST: usize = 5;
+
+pub type State = Result<AgentState, String>;
+
+/// Агенты на этом компьютере: одно знание на оба окна.
+#[derive(Default)]
+pub struct Providers {
+    states: BTreeMap<AcpKind, State>,
+    /// Ответ поверх показанного списка ждёт следующего вопроса: строки не переезжают под курсором.
+    fresh: BTreeMap<AcpKind, State>,
+    asking: BTreeSet<AcpKind>,
+    signing: BTreeSet<AcpKind>,
+    failed: BTreeMap<AcpKind, String>,
+}
+
+impl Global for Providers {}
+
+impl Providers {
+    pub fn state(&self, kind: AcpKind) -> Option<&State> {
+        self.states.get(&kind)
+    }
+
+    pub fn is_signing(&self, kind: AcpKind) -> bool {
+        self.signing.contains(&kind)
+    }
+
+    /// Чем кончился прошлый вход, если не вышел.
+    pub fn failure(&self, kind: AcpKind) -> Option<&str> {
+        self.failed.get(&kind).map(String::as_str)
+    }
+}
+
+pub fn ask(cx: &mut App) {
+    for kind in AGENTS {
+        ask_one(kind, cx);
+    }
+}
+
+fn ask_one(kind: AcpKind, cx: &mut App) {
+    let folder = hub(cx).store.root().join("acp");
+    let is_new = cx.update_global(|providers: &mut Providers, _| {
+        if let Some(fresh) = providers.fresh.remove(&kind) {
+            providers.states.insert(kind, fresh);
+        }
+        // Прежнюю беду не показываем: идёт новая попытка.
+        if providers.states.get(&kind).is_some_and(Result::is_err) {
+            providers.states.remove(&kind);
+        }
+        providers.asking.insert(kind)
+    });
+    if !is_new {
+        return;
+    }
+    let asked = RUNTIME.spawn(async move { acp::probe(kind, &folder).await });
+    cx.spawn(async move |cx| {
+        let state = match asked.await {
+            Ok(state) => state.map_err(|error| error.to_string()),
+            Err(_) => Err("Проверка прервалась".into()),
+        };
+        cx.update(|cx| {
+            cx.update_global(|providers: &mut Providers, _| {
+                providers.asking.remove(&kind);
+                let is_ready = |state: &State| matches!(state, Ok(AgentState::Ready { .. }));
+                let is_shown = providers.states.get(&kind).is_some_and(is_ready) && is_ready(&state);
+                let states = if is_shown { &mut providers.fresh } else { &mut providers.states };
+                states.insert(kind, state);
+            });
+        });
+    })
+    .detach();
+}
+
+pub fn sign_in(kind: AcpKind, cx: &mut App) {
+    let folder = hub(cx).store.root().join("acp");
+    let is_new = cx.update_global(|providers: &mut Providers, _| {
+        providers.failed.remove(&kind);
+        providers.signing.insert(kind)
+    });
+    if !is_new {
+        return;
+    }
+    let asked = RUNTIME.spawn(async move { acp::sign_in(kind, &folder).await });
+    cx.spawn(async move |cx| {
+        let done = match asked.await {
+            Ok(done) => done.map_err(|error| error.to_string()),
+            Err(_) => Err("Вход прервался".into()),
+        };
+        cx.update(|cx| {
+            cx.update_global(|providers: &mut Providers, _| {
+                providers.signing.remove(&kind);
+                if let Err(why) = done {
+                    providers.failed.insert(kind, why);
+                }
+            });
+            ask_one(kind, cx);
+        });
+    })
+    .detach();
+}
+
+/// Строка меню моделей чата.
+#[derive(Clone)]
+pub enum Pick {
+    Model(Model),
+    Agent(AcpKind, Option<AcpModel>),
+    SignIn(AcpKind),
+    /// Показать все модели сервиса с этим адресом.
+    All(String),
+    Connect,
+}
+
+/// Выбор в меню один на все чаты.
+pub fn choose(pick: Pick, cx: &mut App) {
+    match pick {
+        Pick::Model(model) => edit_settings(cx, |settings| {
+            settings.agent = Some(model);
+            settings.acp = None;
+        }),
+        Pick::Agent(kind, model) => edit_settings(cx, |settings| {
+            settings.acp = Some(kind);
+            match model {
+                Some(model) => settings.acp_models.insert(kind, model),
+                None => settings.acp_models.remove(&kind),
+            };
+        }),
+        Pick::SignIn(kind) => sign_in(kind, cx),
+        Pick::Connect => crate::settings::open(Some(crate::settings::Page::Connections), cx),
+        Pick::All(_) => {}
+    }
+}
+
+/// Кто отвечает в чате: имя агента или сервиса и модель.
+pub fn chosen(settings: &Settings) -> (Option<String>, Option<String>) {
+    if let Some(kind) = settings.acp {
+        let model = settings.acp_models.get(&kind).map(|model| model.name.clone());
+        return (Some(kind.name().to_owned()), model);
+    }
+    let model = settings.agent.as_ref();
+    (model.map(|model| service_name(&model.service)), model.map(|model| model.name.clone()))
+}
+
+/// Группы по провайдерам: сначала установленные агенты, потом сервисы моделей.
+pub fn chat_rows<V: 'static>(
+    known: &[Known],
+    words: &str,
+    all: Option<&str>,
+    on_pick: impl Fn(&mut V, Pick, &mut Window, &mut Context<V>) + Clone + 'static,
+    cx: &mut Context<V>,
+) -> Vec<AnyElement> {
+    let c = colors(cx);
+    let words = words.trim().to_lowercase();
+    let is_found = |name: &str| {
+        let name = name.to_lowercase();
+        words.split_whitespace().all(|word| name.contains(word))
+    };
+    let settings = hub(cx).settings.clone();
+    let mut lines = Vec::new();
+    let providers = cx.default_global::<Providers>();
+    for kind in AGENTS {
+        let is_whole = is_found(kind.name());
+        let mut group = Vec::new();
+        if providers.is_signing(kind) {
+            group.push(Line::Note("Жду вход в браузере…".into()));
+        } else {
+            match providers.state(kind) {
+                None => group.push(Line::Note("Загружаю модели".into())),
+                Some(Ok(AgentState::NotInstalled)) => {}
+                Some(Ok(AgentState::SignedOut)) => {
+                    group.extend(providers.failure(kind).map(|why| Line::Trouble(why.to_owned())));
+                    let label = format!("Войти в {}…", kind.name());
+                    group.push(Line::Action(label, Pick::SignIn(kind)));
+                }
+                Some(Err(why)) => group.push(Line::Trouble(why.clone())),
+                Some(Ok(AgentState::Ready { models, .. })) => {
+                    let current = settings.acp_models.get(&kind).map(|model| model.id.as_str());
+                    let is_on = |id: Option<&str>| settings.acp == Some(kind) && current == id;
+                    let own = format!("Как решит {}", kind.name());
+                    if is_whole || is_found(&own) {
+                        group.push(Line::Model(own, String::new(), is_on(None), Pick::Agent(kind, None)));
+                    }
+                    for model in models.iter().filter(|model| is_whole || is_found(&model.name)) {
+                        let pick = Pick::Agent(kind, Some(model.clone()));
+                        let is_on = is_on(Some(&model.id));
+                        group.push(Line::Model(model.name.clone(), String::new(), is_on, pick));
+                    }
+                }
+            }
+        }
+        let is_shown =
+            words.is_empty() || is_whole || group.iter().any(|line| matches!(line, Line::Model(..)));
+        if is_shown && !group.is_empty() {
+            lines.push(Line::Head(kind.name().to_owned()));
+            lines.extend(group);
+        }
+    }
+    let current = settings.agent.as_ref().filter(|_| settings.acp.is_none());
+    for service in &settings.services {
+        let name = service_name(&service.url);
+        let is_whole = is_found(&name);
+        let listed = known.iter().find(|known| known.service.url == service.url);
+        let search = if is_whole { "" } else { words.as_str() };
+        let mut models: Vec<_> = found(known, settings.services.len(), Use::Agent, search)
+            .filter(|(model, ..)| model.service == service.url)
+            .collect();
+        let is_on = |model: &Model| {
+            current.is_some_and(|current| (&current.service, &current.id) == (&model.service, &model.id))
+        };
+        let is_short = words.is_empty() && all != Some(service.url.as_str()) && models.len() > SHORT_LIST;
+        if is_short {
+            // Выбранная и привычные сверху, остальное место — первые по списку.
+            models.sort_by_key(|(model, ..)| {
+                let common = COMMON.iter().position(|id| *id == model.id);
+                (!is_on(model), common.unwrap_or(COMMON.len()))
+            });
+            models.truncate(SHORT_LIST);
+        }
+        let mut group = Vec::new();
+        match listed.map(|known| &known.models) {
+            None => group.push(Line::Note("Загружаю модели".into())),
+            Some(Err(why)) => group.push(Line::Action(why.clone(), Pick::Connect)),
+            Some(Ok(_)) => {
+                for (model, _, note) in models.into_iter().take(60) {
+                    let is_on = is_on(&model);
+                    group.push(Line::Model(model.name.clone(), note, is_on, Pick::Model(model)));
+                }
+                if is_short {
+                    let label = format!("Все модели {name}…");
+                    group.push(Line::Action(label, Pick::All(service.url.clone())));
+                }
+            }
+        }
+        if !group.is_empty() && (words.is_empty() || is_whole || !matches!(group[0], Line::Note(_))) {
+            lines.push(Line::Head(name));
+            lines.extend(group);
+        }
+    }
+    lines.push(Line::Action("Добавить провайдера…".into(), Pick::Connect));
+
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let on_pick = on_pick.clone();
+            let plain = |text: String| div().px(px(10.0)).py(px(6.0)).child(ui::text(text));
+            match line {
+                Line::Head(name) => div()
+                    .px(px(10.0))
+                    .pt(px(8.0))
+                    .pb(px(2.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c.dim)
+                    .child(ui::text(name))
+                    .into_any_element(),
+                Line::Note(text) => plain(text).text_color(c.dim).into_any_element(),
+                Line::Trouble(text) => plain(text).text_color(c.bad).into_any_element(),
+                Line::Action(label, pick) => ui::menu_item(("chat-action", i), label.clone(), cx)
+                    .text_color(c.dim)
+                    .child(div().flex_1().min_w_0().truncate().child(ui::text(label)))
+                    .on_click(cx.listener(move |view, _, window, cx| on_pick(view, pick.clone(), window, cx)))
+                    .into_any_element(),
+                Line::Model(name, note, is_on, pick) => {
+                    let label: SharedString = format!("{name} {note}").trim().to_owned().into();
+                    ui::menu_item(("chat-model", i), label, cx)
+                        .aria_selected(is_on)
+                        .child(div().flex_1().min_w_0().truncate().child(ui::text(name)))
+                        .child(div().flex_none().text_size(px(13.0)).text_color(c.dim).child(ui::text(note)))
+                        .child(
+                            div()
+                                .w(px(16.0))
+                                .flex_none()
+                                .children(is_on.then(|| ui::icon("check", 16.0, c.ink))),
+                        )
+                        .on_click(
+                            cx.listener(move |view, _, window, cx| on_pick(view, pick.clone(), window, cx)),
+                        )
+                        .into_any_element()
+                }
+            }
+        })
+        .collect()
+}
+
+enum Line {
+    Head(String),
+    Note(String),
+    Trouble(String),
+    Action(String, Pick),
+    /// Имя, цена, выбрана ли.
+    Model(String, String, bool, Pick),
+}
