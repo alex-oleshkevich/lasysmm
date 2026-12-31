@@ -1134,6 +1134,9 @@ impl SettingsView {
         // Первый запуск выбирает только модель сервиса.
         if let Some(picking) = self.picking.as_mut().filter(|_| self.step.is_none()) {
             picking.is_chat = true;
+            picking
+                .filter
+                .update(cx, |input, cx| input.set_placeholder("Найти модель или провайдера", window, cx));
             providers::ask(cx);
         }
     }

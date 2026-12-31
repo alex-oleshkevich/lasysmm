@@ -13,6 +13,14 @@ use crate::settings::{Known, Page, Use, ask_models, found};
 use crate::theme::colors;
 use crate::ui;
 
+fn search_hint(kind: Use) -> &'static str {
+    if kind == Use::Agent {
+        "Найти модель или провайдера"
+    } else {
+        "Найти модель"
+    }
+}
+
 const TABS: [(Use, &str); 4] =
     [(Use::Agent, "Чат"), (Use::Images, "Картинки"), (Use::Video, "Видео"), (Use::Music, "Музыка")];
 
@@ -71,8 +79,10 @@ impl Catalog {
 impl Workspace {
     fn open_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_reel = self.scene().is_some_and(|scene| scene.is_video());
-        self.menu = Some(Menu::Models(if is_reel { Use::Video } else { Use::Agent }));
+        let tab = if is_reel { Use::Video } else { Use::Agent };
+        self.menu = Some(Menu::Models(tab));
         self.catalog.filter.update(cx, |input, cx| {
+            input.set_placeholder(search_hint(tab), window, cx);
             input.set_value("", window, cx);
             input.focus(window, cx);
         });
@@ -182,7 +192,10 @@ impl Workspace {
                     if tab == Use::Agent {
                         providers::ask(cx);
                     }
-                    view.catalog.filter.update(cx, |input, cx| input.focus(window, cx));
+                    view.catalog.filter.update(cx, |input, cx| {
+                        input.set_placeholder(search_hint(tab), window, cx);
+                        input.focus(window, cx);
+                    });
                     cx.notify();
                 },
             ))
@@ -206,7 +219,7 @@ impl Workspace {
                 div()
                     .id("model-list")
                     // Группам провайдеров нужно больше места, чем одному списку.
-                    .h(px(if kind == Use::Agent { 320.0 } else { 208.0 }))
+                    .h(px(if kind == Use::Agent { 240.0 } else { 208.0 }))
                     .overflow_y_scroll()
                     .children(self.model_rows(kind, cx)),
             )
