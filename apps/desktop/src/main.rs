@@ -191,7 +191,7 @@ fn start(cx: &mut App) -> Result<()> {
     settings::fill_models(cx);
     let no_answerer = shared.settings.agent.is_none() && shared.settings.acp.is_none();
     if no_answerer && !shared.store.clients()?.is_empty() {
-        settings::open(cx);
+        settings::open(None, cx);
     }
     cx.activate(true);
     Ok(())

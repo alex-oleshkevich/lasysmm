@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::keys;
+use crate::model::Fix;
 use crate::settings::Model;
 use crate::spend::{Charge, Kind, Meter, cost};
 
@@ -60,6 +61,14 @@ impl LlmError {
         match self {
             Self::Acp(error) => error.needs_settings(),
             _ => matches!(self, Self::NoModel | Self::Key | Self::Money | Self::Keychain(_)),
+        }
+    }
+
+    pub fn fix(&self) -> Fix {
+        match self {
+            Self::Key | Self::Money | Self::Keychain(_) => Fix::Connections,
+            _ if self.needs_settings() => Fix::Settings,
+            _ => Fix::Retry,
         }
     }
 

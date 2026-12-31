@@ -866,7 +866,7 @@ impl Work {
             match outcome {
                 Outcome::Answer(_) => {}
                 Outcome::Failed(error) => {
-                    let fix = if error.needs_settings() { Fix::Settings } else { Fix::Retry };
+                    let fix = error.fix();
                     chat.messages.push(Message::Failure { text: error.to_string(), fix });
                 }
                 Outcome::Broken(error) => {
@@ -1622,7 +1622,7 @@ impl Work {
             "search" => {
                 let Search { query } = arguments(call)?;
                 if !search::is_ready(&self.settings) {
-                    self.offer("Без поиска вижу только то, что вы дали.", Fix::Settings);
+                    self.offer("Без поиска вижу только то, что вы дали.", Fix::Connections);
                     return Err(anyhow!(
                         "поиск не подключён, человеку уже предложено открыть настройки; работай с тем, что есть"
                     )
@@ -1664,7 +1664,10 @@ impl Work {
                 let server = match Server::of(self.settings.server.as_deref()) {
                     Ok(server) => server,
                     Err(error) => {
-                        self.offer("Посты и цифры Инстаграма видны через сервер публикации.", Fix::Settings);
+                        self.offer(
+                            "Посты и цифры Инстаграма видны через сервер публикации.",
+                            Fix::Publishing,
+                        );
                         return Err(error.into());
                     }
                 };
@@ -2085,7 +2088,7 @@ impl Work {
 
     async fn find_references(&self, query: &str) -> Result<Done, Failed> {
         if !search::is_ready(&self.settings) {
-            self.offer("Без поиска референсы не найти.", Fix::Settings);
+            self.offer("Без поиска референсы не найти.", Fix::Connections);
             return Err(anyhow!("поиск не подключён, настройки человеку уже предложены").into());
         }
         let pictures = search::pictures(&self.settings, query, &self.meter()).await?;

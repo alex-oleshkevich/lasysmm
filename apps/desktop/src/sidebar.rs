@@ -1,4 +1,4 @@
-use gpui::{AnyElement, Context, Div, FontWeight, Stateful, Window, deferred, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Div, FontWeight, Stateful, Window, deferred, div, prelude::*, px};
 use lasysmm_core::model::{Chat, ChatKind, Message, Status};
 
 use crate::app::{Doomed, Edge, Menu, Place, Workspace};
@@ -295,7 +295,7 @@ impl Workspace {
     }
 }
 
-fn row(id: impl Into<gpui::ElementId>, is_on: bool, cx: &Context<Workspace>) -> Stateful<Div> {
+pub fn row(id: impl Into<gpui::ElementId>, is_on: bool, cx: &App) -> Stateful<Div> {
     let c = colors(cx);
     div()
         .id(id)

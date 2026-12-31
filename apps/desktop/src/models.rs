@@ -8,7 +8,7 @@ use lasysmm_core::settings::{AcpKind, Model, Models, Service};
 
 use crate::app::{Menu, Workspace};
 use crate::hub::hub;
-use crate::settings::{Known, Use, ask_models, found};
+use crate::settings::{Known, Page, Use, ask_models, found};
 use crate::theme::colors;
 use crate::ui;
 
@@ -266,7 +266,7 @@ impl Workspace {
             let open = ui::quiet("open-settings", "Открыть настройки", cx).on_click(cx.listener(
                 |view, _, window, cx| {
                     view.close_models(window, cx);
-                    crate::settings::open(cx);
+                    crate::settings::open(Some(Page::Connections), cx);
                 },
             ));
             rows.push(line().child(say("Сначала подключите сервис".into())).child(open).into_any_element());

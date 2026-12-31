@@ -13,6 +13,7 @@ use lasysmm_core::release::{CHECKING, NO_ACCOUNT, Server, is_manual, local, on_s
 
 use crate::app::{Menu, Place, Workspace};
 use crate::hub::hub;
+use crate::settings::Page;
 use crate::theme::colors;
 use crate::ui;
 
@@ -329,7 +330,7 @@ impl Workspace {
         let server = match server(cx) {
             Ok(server) => server,
             Err(_) => {
-                crate::settings::open(cx);
+                crate::settings::open(Some(Page::Publishing), cx);
                 return;
             }
         };
