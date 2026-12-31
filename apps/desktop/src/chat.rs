@@ -897,7 +897,7 @@ fn summary(actions: &[(&str, bool)]) -> String {
 }
 
 /// Раздел настроек, где это чинится.
-fn page_of(fix: Fix) -> Option<Page> {
+pub fn page_of(fix: Fix) -> Option<Page> {
     match fix {
         Fix::Settings => Some(Page::Models),
         Fix::Connections => Some(Page::Connections),

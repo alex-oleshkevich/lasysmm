@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
+
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, Pixels, SharedString,
-    Subscription, WeakEntity, Window, WindowBounds, WindowDecorations, WindowHandle, WindowOptions, deferred,
-    div, prelude::*, px, relative, size,
+    Subscription, Task, WeakEntity, Window, WindowBounds, WindowDecorations, WindowHandle, WindowOptions,
+    deferred, div, prelude::*, px, relative, size,
 };
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{Root, TitleBar};
@@ -25,6 +27,10 @@ mod welcome;
 pub use welcome::Welcomed;
 
 const NO_KEY: &str = "Ключа нет в хранилище паролей";
+const BAD_KEY: &str = "В ключе лишние знаки. Скопируйте его ещё раз";
+const NO_SERVER_KEY: &str = "Впишите ключ сервера";
+/// Так отвечает `apps/server`.
+const WRONG_SERVER_KEY: &str = "Ключ сервера не подошёл";
 
 struct Opened(WindowHandle<Root>);
 
@@ -53,6 +59,10 @@ impl gpui::Global for Shown {}
 
 /// Без раздела открытое окно остаётся на своём.
 pub fn open(page: Option<Page>, cx: &mut App) {
+    let settings = &hub(cx).settings;
+    // Без сервисов модель выбрать не из чего.
+    let has_choice = !settings.services.is_empty() || settings.acp.is_some();
+    let page = page.map(|page| if page == Page::Models && !has_choice { Page::Connections } else { page });
     if let Some(opened) = cx.try_global::<Opened>() {
         let opened = opened.0;
         if opened.update(cx, |_, window, _| window.activate_window()).is_ok() {
@@ -224,6 +234,8 @@ pub struct SettingsView {
     spend: spend::View,
     adding: Option<Adding>,
     known: Vec<Known>,
+    /// Опросы сервисов по адресу. Убранный опрос уже ничего не изменит.
+    learning: BTreeMap<String, Task<()>>,
     /// Сервис, про который спросили «Убрать?»: вместе с ним стирается ключ.
     removing: Option<String>,
     /// Сервис, у которого открыто меню «⋯».
@@ -237,7 +249,8 @@ pub struct SettingsView {
     server: Entity<InputState>,
     server_key: Entity<InputState>,
     server_state: Option<Result<(), String>>,
-    is_server_checking: bool,
+    /// Идущая проверка. Убранная ничего не сохранит.
+    server_check: Option<Task<()>>,
     has_server_form: bool,
     /// Выбран свой сервер. Посты пойдут через него, только когда он ответит.
     wants_server: bool,
@@ -345,6 +358,7 @@ impl SettingsView {
             spend: spend::View::now(),
             adding: None,
             known: Vec::new(),
+            learning: BTreeMap::new(),
             removing: None,
             service_menu: None,
             has_theme_menu: false,
@@ -356,7 +370,7 @@ impl SettingsView {
             server,
             server_key,
             server_state: None,
-            is_server_checking: false,
+            server_check: None,
             has_server_form: false,
             wants_server: settings.publishes,
             memory,
@@ -398,15 +412,16 @@ impl SettingsView {
 
     fn learn(&mut self, service: Service, cx: &mut Context<Self>) {
         let asked = RUNTIME.spawn(ask_models(service.url.clone()));
-        cx.spawn(async move |view, cx| {
+        let url = service.url.clone();
+        let task = cx.spawn(async move |view, cx| {
             let models = asked.await.unwrap_or_else(|_| Err("Проверка прервалась".into()));
             let _ = view.update(cx, |view: &mut Self, cx| {
                 view.known.retain(|known| known.service.url != service.url);
                 view.known.push(Known { service, models });
                 cx.notify();
             });
-        })
-        .detach();
+        });
+        self.learning.insert(url, task);
     }
 
     fn start_adding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -455,7 +470,8 @@ impl SettingsView {
         let key = keys::clean(&adding.key.read(cx).value());
         let url = match (service_url(&address), key.is_some()) {
             (Err(error), _) => Err(error.to_string()),
-            (Ok(_), false) => Err("Впишите ключ".into()),
+            (Ok(_), false) if adding.key.read(cx).value().trim().is_empty() => Err("Впишите ключ".into()),
+            (Ok(_), false) => Err(BAD_KEY.into()),
             (Ok(url), true) => Ok(url),
         };
         cx.notify();
@@ -519,6 +535,7 @@ impl SettingsView {
                 suggest(settings, &service, &models);
             }
         });
+        self.learning.remove(&service.url);
         self.known.retain(|known| known.service.url != service.url);
         self.known.push(Known { service, models: Ok(models) });
         self.step_after_service(cx);
@@ -526,6 +543,7 @@ impl SettingsView {
 
     fn remove_service(&mut self, url: String, cx: &mut Context<Self>) {
         self.removing = None;
+        self.learning.remove(&url);
         self.known.retain(|known| known.service.url != url);
         edit_settings(cx, |settings| {
             settings.services.retain(|service| service.url != url);
@@ -546,8 +564,16 @@ impl SettingsView {
     }
 
     fn save_search_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(key) = keys::clean(&self.search_key.read(cx).value()) else { return };
+        let typed = self.search_key.read(cx).value();
+        if typed.trim().is_empty() {
+            return;
+        }
         let Some(name) = hub(cx).settings.search.key_name() else { return };
+        let Some(key) = keys::clean(&typed) else {
+            self.error = Some(BAD_KEY.into());
+            cx.notify();
+            return;
+        };
         match keys::save(name, &key) {
             Ok(()) => {
                 self.search_saved = true;
@@ -563,14 +589,14 @@ impl SettingsView {
 
     /// Проверяется сразу: пост в расписании без живого сервера не выйдет.
     fn save_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_server_checking {
+        if self.server_check.is_some() {
             return;
         }
         let address = self.server.read(cx).value().trim().to_owned();
-        let typed = keys::clean(&self.server_key.read(cx).value());
+        let typed = self.server_key.read(cx).value().trim().to_owned();
         cx.notify();
         if address.is_empty() {
-            self.server_state = Some(Err("Впишите адрес сервера".into()));
+            self.remove_server(cx);
             return;
         }
         let url = match service_url(&address) {
@@ -581,12 +607,19 @@ impl SettingsView {
             }
         };
         let name = key_name(&url);
-        let Some(key) = typed.clone().or_else(|| keys::read(&name).ok().flatten()) else {
-            self.server_state = Some(Err("Впишите ключ сервера".into()));
-            return;
+        let key = match keys::clean(&typed) {
+            None if !typed.is_empty() => Err(BAD_KEY),
+            Some(key) => Ok(key),
+            None => keys::read(&name).ok().flatten().ok_or(NO_SERVER_KEY),
+        };
+        let key = match key {
+            Ok(key) => key,
+            Err(error) => {
+                self.server_state = Some(Err(error.into()));
+                return;
+            }
         };
         self.server_state = None;
-        self.is_server_checking = true;
         let server = Server::new(&url, &key);
         let waiting = self.waiting(cx);
         let old = hub(cx).settings.server.clone().filter(|old| *old != url && waiting > 0);
@@ -599,17 +632,24 @@ impl SettingsView {
             }
             server.accounts().await
         });
-        cx.spawn_in(window, async move |view, cx| {
+        self.server_check = Some(cx.spawn_in(window, async move |view, cx| {
             let checked = asked.await.unwrap_or_else(|_| Err(anyhow::anyhow!("Проверка прервалась")));
             let _ = view.update_in(cx, |view, window, cx| {
-                view.is_server_checking = false;
+                view.server_check = None;
                 cx.notify();
-                // Пока сервер отвечал, выбрали «Вручную».
-                if !view.wants_server {
+                // Поля поправили, пока сервер отвечал: ответ уже не про них.
+                if view.server.read(cx).value().trim() != address
+                    || view.server_key.read(cx).value().trim() != typed
+                {
                     return;
                 }
-                let saved =
-                    checked.and_then(|_| if typed.is_some() { keys::save(&name, &key) } else { Ok(()) });
+                let is_moved = hub(cx).settings.server.as_ref().is_some_and(|old| *old != url);
+                let now = view.waiting(cx);
+                let saved = checked.and_then(|_| {
+                    // Пока новый отвечал, на прежний ушёл ещё один пост.
+                    anyhow::ensure!(!is_moved || now <= waiting, still_waits(now));
+                    if typed.is_empty() { Ok(()) } else { keys::save(&name, &key) }
+                });
                 if saved.is_ok() {
                     view.server_key.update(cx, |input, cx| {
                         input.set_value("", window, cx);
@@ -624,8 +664,25 @@ impl SettingsView {
                 }
                 view.server_state = Some(saved.map_err(|error| error.to_string()));
             });
-        })
-        .detach();
+        }));
+    }
+
+    /// Адрес стёрли: своего сервера больше нет.
+    fn remove_server(&mut self, cx: &mut Context<Self>) {
+        let waiting = self.waiting(cx);
+        if hub(cx).settings.server.is_none() {
+            self.server_state = Some(Err("Впишите адрес сервера".into()));
+        } else if waiting > 0 {
+            self.server_state = Some(Err(still_waits(waiting)));
+        } else {
+            self.server_state = None;
+            self.has_server_form = false;
+            self.wants_server = false;
+            edit_settings(cx, |settings| {
+                settings.server = None;
+                settings.publishes = false;
+            });
+        }
     }
 
     fn set_publishing(&mut self, by_server: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -633,23 +690,36 @@ impl SettingsView {
             return;
         }
         self.wants_server = by_server;
-        self.has_server_form = false;
-        self.server_state = None;
         if !by_server {
             edit_settings(cx, |settings| settings.publishes = false);
-        } else if hub(cx).settings.server.is_some() {
+        }
+        self.reset_server_form(window, cx);
+        if by_server && hub(cx).settings.server.is_some() {
             self.save_server(window, cx);
         }
-        cx.notify();
     }
 
     /// Недописанный адрес уходит, снова виден тот сервер, что работает.
     fn forget_server_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_server_form(window, cx);
+        self.save_server(window, cx);
+    }
+
+    fn reset_server_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.server_check = None;
+        self.server_state = None;
+        self.has_server_form = false;
         let address = hub(cx).settings.server.clone().unwrap_or_default();
         self.server.update(cx, |input, cx| input.set_value(address, window, cx));
         self.server_key.update(cx, |input, cx| input.set_value("", window, cx));
-        self.has_server_form = false;
-        self.save_server(window, cx);
+        cx.notify();
+    }
+
+    fn change_server(&mut self, cx: &mut Context<Self>) {
+        self.server_check = None;
+        self.server_state = None;
+        self.has_server_form = true;
+        cx.notify();
     }
 
     fn waiting(&self, cx: &Context<Self>) -> usize {
@@ -663,6 +733,9 @@ impl SettingsView {
     }
 
     fn set_search(&mut self, search: Search, window: &mut Window, cx: &mut Context<Self>) {
+        // Вписанный ключ относится к прежнему поиску.
+        self.save_search_key(window, cx);
+        self.search_key.update(cx, |input, cx| input.set_value("", window, cx));
         edit_settings(cx, |settings| settings.search = search);
         self.has_search_form = false;
         self.search_saved = search.key_name().is_some_and(has_key);
@@ -1251,16 +1324,14 @@ impl SettingsView {
                     cx,
                 )),
             );
+        let left = if hub(cx).settings.publishes { 0 } else { self.waiting(cx) };
+        let left = (left > 0).then(|| {
+            hint(format!("Уже на сервере: {left}. Они выйдут сами, пока не уберёте из расписания."), cx)
+        });
         if !self.wants_server {
-            let left = self.waiting(cx);
             return page
                 .child(hint("В назначенное время придёт напоминание. Файл и подпись будут готовы.", cx))
-                .when(left > 0, |page| {
-                    page.child(hint(
-                        format!("Уже на сервере: {left}. Они выйдут сами, пока не уберёте из расписания."),
-                        cx,
-                    ))
-                });
+                .children(left);
         }
         if hub(cx).settings.publishes && !self.has_server_form {
             let is_broken = matches!(self.server_state, Some(Err(_)));
@@ -1273,6 +1344,7 @@ impl SettingsView {
                 "Пока сервер не подключён, посты остаются за вами: в срок придёт напоминание.",
                 cx,
             ))
+            .children(left)
         })
     }
 
@@ -1289,22 +1361,29 @@ impl SettingsView {
                     .font_weight(FontWeight::MEDIUM)
                     .child(ui::text(address.split("://").last().unwrap_or_default().to_owned())),
             )
-            .children(self.is_server_checking.then(|| ui::spinner(16.0, cx)))
+            .children(self.server_check.is_some().then(|| ui::spinner(16.0, cx)))
             .children(matches!(self.server_state, Some(Ok(()))).then(|| ui::icon("check", 18.0, c.ok)))
-            .child(ui::quiet("server-change", "Изменить", cx).on_click(cx.listener(|view, _, _, cx| {
-                view.has_server_form = true;
-                view.server_state = None;
-                cx.notify();
-            })));
+            .child(
+                ui::quiet("server-change", "Изменить", cx)
+                    .on_click(cx.listener(|view, _, _, cx| view.change_server(cx))),
+            );
         card(cx).child(line).children(trouble.map(|error| {
+            let needs_key = [NO_SERVER_KEY, WRONG_SERVER_KEY].contains(&error.as_str());
             row()
                 .border_t_1()
                 .border_color(c.line)
                 .child(div().flex_1().min_w_0().py(px(8.0)).text_color(c.bad).child(ui::text(error)))
                 .child(
-                    ui::outlined("server-again", "Повторить", cx)
+                    ui::outlined("server-again", if needs_key { "Сменить ключ" } else { "Повторить" }, cx)
                         .h(px(30.0))
-                        .on_click(cx.listener(|view, _, window, cx| view.save_server(window, cx))),
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if needs_key {
+                                view.change_server(cx);
+                                view.server_key.update(cx, |input, cx| input.focus(window, cx));
+                            } else {
+                                view.save_server(window, cx);
+                            }
+                        })),
                 )
         }))
     }
@@ -1312,7 +1391,7 @@ impl SettingsView {
     fn server_form(&self, cx: &mut Context<Self>) -> Div {
         let c = colors(cx);
         let trouble = self.server_state.as_ref().and_then(|state| state.as_ref().err()).cloned();
-        let label = if self.is_server_checking { "Проверяю…" } else { "Подключить" };
+        let label = if self.server_check.is_some() { "Проверяю…" } else { "Подключить" };
         let field = |label: &'static str, input: Input| line(label).child(boxed(input, cx).flex_1());
         div()
             .flex()
@@ -1330,7 +1409,7 @@ impl SettingsView {
                         ui::primary("server-connect", label, cx)
                             .on_click(cx.listener(|view, _, window, cx| view.save_server(window, cx))),
                     )
-                    .when(self.has_server_form && !self.is_server_checking, |buttons| {
+                    .when(self.has_server_form, |buttons| {
                         buttons.child(
                             ui::quiet("server-no", "Отмена", cx).on_click(
                                 cx.listener(|view, _, window, cx| view.forget_server_form(window, cx)),
