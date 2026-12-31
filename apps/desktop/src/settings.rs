@@ -396,6 +396,7 @@ impl SettingsView {
 
     fn turn_to(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        self.error = None;
         self.memory_hold = None;
         if page == Page::Spend {
             self.refresh_spend(cx);
@@ -566,6 +567,10 @@ impl SettingsView {
     fn save_search_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.search_key.read(cx).value();
         if typed.trim().is_empty() {
+            if self.error.as_deref() == Some(BAD_KEY) {
+                self.error = None;
+                cx.notify();
+            }
             return;
         }
         let Some(name) = hub(cx).settings.search.key_name() else { return };
@@ -596,7 +601,7 @@ impl SettingsView {
         let typed = self.server_key.read(cx).value().trim().to_owned();
         cx.notify();
         if address.is_empty() {
-            self.remove_server(cx);
+            self.server_state = Some(Err("Впишите адрес сервера".into()));
             return;
         }
         let url = match service_url(&address) {
@@ -667,12 +672,9 @@ impl SettingsView {
         }));
     }
 
-    /// Адрес стёрли: своего сервера больше нет.
     fn remove_server(&mut self, cx: &mut Context<Self>) {
         let waiting = self.waiting(cx);
-        if hub(cx).settings.server.is_none() {
-            self.server_state = Some(Err("Впишите адрес сервера".into()));
-        } else if waiting > 0 {
+        if waiting > 0 {
             self.server_state = Some(Err(still_waits(waiting)));
         } else {
             self.server_state = None;
@@ -683,6 +685,7 @@ impl SettingsView {
                 settings.publishes = false;
             });
         }
+        cx.notify();
     }
 
     fn set_publishing(&mut self, by_server: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -733,13 +736,13 @@ impl SettingsView {
     }
 
     fn set_search(&mut self, search: Search, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
         // Вписанный ключ относится к прежнему поиску.
         self.save_search_key(window, cx);
         self.search_key.update(cx, |input, cx| input.set_value("", window, cx));
         edit_settings(cx, |settings| settings.search = search);
         self.has_search_form = false;
         self.search_saved = search.key_name().is_some_and(has_key);
-        self.error = None;
         self.refresh_search_hint(window, cx);
         cx.notify();
     }
@@ -1391,7 +1394,13 @@ impl SettingsView {
     fn server_form(&self, cx: &mut Context<Self>) -> Div {
         let c = colors(cx);
         let trouble = self.server_state.as_ref().and_then(|state| state.as_ref().err()).cloned();
-        let label = if self.server_check.is_some() { "Проверяю…" } else { "Подключить" };
+        // Адрес стёрли: свой сервер можно убрать.
+        let is_removal = hub(cx).settings.server.is_some() && self.server.read(cx).value().trim().is_empty();
+        let label = match self.server_check.is_some() {
+            true => "Проверяю…",
+            false if is_removal => "Убрать сервер",
+            false => "Подключить",
+        };
         let field = |label: &'static str, input: Input| line(label).child(boxed(input, cx).flex_1());
         div()
             .flex()
@@ -1405,10 +1414,15 @@ impl SettingsView {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(
-                        ui::primary("server-connect", label, cx)
-                            .on_click(cx.listener(|view, _, window, cx| view.save_server(window, cx))),
-                    )
+                    .child(ui::primary("server-connect", label, cx).on_click(cx.listener(
+                        move |view, _, window, cx| {
+                            if is_removal {
+                                view.remove_server(cx);
+                            } else {
+                                view.save_server(window, cx);
+                            }
+                        },
+                    )))
                     .when(self.has_server_form, |buttons| {
                         buttons.child(
                             ui::quiet("server-no", "Отмена", cx).on_click(
