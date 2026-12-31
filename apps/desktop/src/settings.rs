@@ -770,7 +770,8 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn services(&self, cx: &mut Context<Self>) -> Div {
+    /// Один список: агенты на этом компьютере, за ними сервисы моделей.
+    fn providers(&self, cx: &mut Context<Self>) -> Div {
         let c = colors(cx);
         let services = hub(cx).settings.services.clone();
         let is_only = services.is_empty();
@@ -799,54 +800,43 @@ impl SettingsView {
                 .rounded_b(px(10.0))
                 .hover(|style| style.bg(c.stage))
                 .font_weight(FontWeight::MEDIUM)
-                .child(ui::text("Добавить сервис"))
+                .child(ui::text("Добавить провайдера…"))
                 .on_click(cx.listener(|view, _, window, cx| view.start_adding(window, cx)))
                 .into_any_element()
         };
-        card(cx).children(rows).child(last)
+        card(cx).children(self.agents(cx)).children(rows).child(last)
     }
 
     fn service_row(&self, i: usize, service: Service, cx: &mut Context<Self>) -> Div {
         let c = colors(cx);
         let url = service.url.clone();
         let known = self.known.iter().find(|known| known.service.url == url).map(|known| &known.models);
-        let name = div().flex_none().max_w(px(180.0)).truncate().font_weight(FontWeight::SEMIBOLD);
-        let line = row().child(name.child(ui::text(service.name.clone())));
+        let title = div().truncate().font_weight(FontWeight::MEDIUM).child(ui::text(service.name.clone()));
+        let named = |note: Div| div().flex_1().min_w_0().child(title).child(note);
+        let line = row().py(px(8.0));
         let line = if let Some(Err(error)) = known {
             let needs_key = *error == LlmError::Key.to_string() || error == NO_KEY;
             let label = if needs_key { "Сменить ключ" } else { "Повторить" };
-            line.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .py(px(8.0))
-                    .text_size(px(13.0))
-                    .text_color(c.bad)
-                    .child(ui::text(error.clone())),
+            line.child(named(hint(error.clone(), cx).text_color(c.bad))).child(
+                ui::outlined(("service-fix", i), label, cx).h(px(30.0)).on_click(cx.listener(
+                    move |view, _, window, cx| {
+                        if needs_key {
+                            view.start_form(Some(service.url.clone()), window, cx);
+                        } else {
+                            view.known.retain(|known| known.service.url != service.url);
+                            view.learn(service.clone(), cx);
+                            cx.notify();
+                        }
+                    },
+                )),
             )
-            .child(ui::outlined(("service-fix", i), label, cx).h(px(30.0)).on_click(
-                cx.listener(move |view, _, window, cx| {
-                    if needs_key {
-                        view.start_form(Some(service.url.clone()), window, cx);
-                    } else {
-                        view.known.retain(|known| known.service.url != service.url);
-                        view.learn(service.clone(), cx);
-                        cx.notify();
-                    }
-                }),
-            ))
         } else {
             let address = url.split("://").last().unwrap_or_default().to_owned();
-            line.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(13.0))
-                    .text_color(c.dim)
-                    .child(ui::text(address)),
-            )
-            .child(match known {
+            let note = match known {
+                Some(_) => format!("Ключ вписан · {address}"),
+                None => address,
+            };
+            line.child(named(hint(note, cx).truncate())).child(match known {
                 None => ui::spinner(16.0, cx),
                 Some(_) => ui::icon("check", 18.0, c.ok),
             })
@@ -1373,7 +1363,7 @@ impl SettingsView {
     }
 
     /// Установлен ли агент, выполнен ли вход и под каким аккаунтом.
-    fn agents(&self, cx: &mut Context<Self>) -> Div {
+    fn agents(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let c = colors(cx);
         let providers = cx.global::<Providers>();
         let found = [AcpKind::Claude, AcpKind::Codex].map(|kind| {
@@ -1413,7 +1403,8 @@ impl SettingsView {
                 let ready = matches!(state, Some(Ok(AgentState::Ready { .. })));
                 row()
                     .py(px(8.0))
-                    .when(i > 0, |row| row.border_t_1().border_color(c.line))
+                    .border_b_1()
+                    .border_color(c.line)
                     .child(
                         div()
                             .flex_1()
@@ -1431,9 +1422,10 @@ impl SettingsView {
                             .h(px(30.0))
                             .on_click(cx.listener(move |_, _, _, cx| providers::sign_in(kind, cx)))
                     }))
+                    // Место под «…» сервиса: галочки и кнопки стоят в одну колонку.
+                    .child(div().w(px(28.0)).flex_none())
             });
-        let rows: Vec<_> = rows.collect();
-        card(cx).children(rows)
+        rows.collect()
     }
 
     fn memory_switch(&self, cx: &mut Context<Self>) -> Div {
@@ -1653,10 +1645,8 @@ impl SettingsView {
 
     fn connections_page(&self, cx: &mut Context<Self>) -> Div {
         div()
-            .child(part("Агенты", cx).pt_0())
-            .child(self.agents(cx))
-            .child(part("Сервисы моделей", cx))
-            .child(self.services(cx))
+            .child(part("Провайдеры", cx).pt_0())
+            .child(self.providers(cx))
             .child(part("Поиск", cx))
             .child(self.search_part(cx))
     }
