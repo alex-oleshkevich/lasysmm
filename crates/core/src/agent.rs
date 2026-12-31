@@ -1971,7 +1971,7 @@ impl Work {
         // С первой версией у поста появляется папка, и названа она по чату.
         self.rename(&asked.title)?;
         // Модель могла название не дать, а в чате из одних файлов взять его больше неоткуда.
-        for name in [&asked.caption, &asked.note] {
+        for name in [asked.caption.as_str(), &asked.note, version.scene.format.title()] {
             if self.store.chat(self.chat_id)?.title.is_empty() {
                 self.rename(name)?;
             }
