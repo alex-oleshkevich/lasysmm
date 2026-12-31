@@ -99,6 +99,8 @@ impl AcpError {
 }
 
 pub(crate) enum Event {
+    /// Программа агента запустилась и ответила.
+    Started,
     Text(String),
     /// Ответ: вышло ли и что прочитать, в виде частей сообщения.
     Call(Call, oneshot::Sender<(bool, Vec<Value>)>),
@@ -298,6 +300,7 @@ async fn session(
         EnvVariable::new(TOKEN_VARIABLE, server.token.clone()),
     ]);
     let folder = folder.to_owned();
+    let started = events.clone();
     Client
         .v1()
         .on_receive_notification(
@@ -323,6 +326,7 @@ async fn session(
             let initialized =
                 connection.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
             let takes_images = initialized.agent_capabilities.prompt_capabilities.image;
+            let _ = started.send(Event::Started);
             let mut account = None;
             if prompt.is_none() {
                 // Не все отвечают на этот вопрос: тогда про вход скажет сама сессия.

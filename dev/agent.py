@@ -11,6 +11,8 @@ if "mcp" in sys.argv[1:]:
     sys.exit()
 
 LOGGED_OUT = "/tmp/stand-agent-logged-out"
+# Пока есть этот файл, программа стартует 30 секунд, как при первом скачивании.
+SLOW = "/tmp/stand-agent-slow"
 
 
 def log_in():
@@ -110,6 +112,8 @@ while True:
     message = read(sys.stdin)
     method, params, id = message.get("method"), message.get("params", {}), message.get("id")
     if method == "initialize":
+        if os.path.exists(SLOW):
+            time.sleep(30)
         send(sys.stdout, {"id": id, "result": {"protocolVersion": 1, "agentCapabilities": {
             "promptCapabilities": {"image": True}}, "authMethods": []}})
     elif method == "auth/status":
