@@ -551,7 +551,7 @@ impl Scene {
 #[serde(default)]
 pub struct Clip {
     /// Различает одинаковые куски; 0 — номер ещё не дан.
-    #[serde(skip_serializing_if = "is_unnumbered")]
+    #[serde(skip_serializing_if = "is_unnumbered", deserialize_with = "number_or_none")]
     pub id: u32,
     pub file: String,
     pub from_ms: u64,
@@ -579,6 +579,12 @@ impl Default for Clip {
 
 fn is_unnumbered(id: &u32) -> bool {
     *id == 0
+}
+
+/// Модель может прислать в `id` что угодно: это не повод отказывать в сборке.
+fn number_or_none<'de, D: serde::Deserializer<'de>>(from: D) -> Result<u32, D::Error> {
+    let value = serde_json::Value::deserialize(from)?;
+    Ok(value.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0))
 }
 
 impl Clip {

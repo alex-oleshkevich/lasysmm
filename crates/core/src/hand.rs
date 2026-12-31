@@ -12,7 +12,14 @@ use crate::store::Store;
 use crate::{cut, reel, render};
 
 /// Собирает файлы поста в `dir`: одна дорога и для агента, и для правки руками.
-pub(crate) async fn build(store: Arc<Store>, client_id: i64, scene: Scene, dir: PathBuf) -> Result<Scene> {
+pub(crate) async fn build(
+    store: Arc<Store>,
+    client_id: i64,
+    mut scene: Scene,
+    dir: PathBuf,
+) -> Result<Scene> {
+    // Номера кусков даёт только приложение: присланные моделью могли бы склеить разные куски.
+    scene.clips.iter_mut().for_each(|clip| clip.id = 0);
     build_over(store, client_id, scene, dir, Vec::new(), Vec::new(), false).await
 }
 

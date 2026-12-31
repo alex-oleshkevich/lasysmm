@@ -22,17 +22,9 @@ fn starts(clips: &[Clip]) -> Vec<u64> {
 /// Даёт кускам номера: по ним различаются одинаковые. Половины разрезанного куска носят один.
 pub(crate) fn number(clips: &mut [Clip]) {
     let mut last = clips.iter().map(|clip| clip.id).max().unwrap_or(0);
-    for i in 0..clips.len() {
-        let (before, rest) = clips.split_at_mut(i);
-        let clip = &mut rest[0];
-        let is_taken = before.iter().any(|other| {
-            other.id == clip.id
-                && (other.file != clip.file || other.from_ms < clip.to_ms && clip.from_ms < other.to_ms)
-        });
-        if clip.id == 0 || is_taken {
-            last = last.saturating_add(1);
-            clip.id = last;
-        }
+    for clip in clips.iter_mut().filter(|clip| clip.id == 0) {
+        last = last.saturating_add(1);
+        clip.id = last;
     }
 }
 
@@ -201,6 +193,11 @@ mod tests {
         assert_eq!(on_second(&[first.clone(), other.clone()]), None);
         assert_eq!(on_second(&[second, first.clone(), other]), Some((400, 2_500)));
         assert_eq!(on_second(&split(&scene.clips, 4_500).unwrap()), Some((3_400, 5_500)));
+        // Первую половину удлинили внахлёст на вторую: у нетронутой метка остаётся.
+        let halves = split(&[Clip { to_ms: 6_000, ..clip("a") }], 3_000).unwrap();
+        let mut longer = halves.clone();
+        longer[0].to_ms = 4_000;
+        assert_eq!(span(&halves, &longer, 5_000, 5_500), Some((6_000, 6_500)));
         let mut mark = Mark { at_ms: Some(3_400), to_ms: Some(5_500), ..Mark::default() };
         move_mark(&mut mark, &stored, &[first]);
         assert_eq!((mark.at_ms, mark.to_ms), (None, None));
