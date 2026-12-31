@@ -76,6 +76,13 @@ def say(session, text):
         "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
 
 
+def late(session="stand"):
+    """Как настоящий адаптер: уведомление вдогонку ответу. Приложение уже закрыло канал — выходим с ошибкой."""
+    time.sleep(0.3)
+    send(sys.stdout, {"method": "session/update", "params": {"sessionId": session, "update": {
+        "sessionUpdate": "available_commands_update", "availableCommands": []}}})
+
+
 def last_said(prompt):
     texts = [part.get("text", "") for part in prompt]
     at = max(i for i, text in enumerate(texts) if text.startswith("\nЧеловек:"))
@@ -123,6 +130,7 @@ while True:
     elif method == "authenticate":
         log_in()
         send(sys.stdout, {"id": id, "result": {}})
+        late()
     elif method == "session/new":
         if os.path.exists(LOGGED_OUT):
             send(sys.stdout, {"id": id, "error": {"code": -32000, "message": "Authentication required"}})
@@ -131,6 +139,7 @@ while True:
         bridge = Tools(params["mcpServers"][0])
         send(sys.stdout, {"id": id, "result": {"sessionId": "stand", "configOptions": config(), "modes": {
             "currentModeId": "read-only", "availableModes": [{"id": "read-only", "name": "Read only"}]}}})
+        late()
     elif method == "session/set_config_option":
         model = params["value"]
         send(sys.stdout, {"id": id, "result": {"configOptions": config()}})
@@ -143,3 +152,4 @@ while True:
             continue
         answer(params["sessionId"], said)
         send(sys.stdout, {"id": id, "result": {"stopReason": "end_turn"}})
+        late()
