@@ -2,7 +2,8 @@ use std::time::Duration;
 
 use chrono::{Days, Local, Timelike};
 use gpui::{
-    AnyElement, App, Context, Div, Entity, FontWeight, Subscription, Window, deferred, div, prelude::*, px,
+    AnyElement, App, Context, Div, Entity, FontWeight, ScrollHandle, Subscription, Window, deferred, div,
+    prelude::*, px,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::tooltip::Tooltip;
@@ -31,6 +32,7 @@ pub struct ReleaseForm {
     /// Подпись и комментарий, с которых поля начались. Поле, которое не меняли, правку агента не затирает.
     seen: [String; 2],
     wants_comment: bool,
+    scroll: ScrollHandle,
     _listen: Vec<Subscription>,
 }
 
@@ -173,6 +175,7 @@ impl Workspace {
             comment,
             wants_comment: !chat.comment.is_empty(),
             seen,
+            scroll: ScrollHandle::new(),
             _listen: listen,
         });
     }
@@ -205,10 +208,18 @@ impl Workspace {
         true
     }
 
-    pub fn open_caption(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_caption(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) {
         self.save_field(cx);
         if let Some(form) = &self.release {
-            form.caption.update(cx, |input, cx| input.focus(window, cx));
+            let field = match part {
+                Part::Caption => &form.caption,
+                Part::Comment => {
+                    // Под длинной подписью поле комментария иначе осталось бы за краем.
+                    form.scroll.scroll_to_bottom();
+                    &form.comment
+                }
+            };
+            field.update(cx, |input, cx| input.focus(window, cx));
             self.is_caption_open = true;
         }
         cx.notify();
@@ -248,12 +259,13 @@ impl Workspace {
                     .id("caption-fields")
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&form.scroll)
                     .px(px(14.0))
                     .mx(px(-14.0))
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
-                    .child(text_field("Подпись", &form.caption, false, cx).flex_none())
+                    .child(text_field("Подпись и хештеги", &form.caption, false, cx).flex_none())
                     .child(text_field("Первый комментарий", &form.comment, false, cx).flex_none()),
             )
             .child(div().flex_none().flex().justify_end().child(
@@ -486,7 +498,7 @@ impl Workspace {
             .rounded(px(12.0))
             .border_1()
             .border_color(c.border)
-            .when(has_caption, |card| card.child(part("Подпись", &form.caption)).child(comment))
+            .when(has_caption, |card| card.child(part("Подпись и хештеги", &form.caption)).child(comment))
             .child(self.when_line(chat, cx))
             .child(self.account_line(chat, client.account.as_ref(), cx))
             .children(

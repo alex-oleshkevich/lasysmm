@@ -2043,8 +2043,12 @@ impl Work {
     }
 
     async fn build(&self, asked: AskedBuild) -> Result<Done, Failed> {
-        self.check_text(&asked.caption, &asked.comment)?;
-        let parent = self.store.chat(self.chat_id)?.version;
+        let chat = self.store.chat(self.chat_id)?;
+        // Не прислала текст — оставила прежний. Стирает его только пустая строка.
+        let caption = asked.caption.unwrap_or(chat.caption);
+        let comment = asked.comment.unwrap_or(chat.comment);
+        self.check_text(&caption, &comment)?;
+        let parent = chat.version;
         let build = self.store.new_build(self.chat_id);
         let scene = self.render(asked.scene, build.clone()).await?;
         let version = Version { parent, note: asked.note.clone(), scene, ..Version::default() };
@@ -2055,8 +2059,7 @@ impl Work {
         let n = self.store.add_version(self.chat_id, version, &build)?;
         *media::lock(&self.base) = Some(n);
         let seen = *media::lock(&self.seen);
-        let is_kept =
-            self.store.edit_chat(self.chat_id, |chat| set_texts(chat, seen, asked.caption, asked.comment))?;
+        let is_kept = self.store.edit_chat(self.chat_id, |chat| set_texts(chat, seen, caption, comment))?;
         self.show(Message::Version { n, note: asked.note, by_hand: false });
         let kept =
             if is_kept { " Его правка текста осталась на месте." } else { "" };
@@ -2534,10 +2537,8 @@ struct AskedBuild {
     title: String,
     note: String,
     scene: Scene,
-    #[serde(default)]
-    caption: String,
-    #[serde(default)]
-    comment: String,
+    caption: Option<String>,
+    comment: Option<String>,
 }
 
 /// Каждое слово с пробелом впереди, поэтому «всем» не находится в «совсем».

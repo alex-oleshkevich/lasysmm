@@ -150,6 +150,22 @@ def answer(messages):
                 "caption": "Шарф, который не хочется снимать даже дома.\n\n#шарфручнойработы #меринос #вяжемсами"})]
         return "Подпись короче.", []
 
+    if "хештеги в комментарий" in words and current(said):
+        if not results:
+            return "Переношу хештеги.", [("build", {"note": "хештеги в комментарии", "scene": current(said),
+                "caption": CAPTION.split("\n\n#")[0], "comment": COMMENT + "\n\n#шарфручнойработы #меринос"})]
+        return "Хештеги теперь в первом комментарии.", []
+    # Модель забыла прислать комментарий: прежний должен остаться.
+    if "другие хештеги" in words and current(said):
+        if not results:
+            return "Меняю хештеги.", [("build", {"note": "другие хештеги", "scene": current(said),
+                "caption": "Шарф, который не хочется снимать.\n\n#теплыйшарф #вязание"})]
+        return "Хештеги новые.", []
+    if "без текстов" in words and current(said):
+        if not results:
+            return "Убираю тексты.", [("build", {"note": "без текстов", "scene": current(said), "caption": "", "comment": ""})]
+        return "Текстов нет.", []
+
     if "записи" in words and "речь" in words:
         return "300-1900 вяжем сами\n2100-3900 меринос не колется", []
     # Наблюдатель: в память идут фразы со словом «всегда», с «везде» — в общую.
