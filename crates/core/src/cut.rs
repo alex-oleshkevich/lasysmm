@@ -53,18 +53,25 @@ fn segments(old: &[Clip], new: &[Clip]) -> Vec<Seg> {
         .collect();
     let mut segments = Vec::new();
     for (j, clip) in new.iter().enumerate() {
-        let found = same[j].or_else(|| {
+        let found: Vec<usize> = match same[j] {
+            Some(i) => vec![i],
             // Занятый таким же куском не в счёт: добавленный повтор не уводит фразы к себе.
-            (0..old.len())
-                .filter(|i| !taken[*i] && shared(&old[*i], clip).is_some_and(|(from, to)| from < to))
-                .max_by_key(|i| shared(&old[*i], clip).map_or(0, |(from, to)| to - from))
-        });
-        let Some((i, (from, to))) = found.and_then(|i| Some((i, shared(&old[i], clip)?))) else { continue };
-        segments.push(Seg {
-            old_from: old_at[i] + (from - old[i].from_ms),
-            old_to: old_at[i] + (to - old[i].from_ms),
-            new_from: new_at[j] + (from - clip.from_ms),
-        });
+            None => (0..old.len()).filter(|i| !taken[*i]).collect(),
+        };
+        // Отмена разреза собирает кусок из обеих половин: берётся всё, что не налегает друг на друга.
+        let mut used: Vec<(u64, u64)> = Vec::new();
+        for i in found {
+            let Some((from, to)) = shared(&old[i], clip) else { continue };
+            if from >= to || used.iter().any(|(start, end)| from < *end && *start < to) {
+                continue;
+            }
+            used.push((from, to));
+            segments.push(Seg {
+                old_from: old_at[i] + (from - old[i].from_ms),
+                old_to: old_at[i] + (to - old[i].from_ms),
+                new_from: new_at[j] + (from - clip.from_ms),
+            });
+        }
     }
     segments.sort_by_key(|seg| seg.old_from);
     segments
@@ -198,6 +205,10 @@ mod tests {
         let mut longer = halves.clone();
         longer[0].to_ms = 4_000;
         assert_eq!(span(&halves, &longer, 5_000, 5_500), Some((6_000, 6_500)));
+        // Отмена разреза: кадры обеих половин на месте.
+        let whole = [Clip { id: halves[0].id, to_ms: 6_000, ..clip("a") }];
+        assert_eq!(span(&halves, &whole, 5_000, 5_500), Some((5_000, 5_500)));
+        assert_eq!(span(&halves, &whole, 1_000, 5_500), Some((1_000, 5_500)));
         let mut mark = Mark { at_ms: Some(3_400), to_ms: Some(5_500), ..Mark::default() };
         move_mark(&mut mark, &stored, &[first]);
         assert_eq!((mark.at_ms, mark.to_ms), (None, None));
