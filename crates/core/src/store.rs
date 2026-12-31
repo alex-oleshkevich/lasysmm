@@ -903,20 +903,18 @@ impl Store {
             bail!("документ о клиенте уже есть в начале разговора");
         }
         let size = fs::metadata(&path)?.len();
-        if size > documents::MAX_BYTES {
-            bail!("файл «{name}» слишком большой");
+        let is_binary = documents::is_binary(name);
+        if size > if is_binary { documents::MAX_BYTES } else { MAX_TEXT_BYTES } {
+            bail!("файл «{name}» слишком большой, чтобы читать его текстом");
         }
         let bytes = fs::read(path)?;
-        if let Some(text) = documents::text(name, &bytes) {
-            return text;
+        if is_binary {
+            return documents::text(name, bytes);
         }
         if bytes.contains(&0) {
             bail!(
                 "«{name}» — не текст; снимки, видео и звук открывает look, а Excel и старый Word прочитать нельзя"
             );
-        }
-        if size > MAX_TEXT_BYTES {
-            bail!("файл «{name}» слишком большой");
         }
         Ok(String::from_utf8(bytes)
             .unwrap_or_else(|error| encoding_rs::WINDOWS_1251.decode(error.as_bytes()).0.into_owned()))

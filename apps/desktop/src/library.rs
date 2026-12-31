@@ -230,7 +230,8 @@ impl Workspace {
                         .child(kind("library-all", "Все", None, cx))
                         .child(kind("library-pictures", "Картинки", Some(Kind::Picture), cx))
                         .child(kind("library-videos", "Видео", Some(Kind::Video), cx))
-                        .child(kind("library-sounds", "Музыка", Some(Kind::Sound), cx)),
+                        .child(kind("library-sounds", "Музыка", Some(Kind::Sound), cx))
+                        .child(kind("library-documents", "Документы", Some(Kind::Document), cx)),
                 );
         let grid = if shown.is_empty() {
             note("Ничего не нашлось").into_any_element()
@@ -338,7 +339,10 @@ impl Workspace {
             .border_2()
             .border_color(if is_picked { c.ink } else { gpui::transparent_black() })
             .hover(|style| style.border_color(if is_picked { c.ink } else { c.border }));
-        let file = std::path::Path::new(&asset.name).file_stem().unwrap_or_default().to_string_lossy();
+        let path = std::path::Path::new(&asset.name);
+        // Документы различают по расширению: значок у всех один.
+        let file = if asset.kind == Kind::Document { path.file_name() } else { path.file_stem() };
+        let file = file.unwrap_or_default().to_string_lossy();
         let label = if asset.about.is_empty() { file.into_owned() } else { asset.about.clone() };
         let name = asset.name.clone();
         div()

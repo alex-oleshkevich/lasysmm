@@ -554,6 +554,7 @@ pub(crate) fn entities(text: &str) -> String {
         let name = rest[1..].split_once(';').map(|(name, _)| name).filter(|name| name.len() <= 8);
         let value = name.and_then(|name| match name {
             "amp" => Some('&'),
+            "apos" => Some('\''),
             "lt" => Some('<'),
             "gt" => Some('>'),
             "quot" | "laquo" | "raquo" => Some('"'),

@@ -1034,7 +1034,11 @@ impl Workspace {
                                 )
                             };
                             let Some(what) = kind(&path.to_string_lossy()) else { return Err(unfit()) };
-                            if what == lasysmm_core::library::Kind::Document || render::open(path).is_ok() {
+                            let is_document = what == lasysmm_core::library::Kind::Document;
+                            if is_document && path.metadata()?.len() > lasysmm_core::documents::MAX_BYTES {
+                                return Err(anyhow::anyhow!("«{name}» слишком большой: документы до 40 МБ"));
+                            }
+                            if is_document || render::open(path).is_ok() {
                                 return store.import_file(client, path);
                             }
                             let Ok(info) = media::probe(path) else { return Err(unfit()) };

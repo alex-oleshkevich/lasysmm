@@ -538,13 +538,14 @@ fn schedule_lines(chats: &[Chat], client_id: i64) -> Vec<String> {
     let mut waiting: Vec<(i64, &str)> = chats
         .iter()
         .filter(|chat| chat.client_id == client_id && chat.status != Status::Published)
-        .filter_map(|chat| Some((chat.kit.as_ref()?.at, chat.title.as_str())))
+        .filter_map(|chat| Some((chat.kit.as_ref()?.at, chat.name(), chat.status == Status::Failed)))
         .collect();
     waiting.sort_unstable();
-    let line = |(at, title)| {
+    let line = |(at, title, failed)| {
         let at = local(at);
         let day = dates::day_month(at.date_naive());
-        format!("«{title}» — {day}, {}, {}", dates::weekday(at.date_naive()), at.format("%H:%M"))
+        let mark = if failed { " (не вышел)" } else { "" };
+        format!("«{title}» — {day}, {}, {}{mark}", dates::weekday(at.date_naive()), at.format("%H:%M"))
     };
     waiting.into_iter().map(line).collect()
 }
@@ -1421,7 +1422,9 @@ impl Work {
                     )
                     .into());
                 }
-                Ok(Done::Look("Файлы ниже.".into(), seen))
+                let skipped = files.iter().any(|name| library::kind(name) == Some(library::Kind::Document));
+                let note = if skipped { " Документы читает read_file." } else { "" };
+                Ok(Done::Look(format!("Файлы ниже.{note}"), seen))
             }
             "list_files" => {
                 let ListFiles { query } = arguments(call)?;
@@ -1437,6 +1440,12 @@ impl Work {
                 let text = spawn_blocking(move || store.read_text(id, &name))
                     .await
                     .map_err(|_| anyhow!("«{file}» не прочитать: файл испорчен"))??;
+                // Прочитанный документ агент видел, и его описание можно запомнить.
+                if library::kind(&file) == Some(library::Kind::Document) {
+                    let path = self.store.file(self.client_id()?, &file)?;
+                    let size = path.metadata().map_or(0, |info| info.len());
+                    self.looked.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(path, size);
+                }
                 Ok(Done::Text(piece(&file, &text, from)))
             }
             "open_skill" => {
