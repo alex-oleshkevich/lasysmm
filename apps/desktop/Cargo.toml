@@ -13,10 +13,12 @@ gpui = "0.3.0"
 gpui-base = "1.1.0"
 gpui-component = "1.1.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
+libc = "0.2"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 lasysmm-core = { path = "../../crates/core" }
 notify-rust = "4.19.1"
 serde_json.workspace = true
+signal-hook = "0.4"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
