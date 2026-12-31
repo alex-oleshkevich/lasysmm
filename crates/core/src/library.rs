@@ -15,6 +15,8 @@ pub enum Kind {
     Picture,
     Video,
     Sound,
+    /// Его читают, а не показывают.
+    Document,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +35,7 @@ pub fn kind(name: &str) -> Option<Kind> {
         | "ogv" => Some(Kind::Video),
         "mp3" | "wav" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "flac" | "aif" | "aiff" | "wma" | "amr"
         | "mka" | "weba" => Some(Kind::Sound),
+        "pdf" | "docx" | "txt" | "md" | "csv" | "tsv" | "json" | "html" | "htm" => Some(Kind::Document),
         _ => None,
     }
 }
@@ -147,7 +150,7 @@ pub fn make_poster(store: &Store, client_id: i64, name: &str) -> Result<()> {
     let picture = match kind(name) {
         Some(Kind::Picture) => render::open(&file)?,
         Some(Kind::Video) => media::still(&file, media::probe(&file)?.duration_ms / 5, 640)?,
-        _ => bail!("у звука нет кадра"),
+        _ => bail!("у такого файла нет кадра"),
     };
     let small = picture.thumbnail(POSTER * 2, POSTER).into_rgb8();
     write_whole(&poster, &render::jpeg(&small, 85)?)?;

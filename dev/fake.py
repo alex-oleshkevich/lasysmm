@@ -169,6 +169,11 @@ def answer(messages):
         return recon(said, results)
     if "расписание постов" in text_of(messages[0]):
         return plan(text_of(messages[0]), words, results)
+    if words.startswith("прочитай"):
+        docs = [f for f in files if f.lower().endswith((".pdf", ".docx"))]
+        if not results:
+            return "Читаю документы.", [("read_file", {"file": f}) for f in docs]
+        return "\n\n".join(text_of(r)[:300] for r in results), []
     if words.startswith("поставь") or words.startswith("опубликуй"):
         day = datetime.now() + (timedelta(days=2) if "поставь" in words else timedelta())
         clock = "19:00" if "поставь" in words else day.strftime("%H:%M")

@@ -55,6 +55,7 @@ const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const TOOL_TIMEOUT: u64 = 1800;
 const NOT_ASKING: &str = "the agent is not in its asking mode";
 const BAD_CONFIG: &str = "cannot check Codex configuration";
+const REFUSED: &str = "the agent gave up after a refusal";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AcpError {
@@ -68,6 +69,8 @@ pub enum AcpError {
     NotAsking(&'static str),
     #[error("Не получилось проверить настройки Codex")]
     Config,
+    #[error("{0} попросил то, что ему нельзя, и остановил ход")]
+    Refused(&'static str),
     #[error("{0} остановился с ошибкой")]
     Stopped(&'static str),
 }
@@ -98,6 +101,8 @@ pub(crate) async fn turn(
         let data = error.data.as_ref().map(Value::to_string).unwrap_or_default();
         if data.contains(NOT_ASKING) {
             AcpError::NotAsking(kind.name())
+        } else if data.contains(REFUSED) {
+            AcpError::Refused(kind.name())
         } else if data.contains(BAD_CONFIG) {
             AcpError::Config
         } else if error.code == ErrorCode::AuthRequired {
@@ -153,7 +158,7 @@ async fn session(
             let takes_images = initialized.agent_capabilities.prompt_capabilities.image;
             let request = NewSessionRequest::new(folder)
                 .mcp_servers(vec![McpServer::Stdio(bridge)])
-                .meta(claude_options());
+                .meta(session_options(kind));
             let session = connection.send_request(request).block_task().await?;
             let options = session.config_options.as_deref().unwrap_or_default();
             let not_asking = || Error::internal_error().data(NOT_ASKING);
@@ -185,13 +190,14 @@ async fn session(
             let response = connection.send_request(request).block_task().await?;
             match response.stop_reason {
                 StopReason::EndTurn => Ok(()),
+                StopReason::Cancelled => Err(Error::internal_error().data(REFUSED)),
                 _ => Err(Error::internal_error()),
             }
         })
         .await
 }
 
-// «Отменено» Codex понимает как «прервать ход», поэтому сначала обычный отказ.
+// «Отменено» Codex понимает как «прервать ход», поэтому сначала обычный отказ. На правку файла он и отказом прерывает.
 fn refusal(request: RequestPermissionRequest) -> RequestPermissionOutcome {
     let once = request.options.into_iter().find(|option| option.kind == PermissionOptionKind::RejectOnce);
     once.map_or(RequestPermissionOutcome::Cancelled, |option| {
@@ -226,8 +232,12 @@ fn data_url(url: &str) -> Option<(&str, &str)> {
 }
 
 // Инструменты Claude Code, настройки человека, хуки, CLAUDE.md и его MCP-серверы остаются снаружи.
-fn claude_options() -> Map<String, Value> {
-    let meta = json!({
+// Переписку клиента агент у себя не хранит. Без ephemeral Codex ещё и придумывает ходу заголовок отдельным
+// разговором, где наших запретов нет.
+fn session_options(kind: AcpKind) -> Map<String, Value> {
+    let meta = match kind {
+        AcpKind::Codex => json!({ "codex": { "ephemeral": true } }),
+        AcpKind::Claude => json!({
         "claudeCode": {
             "options": {
                 "tools": [],
@@ -236,9 +246,11 @@ fn claude_options() -> Map<String, Value> {
                 "strictMcpConfig": true,
                 "allowDangerouslySkipPermissions": false,
                 "settings": { "disableAllHooks": true, "autoMemoryEnabled": false },
+                "persistSession": false,
             }
         }
-    });
+        }),
+    };
     meta.as_object().cloned().unwrap_or_default()
 }
 
@@ -327,11 +339,19 @@ fn codex_home(folder: &Path) -> io::Result<String> {
         .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".codex")))
         .ok_or(io::ErrorKind::NotFound)?;
     let link = own.join("auth.json");
+    let target = theirs.join("auth.json");
+    // Верную ссылку не трогаем: два чата начинают ход одновременно.
+    if std::fs::read_link(&link).is_ok_and(|current| current == target) {
+        return own.into_os_string().into_string().map_err(|_| io::ErrorKind::InvalidData.into());
+    }
     if link.is_symlink() {
         std::fs::remove_file(&link)?;
     }
-    if !link.exists() {
-        std::os::unix::fs::symlink(theirs.join("auth.json"), &link)?;
+    if !link.exists()
+        && let Err(error) = std::os::unix::fs::symlink(target, &link)
+        && error.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(error);
     }
     own.into_os_string().into_string().map_err(|_| io::ErrorKind::InvalidData.into())
 }

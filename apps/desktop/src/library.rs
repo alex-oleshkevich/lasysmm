@@ -114,7 +114,10 @@ impl Workspace {
         let ready = &self.library.ready;
         let mut waiting: Vec<(String, SystemTime)> = found
             .iter()
-            .filter(|asset| asset.kind != Kind::Sound && ready.get(&asset.name) != Some(&asset.modified))
+            .filter(|asset| {
+                matches!(asset.kind, Kind::Picture | Kind::Video)
+                    && ready.get(&asset.name) != Some(&asset.modified)
+            })
             .map(|asset| (asset.name.clone(), asset.modified))
             .collect();
         self.library.assets = found;
@@ -227,7 +230,8 @@ impl Workspace {
                         .child(kind("library-all", "Все", None, cx))
                         .child(kind("library-pictures", "Картинки", Some(Kind::Picture), cx))
                         .child(kind("library-videos", "Видео", Some(Kind::Video), cx))
-                        .child(kind("library-sounds", "Музыка", Some(Kind::Sound), cx)),
+                        .child(kind("library-sounds", "Музыка", Some(Kind::Sound), cx))
+                        .child(kind("library-documents", "Документы", Some(Kind::Document), cx)),
                 );
         let grid = if shown.is_empty() {
             note("Ничего не нашлось").into_any_element()
@@ -292,6 +296,9 @@ impl Workspace {
         let is_picked = place.is_some();
         let picture = div().size_full().rounded(px(7.0)).bg(c.track).map(|frame| match asset.kind {
             Kind::Sound => frame.flex().items_center().justify_center().child(ui::icon("music", 44.0, c.ink)),
+            Kind::Document => {
+                frame.flex().items_center().justify_center().child(ui::icon("file", 44.0, c.ink))
+            }
             _ if self.library.ready.get(&asset.name) == Some(&asset.modified) => {
                 frame.child(ui::photo(poster).size_full().rounded(px(7.0)))
             }
@@ -332,7 +339,10 @@ impl Workspace {
             .border_2()
             .border_color(if is_picked { c.ink } else { gpui::transparent_black() })
             .hover(|style| style.border_color(if is_picked { c.ink } else { c.border }));
-        let file = std::path::Path::new(&asset.name).file_stem().unwrap_or_default().to_string_lossy();
+        let path = std::path::Path::new(&asset.name);
+        // Документы различают по расширению: значок у всех один.
+        let file = if asset.kind == Kind::Document { path.file_name() } else { path.file_stem() };
+        let file = file.unwrap_or_default().to_string_lossy();
         let label = if asset.about.is_empty() { file.into_owned() } else { asset.about.clone() };
         let name = asset.name.clone();
         div()
