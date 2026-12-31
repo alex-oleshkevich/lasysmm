@@ -545,7 +545,7 @@ fn plain(html: &str) -> String {
     lines.filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
-fn entities(text: &str) -> String {
+pub(crate) fn entities(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('&') {
@@ -554,6 +554,7 @@ fn entities(text: &str) -> String {
         let name = rest[1..].split_once(';').map(|(name, _)| name).filter(|name| name.len() <= 8);
         let value = name.and_then(|name| match name {
             "amp" => Some('&'),
+            "apos" => Some('\''),
             "lt" => Some('<'),
             "gt" => Some('>'),
             "quot" | "laquo" | "raquo" => Some('"'),
