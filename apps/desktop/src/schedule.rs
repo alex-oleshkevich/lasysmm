@@ -299,6 +299,7 @@ impl Workspace {
                             _ if chat.status == Status::Published => "нет комментария",
                             Some(trouble) if trouble.is_due => "пора выложить",
                             Some(trouble) if trouble.is_silent => "сервер молчит",
+                            Some(trouble) if trouble.is_unknown => "вышел ли пост, неизвестно",
                             Some(trouble) if trouble.is_lost => "пост не в расписании",
                             _ => "не вышел пост",
                         }

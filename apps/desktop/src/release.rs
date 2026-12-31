@@ -100,6 +100,9 @@ pub fn sync(cx: &mut App) {
                             format!("«{}» вышел без комментария", chat.title)
                         }
                         Some(trouble) if trouble.is_lost => format!("«{}» не в расписании", chat.title),
+                        Some(trouble) if trouble.is_unknown => {
+                            format!("Вышел ли «{}», неизвестно", chat.title)
+                        }
                         _ => format!("«{}» не вышел", chat.title),
                     };
                     notify(title, chat.trouble.map(|trouble| trouble.text).unwrap_or_default());
@@ -1125,6 +1128,49 @@ impl Workspace {
             Some(LoginState::Failed(error)) if needs_login => format!(" {error}"),
             _ => String::new(),
         };
+        let buttons = div()
+            .ml_auto()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .when(is_silent, |bar| {
+                bar.child(ui::quiet("forget", "Убрать из плана", cx).on_click(cx.listener(
+                    move |view, _, _, cx| {
+                        view.notice = Some(match hub(cx).releases.forget(id) {
+                            Ok(()) => "Убрал из плана. Если сервер заработает, пост может выйти".into(),
+                            Err(error) => error.to_string(),
+                        });
+                        cx.notify();
+                    },
+                )))
+            })
+            .when(is_unknown, |bar| {
+                bar.child(ui::outlined("is-out", "Пост вышел", cx).on_click(cx.listener(
+                    move |view, _, _, cx| {
+                        view.on_server(cx, move |hub, server| async move {
+                            hub.releases.is_out(&server, id).await
+                        });
+                    },
+                )))
+            })
+            .child(
+                // Второй пост не должен быть самой заметной кнопкой.
+                if is_unknown && !needs_login {
+                    ui::outlined("repair", label, cx)
+                } else {
+                    ui::primary("repair", if is_waiting { "Жду вход в браузере" } else { label }, cx)
+                }
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if is_silent {
+                        sync(cx);
+                    } else if needs_login {
+                        view.login(true, Some(id), cx);
+                    } else {
+                        view.repeat(id, is_unknown, cx);
+                    }
+                })),
+            );
+        let text = format!("«{}»: {}.{error}", chat.title, trouble.text.trim_end_matches('.'));
         Some(
             div()
                 .min_h(px(52.0))
@@ -1132,48 +1178,22 @@ impl Workspace {
                 .pr(px(9.0))
                 .py(px(9.0))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(10.0))
                 .rounded(px(10.0))
                 .bg(c.bad_soft)
-                .child(ui::icon("warning", 18.0, c.bad))
-                .child(div().flex_1().min_w_0().child(ui::text(format!(
-                    "«{}»: {}.{error}",
-                    chat.title,
-                    trouble.text.trim_end_matches('.')
-                ))))
-                .when(is_silent, |bar| {
-                    bar.child(ui::quiet("forget", "Убрать из плана", cx).on_click(cx.listener(
-                        move |view, _, _, cx| {
-                            view.notice = Some(match hub(cx).releases.forget(id) {
-                                Ok(()) => "Убрал из плана. Если сервер заработает, пост может выйти".into(),
-                                Err(error) => error.to_string(),
-                            });
-                            cx.notify();
-                        },
-                    )))
-                })
-                .when(is_unknown, |bar| {
-                    bar.child(ui::outlined("is-out", "Пост вышел", cx).on_click(cx.listener(
-                        move |view, _, _, cx| {
-                            view.on_server(cx, move |hub, server| async move {
-                                hub.releases.is_out(&server, id).await
-                            });
-                        },
-                    )))
-                })
                 .child(
-                    ui::primary("repair", if is_waiting { "Жду вход в браузере" } else { label }, cx)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            if is_silent {
-                                sync(cx);
-                            } else if needs_login {
-                                view.login(true, Some(id), cx);
-                            } else {
-                                view.repeat(id, is_unknown, cx);
-                            }
-                        })),
-                ),
+                    div()
+                        .flex_1()
+                        .min_w(px(220.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(ui::icon("warning", 18.0, c.bad))
+                        .child(div().flex_1().min_w_0().child(ui::text(text))),
+                )
+                .child(buttons),
         )
     }
 }
