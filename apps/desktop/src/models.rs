@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use gpui::{
     Anchor, AnyElement, Context, Entity, SharedString, Window, anchored, deferred, div, point, prelude::*, px,
 };
@@ -59,6 +61,8 @@ pub struct Catalog {
     failed: Vec<(String, String)>,
     /// Адрес сервиса, у которого в чате показаны все модели.
     all: Option<String>,
+    /// Порядок провайдеров в открытом меню.
+    order: RefCell<Vec<String>>,
 }
 
 impl Catalog {
@@ -67,6 +71,7 @@ impl Catalog {
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
         Self {
             filter,
+            order: RefCell::default(),
             known: Vec::new(),
             fresh: Vec::new(),
             asking: Vec::new(),
@@ -94,6 +99,7 @@ impl Workspace {
         }
         self.ask_catalog(cx);
         self.catalog.all = None;
+        self.catalog.order.borrow_mut().clear();
         if !is_reel {
             providers::ask(cx);
         }
@@ -258,7 +264,15 @@ impl Workspace {
                 }
             };
             let catalog = &self.catalog;
-            return chat_rows(&catalog.known, &catalog.failed, &words, catalog.all.as_deref(), pick, cx);
+            return chat_rows(
+                &catalog.known,
+                &catalog.failed,
+                &words,
+                catalog.all.as_deref(),
+                &catalog.order,
+                pick,
+                cx,
+            );
         }
         let c = colors(cx);
         let settings = &hub(cx).settings;

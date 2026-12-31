@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use gpui::{
@@ -247,6 +248,8 @@ pub struct SettingsView {
     has_theme_menu: bool,
     /// Адрес сервиса, у которого в строке «Чат» показаны все модели.
     all: Option<String>,
+    /// Порядок провайдеров в открытом списке строки «Чат».
+    order: RefCell<Vec<String>>,
     has_kinds: bool,
     picking: Option<Picking>,
     search_key: Entity<InputState>,
@@ -369,6 +372,7 @@ impl SettingsView {
             removing: None,
             service_menu: None,
             all: None,
+            order: RefCell::default(),
             has_theme_menu: false,
             has_kinds: false,
             picking: None,
@@ -1143,6 +1147,7 @@ impl SettingsView {
 
     fn pick(&mut self, kind: Use, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
+        self.order.borrow_mut().clear();
         if self.picking.take().is_some_and(|picking| picking.kind == kind) {
             return;
         }
@@ -1239,7 +1244,7 @@ impl SettingsView {
                 }
                 cx.notify();
             };
-            items = chat_rows(&self.known, &[], &words, self.all.as_deref(), pick, cx);
+            items = chat_rows(&self.known, &[], &words, self.all.as_deref(), &self.order, pick, cx);
         }
         let is_empty = items.is_empty();
         let reset = matches!(kind, Use::Kind(_)).then(|| {
@@ -1370,55 +1375,61 @@ impl SettingsView {
         let c = colors(cx);
         let providers = cx.global::<Providers>();
         let found = [AcpKind::Claude, AcpKind::Codex].map(|kind| {
-            let state = providers.state(kind).cloned();
-            (kind, state, providers.is_signing(kind), providers.failure(kind).map(str::to_owned))
+            let state = providers.latest(kind).cloned();
+            let failure = providers.failure(kind).map(str::to_owned);
+            (kind, state, providers.is_signing(kind), providers.is_checking(kind), failure)
         });
-        let rows = found.into_iter().enumerate().map(|(i, (kind, state, is_signing, failure))| {
-            let mut trouble = false;
-            let note = match &state {
-                _ if is_signing => "Жду вход в браузере…".to_owned(),
-                None => "Проверяю…".to_owned(),
-                Some(Ok(AgentState::NotInstalled)) => format!(
-                    "Не установлен. {}",
-                    match kind {
-                        AcpKind::Claude => "Нужен Node.js",
-                        AcpKind::Codex => "npm install -g @agentclientprotocol/codex-acp",
+        let rows =
+            found.into_iter().enumerate().map(|(i, (kind, state, is_signing, is_checking, failure))| {
+                let mut trouble = false;
+                let note = match &state {
+                    _ if is_signing => "Жду вход в браузере…".to_owned(),
+                    _ if is_checking => "Проверяю вход…".to_owned(),
+                    None => "Проверяю…".to_owned(),
+                    Some(Ok(AgentState::NotInstalled)) => format!(
+                        "Не установлен. {}",
+                        match kind {
+                            AcpKind::Claude => "Нужен Node.js",
+                            AcpKind::Codex => "npm install -g @agentclientprotocol/codex-acp",
+                        }
+                    ),
+                    Some(Ok(AgentState::SignedOut)) => {
+                        trouble = failure.is_some();
+                        failure.unwrap_or_else(|| "Не вошли".into())
                     }
-                ),
-                Some(Ok(AgentState::SignedOut)) => {
-                    trouble = failure.is_some();
-                    failure.unwrap_or_else(|| "Не вошли".into())
-                }
-                Some(Ok(AgentState::Ready { account: Some(account), .. })) => format!("Вы вошли: {account}"),
-                Some(Ok(AgentState::Ready { .. })) => "Готов отвечать".to_owned(),
-                Some(Err(why)) => {
-                    trouble = true;
-                    why.clone()
-                }
-            };
-            let signed_out = matches!(state, Some(Ok(AgentState::SignedOut))) && !is_signing;
-            let ready = matches!(state, Some(Ok(AgentState::Ready { .. })));
-            row()
-                .py(px(8.0))
-                .when(i > 0, |row| row.border_t_1().border_color(c.line))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().font_weight(FontWeight::MEDIUM).child(ui::text(kind.name())))
-                        .child(hint(note, cx).when(trouble, |note| note.text_color(c.bad))),
-                )
-                .children(ready.then(|| ui::icon("check", 18.0, c.ok)))
-                .children(is_signing.then(|| {
-                    ui::quiet(("sign-in-stop", i), "Отменить", cx)
-                        .on_click(cx.listener(move |_, _, _, cx| providers::cancel_sign_in(kind, cx)))
-                }))
-                .children(signed_out.then(|| {
-                    ui::outlined(kind.name(), "Войти", cx)
-                        .h(px(30.0))
-                        .on_click(cx.listener(move |_, _, _, cx| providers::sign_in(kind, cx)))
-                }))
-        });
+                    Some(Ok(AgentState::Ready { account: Some(account), .. })) => {
+                        format!("Вы вошли: {account}")
+                    }
+                    Some(Ok(AgentState::Ready { .. })) => "Готов отвечать".to_owned(),
+                    Some(Err(why)) => {
+                        trouble = true;
+                        why.clone()
+                    }
+                };
+                let signed_out =
+                    matches!(state, Some(Ok(AgentState::SignedOut))) && !is_signing && !is_checking;
+                let ready = matches!(state, Some(Ok(AgentState::Ready { .. })));
+                row()
+                    .py(px(8.0))
+                    .when(i > 0, |row| row.border_t_1().border_color(c.line))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().font_weight(FontWeight::MEDIUM).child(ui::text(kind.name())))
+                            .child(hint(note, cx).when(trouble, |note| note.text_color(c.bad))),
+                    )
+                    .children(ready.then(|| ui::icon("check", 18.0, c.ok)))
+                    .children(is_signing.then(|| {
+                        ui::quiet(("sign-in-stop", i), "Отменить", cx)
+                            .on_click(cx.listener(move |_, _, _, cx| providers::cancel_sign_in(kind, cx)))
+                    }))
+                    .children(signed_out.then(|| {
+                        ui::outlined(kind.name(), "Войти", cx)
+                            .h(px(30.0))
+                            .on_click(cx.listener(move |_, _, _, cx| providers::sign_in(kind, cx)))
+                    }))
+            });
         let rows: Vec<_> = rows.collect();
         card(cx).children(rows)
     }

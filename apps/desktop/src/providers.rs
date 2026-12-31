@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::{AbortHandle, abortable};
@@ -48,6 +49,16 @@ impl Providers {
         self.states.get(&kind)
     }
 
+    /// Последний ответ, даже если в открытом меню ещё прежний.
+    pub fn latest(&self, kind: AcpKind) -> Option<&State> {
+        self.fresh.get(&kind).or_else(|| self.states.get(&kind))
+    }
+
+    /// Вход прошёл, агент ещё не ответил.
+    pub fn is_checking(&self, kind: AcpKind) -> bool {
+        self.signed.contains(&kind)
+    }
+
     pub fn is_signing(&self, kind: AcpKind) -> bool {
         self.signing.contains_key(&kind)
     }
@@ -60,6 +71,13 @@ impl Providers {
 
 pub fn ask(cx: &mut App) {
     for kind in AGENTS {
+        ask_one(kind, false, cx);
+    }
+}
+
+/// При запуске — только выбранного: проверка остальных может скачать агента, которого никто не просил.
+pub fn ask_chosen(cx: &mut App) {
+    if let Some(kind) = hub(cx).settings.acp {
         ask_one(kind, false, cx);
     }
 }
@@ -99,9 +117,17 @@ fn ask_one(kind: AcpKind, again: bool, cx: &mut App) {
                     let why = format!("Вход прошёл, но {} его не видит", kind.name());
                     providers.failed.insert(kind, why);
                 }
-                let is_shown = matches!(providers.states.get(&kind), Some(Ok(AgentState::Ready { .. })));
-                let states = if is_shown { &mut providers.fresh } else { &mut providers.states };
-                states.insert(kind, state);
+                let is_ready = |state: &State| matches!(state, Ok(AgentState::Ready { .. }));
+                if is_ready(&state) {
+                    providers.failed.remove(&kind);
+                }
+                // Придерживается только новый список поверх показанного, потеря входа видна сразу.
+                if is_ready(&state) && providers.states.get(&kind).is_some_and(is_ready) {
+                    providers.fresh.insert(kind, state);
+                } else {
+                    providers.fresh.remove(&kind);
+                    providers.states.insert(kind, state);
+                }
             });
         });
     })
@@ -200,6 +226,7 @@ pub fn chat_rows<V: 'static>(
     failed: &[(String, String)],
     words: &str,
     all: Option<&str>,
+    order: &RefCell<Vec<String>>,
     on_pick: impl Fn(&mut V, Pick, &mut Window, &mut Context<V>) + Clone + 'static,
     cx: &mut Context<V>,
 ) -> Vec<AnyElement> {
@@ -210,7 +237,8 @@ pub fn chat_rows<V: 'static>(
         words.split_whitespace().all(|word| name.contains(word))
     };
     let settings = hub(cx).settings.clone();
-    let mut lines = Vec::new();
+    // Провайдер: ключ, известен ли его список, строки.
+    let mut groups: Vec<(String, bool, Vec<Line>)> = Vec::new();
     // Только читаем: `default_global` при отрисовке заставил бы окна рисоваться без конца.
     let providers = cx.global::<Providers>();
     for kind in AGENTS {
@@ -219,6 +247,8 @@ pub fn chat_rows<V: 'static>(
         if providers.is_signing(kind) {
             group.push(Line::Note("Жду вход в браузере…".into()));
             group.push(Line::Action("Отменить вход".into(), Pick::CancelSignIn(kind)));
+        } else if providers.is_checking(kind) {
+            group.push(Line::Note("Проверяю вход…".into()));
         } else {
             match providers.state(kind) {
                 None => group.push(Line::Note("Загружаю модели".into())),
@@ -246,10 +276,13 @@ pub fn chat_rows<V: 'static>(
         }
         let is_shown =
             words.is_empty() || is_whole || group.iter().any(|line| matches!(line, Line::Model(..)));
-        if is_shown && !group.is_empty() {
-            lines.push(Line::Head(kind.name().to_owned()));
-            lines.extend(group);
+        if !is_shown {
+            group.clear();
+        } else if !group.is_empty() {
+            group.insert(0, Line::Head(kind.name().to_owned()));
         }
+        let is_settled = providers.is_signing(kind) || providers.state(kind).is_some();
+        groups.push((kind.name().to_owned(), is_settled, group));
     }
     let current = settings.agent.as_ref().filter(|_| settings.acp.is_none());
     for service in &settings.services {
@@ -273,6 +306,7 @@ pub fn chat_rows<V: 'static>(
             models.truncate(SHORT_LIST);
         }
         let mut group = Vec::new();
+        let is_settled = listed.is_some() || failed.iter().any(|(url, _)| *url == service.url);
         match listed.map(|known| &known.models) {
             None if failed.iter().any(|(url, _)| *url == service.url) => {
                 let why = failed.iter().filter(|(url, _)| *url == service.url).map(|(_, why)| why.as_str());
@@ -298,11 +332,15 @@ pub fn chat_rows<V: 'static>(
             }
         }
         if !group.is_empty() && (words.is_empty() || is_whole || !matches!(group[0], Line::Note(_))) {
-            lines.push(Line::Head(name));
-            lines.extend(group);
+            group.insert(0, Line::Head(name));
+        } else {
+            group.clear();
         }
+        groups.push((service.url.clone(), is_settled, group));
     }
-    if !words.is_empty() && !lines.iter().any(|line| matches!(line, Line::Model(..))) {
+    let is_loading = groups.iter().any(|(_, is_settled, _)| !is_settled);
+    let mut lines = arrange(groups, &mut order.borrow_mut());
+    if !words.is_empty() && !is_loading && lines.is_empty() {
         lines.push(Line::Note("Такой модели нет".into()));
     }
     lines.push(Line::Action("Добавить провайдера…".into(), Pick::Connect));
@@ -350,6 +388,18 @@ pub fn chat_rows<V: 'static>(
             }
         })
         .collect()
+}
+
+/// Ответивший позже встаёт ниже уже показанных: строки под курсором не переезжают.
+fn arrange(mut groups: Vec<(String, bool, Vec<Line>)>, order: &mut Vec<String>) -> Vec<Line> {
+    order.retain(|key| groups.iter().any(|(group, is_settled, _)| group == key && *is_settled));
+    for (key, is_settled, _) in &groups {
+        if *is_settled && !order.contains(key) {
+            order.push(key.clone());
+        }
+    }
+    groups.sort_by_key(|(key, ..)| order.iter().position(|shown| shown == key).unwrap_or(order.len()));
+    groups.into_iter().flat_map(|(.., lines)| lines).collect()
 }
 
 enum Line {

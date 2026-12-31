@@ -92,8 +92,7 @@ fn start(cx: &mut App) -> Result<()> {
         settings,
     });
     cx.set_global(providers::Providers::default());
-    // Заранее: к первому открытию меню агенты уже известны и строки в нём не переезжают.
-    providers::ask(cx);
+    providers::ask_chosen(cx);
     assets::load_fonts(cx)?;
     gpui_component::init(cx);
     theme::apply(choice, cx.window_appearance(), cx);
