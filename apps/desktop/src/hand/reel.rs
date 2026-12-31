@@ -87,15 +87,14 @@ fn shifted(at: u64, by: f32, least: u64, most: u64) -> u64 {
     (at as f64 + f64::from(by)).round().clamp(least as f64, most.max(least) as f64) as u64
 }
 
-/// Сборка с тем, что сейчас тянут, и откуда взят каждый её кусок.
-fn dragged(drag: &Drag, lengths: &HashMap<String, Option<u64>>) -> (Scene, Vec<Option<usize>>) {
+/// Сборка с тем, что сейчас тянут.
+fn dragged(drag: &Drag, lengths: &HashMap<String, Option<u64>>) -> Scene {
     let mut scene = drag.base.clone();
     let by = (drag.now - drag.from) * drag.ms_per_px;
     let total = scene.duration_ms();
-    let mut kept: Vec<Option<usize>> = (0..scene.clips.len()).map(Some).collect();
-    let scene = match drag.part {
+    match drag.part {
         Part::Clip(i) => {
-            let Some(clip) = scene.clips.get(i).cloned() else { return (scene, kept) };
+            let Some(clip) = scene.clips.get(i).cloned() else { return scene };
             let mut clips = scene.clips.clone();
             let most = lengths.get(&clip.file).copied().flatten().unwrap_or(u64::MAX);
             match drag.grip {
@@ -110,11 +109,9 @@ fn dragged(drag: &Drag, lengths: &HashMap<String, Option<u64>>) -> (Scene, Vec<O
                     let to = (0..clips.len()).filter(|j| *j != i).filter(before).count();
                     let moved = clips.remove(i);
                     clips.insert(to, moved);
-                    let moved = kept.remove(i);
-                    kept.insert(to, moved);
                 }
             }
-            cut::recut(&scene, clips, &kept)
+            cut::recut(&scene, clips)
         }
         Part::Line(i) => {
             let least = i.checked_sub(1).and_then(|j| scene.subtitles.get(j)).map_or(0, |line| line.to_ms);
@@ -142,8 +139,7 @@ fn dragged(drag: &Drag, lengths: &HashMap<String, Option<u64>>) -> (Scene, Vec<O
             }
             scene
         }
-    };
-    (scene, kept)
+    }
 }
 
 impl Workspace {
@@ -154,7 +150,7 @@ impl Workspace {
     /// Дорожки с тем, что ещё тянут или собирают.
     pub fn reel_scene(&self) -> Option<Scene> {
         match &self.hand.reel.drag {
-            Some(drag) if drag.is_moving => Some(dragged(drag, &self.hand.reel.lengths).0),
+            Some(drag) if drag.is_moving => Some(dragged(drag, &self.hand.reel.lengths)),
             _ => self.hand_scene(),
         }
     }
@@ -169,7 +165,7 @@ impl Workspace {
         let drag = self.hand.reel.drag.as_ref().filter(|drag| drag.is_moving && drag.grip != Grip::Body)?;
         let Part::Clip(i) = drag.part else { return None };
         let seconds = |scene: &Scene| scene.clips.get(i).map_or(0, Clip::length_ms) as f32 / 1000.0;
-        let now = dragged(drag, &self.hand.reel.lengths).0;
+        let now = dragged(drag, &self.hand.reel.lengths);
         let text = format!("кусок {}: {:.1} с → {:.1} с", i + 1, seconds(&drag.base), seconds(&now));
         Some(text.replace('.', ","))
     }
@@ -292,10 +288,15 @@ impl Workspace {
             self.pick_part(Some(drag.part), window, cx);
             return Some(drag.from);
         }
-        let (scene, kept) = dragged(&drag, &self.hand.reel.lengths);
+        let scene = dragged(&drag, &self.hand.reel.lengths);
         // После перестановки кусок выбран на новом месте.
         let part = match (drag.part, drag.grip) {
-            (Part::Clip(i), Grip::Body) => kept.iter().position(|old| *old == Some(i)).map(Part::Clip),
+            (Part::Clip(i), Grip::Body) => drag
+                .base
+                .clips
+                .get(i)
+                .and_then(|clip| scene.clips.iter().position(|new| new == clip))
+                .map(Part::Clip),
             _ => Some(drag.part),
         };
         if self.apply_cut(scene, cx) {
@@ -366,8 +367,8 @@ impl Workspace {
         };
         let at = cut::moment(&built.clips, &scene.clips, player.read(cx).position_ms());
         match cut::split(&scene.clips, at) {
-            Some((clips, kept)) => {
-                let scene = cut::recut(&scene, clips, &kept);
+            Some(clips) => {
+                let scene = cut::recut(&scene, clips);
                 self.apply_cut(scene, cx);
                 self.hand.reel.picked = None;
             }
@@ -387,8 +388,7 @@ impl Workspace {
             Some(Part::Clip(i)) if i < scene.clips.len() && scene.clips.len() > 1 => {
                 let mut clips = scene.clips.clone();
                 clips.remove(i);
-                let kept: Vec<_> = (0..scene.clips.len()).filter(|j| *j != i).map(Some).collect();
-                scene = cut::recut(&scene, clips, &kept);
+                scene = cut::recut(&scene, clips);
             }
             Some(Part::Line(i)) if i < scene.subtitles.len() => {
                 scene.subtitles.remove(i);
@@ -431,8 +431,7 @@ impl Workspace {
                 }
                 let mut clips = scene.clips.clone();
                 clips.push(Clip { file: name, to_ms, ..Clip::default() });
-                let kept: Vec<_> = (0..scene.clips.len()).map(Some).chain([None]).collect();
-                let scene = cut::recut(&scene, clips, &kept);
+                let scene = cut::recut(&scene, clips);
                 view.apply_cut(scene, cx);
             });
         })
