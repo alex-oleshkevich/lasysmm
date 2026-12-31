@@ -296,6 +296,8 @@ pub struct SettingsView {
     wants: Way,
     /// Спросили «Отключить?».
     is_leaving: bool,
+    /// «Отключить» не вышло: «Повторить» повторяет его, а не подключение.
+    has_stayed: bool,
     memory: Entity<TextareaState>,
     /// Пока курсор в поле общей памяти.
     memory_hold: Option<Hold>,
@@ -416,6 +418,7 @@ impl SettingsView {
             has_server_form: false,
             wants: Way::of(&settings),
             is_leaving: false,
+            has_stayed: false,
             memory,
             memory_hold: None,
             error: None,
@@ -751,6 +754,7 @@ impl SettingsView {
     fn join_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(url) = cloud().filter(|_| self.server_check.is_none()) else { return };
         self.server_state = None;
+        self.has_stayed = false;
         cx.notify();
         let waiting = self.waiting(cx);
         let old = hub(cx).settings.server.clone();
@@ -788,6 +792,7 @@ impl SettingsView {
         if self.server_check.is_some() {
             return;
         }
+        self.has_stayed = true;
         let waiting = self.waiting(cx);
         if waiting > 0 {
             self.server_state = Some(Err(format!(
@@ -837,6 +842,7 @@ impl SettingsView {
     fn reset_server_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.server_check = None;
         self.server_state = None;
+        self.has_stayed = false;
         self.has_server_form = false;
         let address = hub(cx).settings.server.clone().filter(|url| Some(url) != cloud().as_ref());
         let address = address.unwrap_or_default();
@@ -1543,11 +1549,15 @@ impl SettingsView {
                 .border_t_1()
                 .border_color(c.line)
                 .child(div().flex_1().min_w_0().py(px(8.0)).text_color(c.bad).child(ui::text(error)))
-                .child(
-                    ui::outlined("cloud-again", "Повторить", cx)
-                        .h(px(30.0))
-                        .on_click(cx.listener(|view, _, window, cx| view.join_cloud(window, cx))),
-                )
+                .child(ui::outlined("cloud-again", "Повторить", cx).h(px(30.0)).on_click(cx.listener(
+                    |view, _, window, cx| {
+                        if view.has_stayed {
+                            view.leave_cloud(window, cx)
+                        } else {
+                            view.join_cloud(window, cx)
+                        }
+                    },
+                )))
         });
         div()
             .flex()
@@ -1604,7 +1614,7 @@ impl SettingsView {
         let trouble = self.server_state.as_ref().and_then(|state| state.as_ref().err()).cloned();
         // Адрес стёрли: свой сервер можно убрать.
         let is_removal = self.server_check.is_none()
-            && hub(cx).settings.server.is_some()
+            && hub(cx).settings.server.as_ref().is_some_and(|url| Some(url) != cloud().as_ref())
             && self.server.read(cx).value().trim().is_empty();
         let label = match self.server_check.is_some() {
             true => "Проверяю…",
