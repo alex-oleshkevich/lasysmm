@@ -829,14 +829,12 @@ pub fn written(section: &str, at: Instant, body: impl IntoElement, cx: &App) -> 
         .bottom(px(-8.0))
         .left(px(-12.0))
         .right(px(-12.0))
-        .rounded(px(8.0))
-        .border_2()
-        .border_color(lilac())
-        .bg(lilac().opacity(0.07))
+        // Линия рамки ложится поверх вложенного, поэтому подпись стоит рядом с ней, а не внутри.
+        .child(div().size_full().rounded(px(8.0)).border_2().border_color(lilac()).bg(lilac().opacity(0.07)))
         .child(
             div()
                 .absolute()
-                .top(px(-13.0))
+                .top(px(-11.0))
                 .right(px(12.0))
                 .h(px(24.0))
                 .px(px(9.0))
