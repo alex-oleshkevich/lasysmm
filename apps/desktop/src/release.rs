@@ -212,14 +212,12 @@ impl Workspace {
     pub fn open_caption(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) {
         self.save_field(cx);
         if let Some(form) = &self.release {
-            let field = match part {
-                Part::Caption => &form.caption,
-                Part::Comment => {
-                    // Под длинной подписью поле комментария иначе осталось бы за краем.
-                    form.scroll.scroll_to_bottom();
-                    &form.comment
-                }
+            let (at, field) = match part {
+                Part::Caption => (0, &form.caption),
+                Part::Comment => (1, &form.comment),
             };
+            // Под длинной подписью поле комментария иначе осталось бы за краем.
+            form.scroll.scroll_to_top_of_item(at);
             field.update(cx, |input, cx| input.focus(window, cx));
             self.is_caption_open = true;
         }

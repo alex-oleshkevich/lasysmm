@@ -330,16 +330,24 @@ impl Workspace {
                         .gap(px(8.0))
                         .child(who(24.0))
                         .child(
-                            self.text_row("caption", Part::Caption, cx)
+                            // Промах между строк не должен ставить метку на кадр.
+                            div()
                                 .block_mouse_except_scroll()
-                                .child(div().min_w_0().truncate().child(ui::text(caption)))
-                                // Без подписи карандаш лишний: на узком кадре он обрезал бы приглашение.
-                                .children(has_caption.then(|| ui::icon("pencil", 14.0, white).flex_none())),
-                        )
-                        .child(
-                            self.text_row("comment", Part::Comment, cx)
-                                .block_mouse_except_scroll()
-                                .child(div().min_w_0().truncate().child(ui::text(comment))),
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    self.text_row("caption", Part::Caption, cx)
+                                        .child(div().min_w_0().truncate().child(ui::text(caption)))
+                                        // Без подписи карандаш лишний: на узком кадре он обрезал бы приглашение.
+                                        .children(
+                                            has_caption.then(|| ui::icon("pencil", 14.0, white).flex_none()),
+                                        ),
+                                )
+                                .child(
+                                    self.text_row("comment", Part::Comment, cx)
+                                        .child(div().min_w_0().truncate().child(ui::text(comment))),
+                                ),
                         ),
                 )
                 .child(
@@ -893,7 +901,7 @@ impl Workspace {
             .gap(px(4.0))
             .child(
                 self.text_row("caption", Part::Caption, cx)
-                    .child(div().flex_1().min_w_0().child(caption))
+                    .child(div().flex_1().min_w_0().max_h(px(36.0)).overflow_hidden().child(caption))
                     .child(ui::icon("pencil", 16.0, c.dim).flex_none().mt(px(1.0))),
             )
             .child(self.text_row("comment", Part::Comment, cx).child(comment.flex_1().min_w_0().truncate()))

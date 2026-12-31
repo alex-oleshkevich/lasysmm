@@ -585,17 +585,25 @@ fn base(chat: &Chat) -> Option<u32> {
 fn set_texts(chat: &mut Chat, (seen, base): (usize, Option<u32>), caption: String, comment: String) -> bool {
     let mut kept = [None, None];
     for message in from_person(chat).skip(seen) {
-        if let Message::Edited { part, version, now, .. } = message
+        if let Message::Edited { part, version, was, now } = message
             && *version == base
         {
-            kept[usize::from(*part == Part::Comment)] = Some(now.clone());
+            kept[usize::from(*part == Part::Comment)] = Some((was.clone(), now.clone()));
         }
     }
     (chat.caption, chat.comment) = (caption, comment);
     let is_kept = kept != [None, None];
     for (part, now) in [Part::Caption, Part::Comment].into_iter().zip(kept) {
-        if let Some(now) = now {
+        if let Some((was, now)) = now {
             // Запись о новой версии: по ней агент узнает эти слова, а следующая сборка их сохранит.
+            // Она нужна и тогда, когда агент прислал ровно эти слова.
+            let own = match part {
+                Part::Caption => &mut chat.caption,
+                Part::Comment => &mut chat.comment,
+            };
+            if *own == now {
+                *own = was;
+            }
             chat.rewrite(part, now);
         }
     }
@@ -1999,6 +2007,9 @@ impl Work {
         if chat.caption == caption && chat.comment == comment {
             return Ok(());
         }
+        // Текст, который не меняли, мог написать человек: его слова не правим.
+        let fresh = |now, was: String| if now == was { "" } else { now };
+        let (caption, comment) = (fresh(caption, chat.caption), fresh(comment, chat.comment));
         let found = texts::problems(caption, comment, &self.store.about(chat.client_id));
         let mut fixes = self.text_fixes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if found.is_empty() || *fixes == MAX_TEXT_FIXES {
@@ -2170,8 +2181,14 @@ impl Work {
     async fn build(&self, asked: AskedBuild) -> Result<Done, Failed> {
         let chat = self.store.chat(self.chat_id)?;
         // Не прислала текст — оставила прежний. Стирает его только пустая строка.
-        let caption = asked.caption.unwrap_or(chat.caption);
-        let comment = asked.comment.unwrap_or(chat.comment);
+        // Человек мог открыть другую версию: тексты берём у той, от которой идёт сборка.
+        let base = *media::lock(&self.base);
+        let mut own = (chat.caption, chat.comment);
+        if let Some(n) = base.filter(|_| base != chat.version) {
+            own = self.store.version(self.chat_id, n)?.texts.unwrap_or(own);
+        }
+        let caption = asked.caption.unwrap_or(own.0);
+        let comment = asked.comment.unwrap_or(own.1);
         self.check_text(&caption, &comment)?;
         let parent = chat.version;
         let build = self.store.new_build(self.chat_id);
@@ -2983,6 +3000,12 @@ mod tests {
         // Следующая сборка того же ответа идёт уже от третьей версии.
         chat.version = Some(4);
         assert!(set_texts(&mut chat, (seen.0, Some(3)), "ещё одна".into(), "новый".into()));
+        assert_eq!(chat.caption, "человека");
+        // Агент прислал те же слова или промолчал: следующая сборка их всё равно не затрёт.
+        chat.version = Some(5);
+        assert!(set_texts(&mut chat, (seen.0, Some(4)), "человека".into(), "новый".into()));
+        chat.version = Some(6);
+        assert!(set_texts(&mut chat, (seen.0, Some(5)), "старая".into(), "новый".into()));
         assert_eq!(chat.caption, "человека");
     }
 
