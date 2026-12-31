@@ -1083,15 +1083,9 @@ impl SettingsView {
                                 cx.notify();
                             },
                         )))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(c.bad)
-                            .children(adding.error.clone().map(ui::text)),
-                    ),
+                    }),
             )
+            .children(adding.error.clone().map(|error| div().text_color(c.bad).child(ui::text(error))))
     }
 
     /// Модель, цена и стрелка: одинаковы в настройках и при первом запуске.
@@ -1649,9 +1643,9 @@ impl SettingsView {
                                 cx.listener(|view, _, window, cx| view.forget_server_form(window, cx)),
                             ),
                         )
-                    })
-                    .child(div().flex_1().min_w_0().text_color(c.bad).children(trouble.map(ui::text))),
+                    }),
             )
+            .children(trouble.map(|error| div().pl(px(LABEL)).text_color(c.bad).child(ui::text(error))))
     }
 
     fn search_part(&self, cx: &mut Context<Self>) -> Div {
