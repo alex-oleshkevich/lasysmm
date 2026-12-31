@@ -1970,6 +1970,12 @@ impl Work {
         self.store.edit_chat(self.chat_id, Chat::park_marks)?;
         // С первой версией у поста появляется папка, и названа она по чату.
         self.rename(&asked.title)?;
+        // Модель могла название не дать, а в чате из одних файлов взять его больше неоткуда.
+        for name in [&asked.caption, &asked.note] {
+            if self.store.chat(self.chat_id)?.title.is_empty() {
+                self.rename(name)?;
+            }
+        }
         let n = self.store.add_version(self.chat_id, version, &build)?;
         *media::lock(&self.base) = Some(n);
         let seen = *media::lock(&self.seen);
