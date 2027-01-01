@@ -87,7 +87,8 @@ npm run deploy
 ```
 
 В `wrangler.jsonc` впишите ещё `PUBLIC_URL`, `META_APP_ID` и `META_CONFIG_ID`. Приложение узнаёт адрес при сборке:
-`LASYSMM_CLOUD_URL=https://ваш-адрес cargo build --release`.
+`LASYSMM_CLOUD_URL=https://ваш-адрес cargo build --release`. Выпуск на GitHub берёт его из переменной репозитория
+`LASYSMM_CLOUD_URL`.
 
 ## Чужие тексты
 
