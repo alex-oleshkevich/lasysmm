@@ -245,18 +245,15 @@ async fn log_in(kind: AcpKind, folder: &Path) -> Result<(), Error> {
             let ended = Client
                 .v1()
                 .on_receive_request(
-                    move |request: CreateElicitationRequest, responder, _connection| {
-                        let failed_to_open = failed_to_open.clone();
-                        async move {
-                            let ElicitationMode::Url(url) = request.mode else {
-                                return Err(Error::invalid_params());
-                            };
-                            if browser::open(kind, &url.url).await.is_err() {
-                                failed_to_open.notify_one();
-                                return Err(Error::internal_error().data(NO_BROWSER));
-                            }
-                            responder.respond(CreateElicitationResponse::new(ElicitationAcceptAction::new()))
+                    async move |request: CreateElicitationRequest, responder, _connection| {
+                        let ElicitationMode::Url(url) = request.mode else {
+                            return Err(Error::invalid_params());
+                        };
+                        if browser::open(kind, &url.url).await.is_err() {
+                            failed_to_open.notify_one();
+                            return Err(Error::internal_error().data(NO_BROWSER));
                         }
+                        responder.respond(CreateElicitationResponse::new(ElicitationAcceptAction::new()))
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
