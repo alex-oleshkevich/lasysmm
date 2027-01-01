@@ -48,6 +48,20 @@ macro_rules! chord {
 }
 
 fn main() {
+    if std::env::args_os()
+        .next()
+        .as_deref()
+        .and_then(|path| std::path::Path::new(path).file_name())
+        .is_some_and(|name| name == acp::BROWSER_PROGRAM)
+    {
+        std::process::exit(i32::from(acp::forward_agent_browser().is_err()));
+    }
+    if std::env::args().nth(1).is_some_and(|argument| argument == acp::SANDBOX_ARGUMENT) {
+        if acp::run_isolated_agent().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     // До всего остального: в stdout идёт только протокол инструментов.
     if std::env::args().nth(1).is_some_and(|argument| argument == acp::TOOLS_ARGUMENT) {
         if let Err(error) = acp::run_tools_bridge() {

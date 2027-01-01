@@ -16,7 +16,6 @@ use crate::settings::{Known, Use, found, service_name};
 use crate::theme::colors;
 use crate::ui;
 
-const AGENTS: [AcpKind; 2] = [AcpKind::Claude, AcpKind::Codex];
 /// Эти модели сервиса видны в меню сразу, остальные — по «Все модели».
 const COMMON: [&str; 4] = [
     "google/gemini-helium",
@@ -72,7 +71,7 @@ impl Providers {
 }
 
 pub fn ask(cx: &mut App) {
-    for kind in AGENTS {
+    for kind in AcpKind::ALL {
         ask_one(kind, false, cx);
     }
 }
@@ -243,7 +242,7 @@ pub fn chat_rows<V: 'static>(
     let mut is_loading = false;
     // Только читаем: `default_global` при отрисовке заставил бы окна рисоваться без конца.
     let providers = cx.global::<Providers>();
-    for kind in AGENTS {
+    for kind in AcpKind::ALL {
         let is_whole = is_found(kind.name());
         let mut group = Vec::new();
         if providers.is_signing(kind) {

@@ -116,13 +116,21 @@ pub struct AcpModel {
 pub enum AcpKind {
     Claude,
     Codex,
+    Antigravity,
+    Grok,
+    Muse,
 }
 
 impl AcpKind {
+    pub const ALL: [Self; 5] = [Self::Claude, Self::Codex, Self::Antigravity, Self::Grok, Self::Muse];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+            Self::Grok => "Grok",
+            Self::Muse => "Muse",
         }
     }
 
@@ -130,6 +138,9 @@ impl AcpKind {
         match self {
             Self::Claude => "npx",
             Self::Codex => "codex-acp",
+            Self::Antigravity => "agy",
+            Self::Grok => "grok",
+            Self::Muse => "muse",
         }
     }
 }
