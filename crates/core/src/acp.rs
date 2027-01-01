@@ -2,6 +2,7 @@
 
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
@@ -11,13 +12,14 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AuthAccount, AuthState, AuthStatusRequest, AuthenticateRequest, ContentBlock, EnvVariable, ErrorCode,
-    ImageContent, InitializeRequest, McpServer, McpServerStdio, NewSessionRequest, PermissionOptionKind,
-    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionConfigId, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigSelectOption, SessionConfigSelectOptions, SessionConfigValueId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason,
-    TextContent,
+    AuthAccount, AuthState, AuthStatusRequest, AuthenticateRequest, ClientCapabilities, ContentBlock,
+    CreateElicitationRequest, CreateElicitationResponse, ElicitationAcceptAction, ElicitationCapabilities,
+    ElicitationMode, ElicitationUrlCapabilities, EnvVariable, ErrorCode, ImageContent, InitializeRequest,
+    McpServer, McpServerStdio, NewSessionRequest, PermissionOptionKind, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
+    SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOption, SessionConfigSelectOptions, SessionConfigValueId, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, TextContent,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent as AcpRole, Client, Error};
 use base64::Engine;
@@ -39,8 +41,13 @@ use tokio::task::JoinHandle;
 use crate::llm::Call;
 use crate::settings::{AcpKind, AcpModel, address};
 
+mod browser;
+mod sandbox;
+
 /// С этим первым аргументом агент запускает приложение, чтобы дотянуться до инструментов.
 pub const TOOLS_ARGUMENT: &str = "agent-tools";
+pub const SANDBOX_ARGUMENT: &str = "isolated-agent";
+pub const BROWSER_PROGRAM: &str = "xdg-open";
 const SERVER_NAME: &str = "lasysmm";
 const ADDRESS_VARIABLE: &str = "LASYSMM_TOOLS_ADDRESS";
 const TOKEN_VARIABLE: &str = "LASYSMM_TOOLS_TOKEN";
@@ -63,6 +70,7 @@ const MAX_ID: usize = 200;
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
 const NOT_ASKING: &str = "the agent is not in its asking mode";
 const BAD_CONFIG: &str = "cannot check Codex configuration";
+const NO_SANDBOX: &str = "agent isolation unavailable";
 const REFUSED: &str = "the agent gave up after a refusal";
 const NO_MODEL: &str = "the agent did not take the chosen model";
 
@@ -78,6 +86,8 @@ pub enum AcpError {
     NotAsking(&'static str),
     #[error("Не получилось проверить настройки Codex")]
     Config,
+    #[error("Не удалось запустить {0} в изолированном профиле")]
+    Isolation(&'static str),
     #[error("{0} попросил то, что ему нельзя, и остановил ход")]
     Refused(&'static str),
     #[error("{0} остановился с ошибкой")]
@@ -94,7 +104,7 @@ pub enum AcpError {
 
 impl AcpError {
     pub fn needs_settings(&self) -> bool {
-        matches!(self, Self::NoProgram(_) | Self::SignIn(_) | Self::NotAsking(_))
+        matches!(self, Self::NoProgram(_) | Self::SignIn(_) | Self::NotAsking(_) | Self::Isolation(_))
     }
 }
 
@@ -168,17 +178,17 @@ pub async fn probe(kind: AcpKind, folder: &Path) -> Result<AgentState, AcpError>
 /// Открывает вход в браузере и ждёт, пока человек войдёт.
 pub async fn sign_in(kind: AcpKind, folder: &Path) -> Result<(), AcpError> {
     std::fs::create_dir_all(folder).map_err(|_| AcpError::Login(kind.name()))?;
-    let done = tokio::time::timeout(LOGIN_TIMEOUT, log_in(kind)).await;
+    let done = tokio::time::timeout(LOGIN_TIMEOUT, log_in(kind, folder)).await;
     let done = done.map_err(|_| AcpError::LoginTimeout(kind.name()))?;
     done.map_err(|error| match explain(kind, None, error) {
-        missing @ AcpError::NoProgram(_) => missing,
+        unavailable @ (AcpError::NoProgram(_) | AcpError::Isolation(_)) => unavailable,
         _ => AcpError::Login(kind.name()),
     })?;
     set_refused(kind, false);
     Ok(())
 }
 
-async fn log_in(kind: AcpKind) -> Result<(), Error> {
+async fn log_in(kind: AcpKind, folder: &Path) -> Result<(), Error> {
     let path = tokio::task::spawn_blocking(login_path).await.ok().flatten();
     let mut launch = AcpAgentConfig::new(address("LASYSMM_ACP_PROGRAM", kind.program()));
     if let Some(path) = path {
@@ -207,19 +217,63 @@ async fn log_in(kind: AcpKind) -> Result<(), Error> {
             status.ok().filter(|status| status.success()).map(drop).ok_or_else(Error::internal_error)
         }
         // Вход пишется в обычную папку Codex, откуда приложение берёт только его.
-        AcpKind::Codex => {
+        AcpKind::Codex | AcpKind::Antigravity | AcpKind::Grok | AcpKind::Muse => {
+            let method = match kind {
+                AcpKind::Codex => "chat-gpt",
+                AcpKind::Antigravity => "oauth-personal",
+                AcpKind::Grok => "grok.com",
+                AcpKind::Muse => "muse-login",
+                AcpKind::Claude => unreachable!(),
+            };
+            let browser = if kind != AcpKind::Codex {
+                launch = isolated_config(kind, folder, path)?;
+                let browser = browser::Browser::start(&profile(kind, folder))
+                    .await
+                    .map_err(|_| Error::internal_error())?;
+                launch =
+                    launch.env(browser::ADDRESS, browser.environment().map_err(|_| Error::internal_error())?);
+                Some(browser)
+            } else {
+                None
+            };
             let mut answer = None;
             let ended = Client
                 .v1()
+                .on_receive_request(
+                    async move |request: CreateElicitationRequest, responder, _connection| {
+                        let ElicitationMode::Url(url) = request.mode else {
+                            return Err(Error::invalid_params());
+                        };
+                        browser::open(kind, &url.url).map_err(|_| Error::invalid_params())?;
+                        responder.respond(CreateElicitationResponse::new(ElicitationAcceptAction::new()))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
                 .on_close(async |_connection| Err(Error::internal_error()))
                 .connect_with(AcpAgent::new(launch), async |connection: ConnectionTo<AcpRole>| {
-                    let hello = InitializeRequest::new(ProtocolVersion::V1);
+                    let mut hello = InitializeRequest::new(ProtocolVersion::V1);
+                    if kind == AcpKind::Muse {
+                        hello = hello.client_capabilities(ClientCapabilities::new().elicitation(
+                            ElicitationCapabilities::new().url(ElicitationUrlCapabilities::new()),
+                        ));
+                    }
                     connection.send_request(hello).block_task().await?;
-                    connection.send_request(AuthenticateRequest::new("chat-gpt")).block_task().await?;
+                    connection.send_request(AuthenticateRequest::new(method)).block_task().await?;
                     answer = Some(());
                     Ok(())
-                })
-                .await;
+                });
+            let ended = if let Some(browser) = browser {
+                tokio::pin!(ended);
+                tokio::select! {
+                    result = &mut ended => result,
+                    result = browser.serve(kind) => {
+                        result.map_err(|_| Error::internal_error())?;
+                        ended.await
+                    }
+                }
+            } else {
+                ended.await
+            };
             answered(answer, ended)
         }
     }
@@ -275,6 +329,8 @@ fn explain(kind: AcpKind, model: Option<&AcpModel>, error: Error) -> AcpError {
         AcpError::Refused(kind.name())
     } else if data.contains(BAD_CONFIG) {
         AcpError::Config
+    } else if data.contains(NO_SANDBOX) {
+        AcpError::Isolation(kind.name())
     } else if let Some(model) = model.filter(|_| data.contains(NO_MODEL)) {
         AcpError::NoModel(kind.name(), model.name.clone())
     } else if error.code == ErrorCode::AuthRequired {
@@ -342,7 +398,11 @@ async fn session(
                         account = status.accounts.first().and_then(account_name);
                     }
                 }
-                let request = NewSessionRequest::new(folder)
+                let cwd = match kind {
+                    AcpKind::Claude | AcpKind::Codex => folder,
+                    _ => profile(kind, &folder).join("work"),
+                };
+                let request = NewSessionRequest::new(cwd)
                     .mcp_servers(vec![McpServer::Stdio(bridge)])
                     .meta(session_options(kind));
                 let session = connection.send_request(request).block_task().await?;
@@ -377,6 +437,7 @@ async fn session(
                             return Err(not_asking());
                         }
                     }
+                    AcpKind::Antigravity | AcpKind::Grok | AcpKind::Muse => {}
                 }
                 if let Some(model) = model {
                     let (id, _) = offered
@@ -502,6 +563,7 @@ fn session_options(kind: AcpKind) -> Map<String, Value> {
                 }
             }
         }),
+        AcpKind::Antigravity | AcpKind::Grok | AcpKind::Muse => return Map::new(),
     };
     meta.as_object().cloned().unwrap_or_default()
 }
@@ -522,6 +584,9 @@ async fn program_config(kind: AcpKind, folder: &Path) -> Result<AcpAgentConfig, 
     }
     if kind == AcpKind::Claude {
         return Ok(launch.args(vec!["-y".to_owned(), CLAUDE_PACKAGE.to_owned()]));
+    }
+    if kind != AcpKind::Codex {
+        return isolated_config(kind, folder, path);
     }
 
     let failed = || Error::internal_error().data(BAD_CONFIG);
@@ -580,6 +645,99 @@ async fn program_config(kind: AcpKind, folder: &Path) -> Result<AcpAgentConfig, 
         }
     });
     Ok(launch.env("CODEX_CONFIG", config.to_string()))
+}
+
+fn profile(kind: AcpKind, folder: &Path) -> PathBuf {
+    folder.join(kind.program())
+}
+
+fn isolated_config(kind: AcpKind, folder: &Path, path: Option<&str>) -> Result<AcpAgentConfig, Error> {
+    let failed = || Error::internal_error().data(NO_SANDBOX);
+    if !sandbox::available() {
+        return Err(failed());
+    }
+    let program = address("LASYSMM_ACP_PROGRAM", kind.program());
+    let path = path.map(Into::into).or_else(|| std::env::var_os("PATH")).unwrap_or_default();
+    let program = if Path::new(&program).is_absolute() {
+        PathBuf::from(program)
+    } else {
+        std::env::split_paths(&path)
+            .map(|p| p.join(&program))
+            .find(|p| p.is_file())
+            .ok_or_else(|| Error::internal_error().data("program not found"))?
+    };
+    let mut program = program.canonicalize().map_err(|_| failed())?;
+    if kind == AcpKind::Muse
+        && let Some(parent) = program.parent()
+        && let Ok(version) = std::fs::read_to_string(parent.join(".muse-version"))
+    {
+        let version = version.trim();
+        if version.is_empty()
+            || version.len() > 80
+            || !version.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+        {
+            return Err(failed());
+        }
+        program = parent.join(format!("muse-bin-{version}")).canonicalize().map_err(|_| failed())?;
+    }
+    let own = profile(kind, folder);
+    match std::fs::DirBuilder::new().mode(0o700).create(&own) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        result => result.map_err(|_| failed())?,
+    }
+    if std::fs::symlink_metadata(&own).map_err(|_| failed())?.file_type().is_symlink() {
+        return Err(failed());
+    }
+    std::fs::create_dir_all(own.join("work")).map_err(|_| failed())?;
+    let own = own.canonicalize().map_err(|_| failed())?;
+    let app = std::env::current_exe().map_err(|_| failed())?;
+    let argument = |p: &Path| p.to_str().map(str::to_owned).ok_or_else(failed);
+    let mut args = vec![SANDBOX_ARGUMENT.to_owned(), argument(&own)?, argument(&program)?];
+    let agent_args: &[&str] = match kind {
+        AcpKind::Antigravity => &["acp", "--disable-telemetry", "--include-default-customizations=false"],
+        AcpKind::Grok => &["agent", "--no-leader", "stdio"],
+        AcpKind::Muse => &["acp", "--no-session-log", "--disable-shell", "--disable-write"],
+        _ => unreachable!(),
+    };
+    args.extend(agent_args.iter().map(|arg| (*arg).to_owned()));
+    Ok(AcpAgentConfig::new(argument(&app)?).args(args))
+}
+
+pub fn run_isolated_agent() -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let mut args = std::env::args_os().skip(2);
+    let missing = || io::Error::from(io::ErrorKind::InvalidInput);
+    let profile = PathBuf::from(args.next().ok_or_else(missing)?);
+    let program = PathBuf::from(args.next().ok_or_else(missing)?);
+    let app = std::env::current_exe()?;
+    let workspace = profile.join("work");
+    let temp = profile.join("tmp");
+    std::fs::create_dir_all(&temp)?;
+    let mut command = Command::new(&program);
+    command
+        .env_clear()
+        .env("HOME", &profile)
+        .env("TMPDIR", temp)
+        .env("PATH", "/usr/bin:/bin")
+        .env("LANG", "C.UTF-8")
+        .env("GROK_DISABLE_AUTOUPDATER", "1")
+        .current_dir(workspace)
+        .args(args);
+    if let Ok(browser) = std::env::var(browser::ADDRESS)
+        && let Some(dir) = browser.splitn(3, ' ').nth(2)
+    {
+        let dir = Path::new(dir);
+        let path = std::env::join_paths([dir, Path::new("/usr/bin"), Path::new("/bin")])
+            .map_err(io::Error::other)?;
+        command.env(browser::ADDRESS, &browser).env("PATH", path).env("BROWSER", dir.join(BROWSER_PROGRAM));
+    }
+    sandbox::restrict(&profile, &program, &app)?;
+    Err(command.exec())
+}
+
+pub fn forward_agent_browser() -> io::Result<()> {
+    browser::forward()
 }
 
 // Своя папка Codex: личные настройки, AGENTS.md и notify человека в неё не попадают. Вход — ссылкой на его файл.

@@ -1491,7 +1491,7 @@ impl SettingsView {
     fn agents(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let c = colors(cx);
         let providers = cx.global::<Providers>();
-        let found = [AcpKind::Claude, AcpKind::Codex].map(|kind| {
+        let found = AcpKind::ALL.map(|kind| {
             let state = providers.latest(kind).cloned();
             let failure = providers.failure(kind).map(str::to_owned);
             (kind, state, providers.is_signing(kind), providers.is_checking(kind), failure)
@@ -1508,6 +1508,9 @@ impl SettingsView {
                         match kind {
                             AcpKind::Claude => "Нужен Node.js",
                             AcpKind::Codex => "npm install -g @agentclientprotocol/codex-acp",
+                            AcpKind::Antigravity => "Установите CLI agy",
+                            AcpKind::Grok => "Установите CLI grok",
+                            AcpKind::Muse => "Установите CLI muse",
                         }
                     ),
                     Some(Ok(AgentState::SignedOut)) => {
