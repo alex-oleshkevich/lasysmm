@@ -730,7 +730,11 @@ pub fn run_isolated_agent() -> io::Result<()> {
         let dir = Path::new(dir);
         let path = std::env::join_paths([dir, Path::new("/usr/bin"), Path::new("/bin")])
             .map_err(io::Error::other)?;
-        command.env(browser::ADDRESS, &browser).env("PATH", path).env("BROWSER", dir.join(BROWSER_PROGRAM));
+        command
+            .env(browser::ADDRESS, &browser)
+            .env("PATH", path)
+            .env("BROWSER", BROWSER_PROGRAM)
+            .env("DISPLAY", ":lasysmm");
     }
     sandbox::restrict(&profile, &program, &app)?;
     Err(command.exec())
