@@ -49,7 +49,7 @@ impl Browser {
         if token != self.token {
             return Err(invalid(()));
         }
-        open(kind, url)
+        open(kind, url).await
     }
 }
 
@@ -63,7 +63,7 @@ fn invalid(_: impl Sized) -> io::Error {
     io::Error::from(io::ErrorKind::InvalidInput)
 }
 
-pub(super) fn open(kind: AcpKind, address: &str) -> io::Result<()> {
+pub(super) async fn open(kind: AcpKind, address: &str) -> io::Result<()> {
     if address.len() > MAX_URL_BYTES || address.chars().any(char::is_control) {
         return Err(invalid(()));
     }
@@ -83,16 +83,15 @@ pub(super) fn open(kind: AcpKind, address: &str) -> io::Result<()> {
     if !allowed || !url.username().is_empty() || url.password().is_some() {
         return Err(invalid(()));
     }
-    let mut child = std::process::Command::new("/usr/bin/xdg-open")
+    let status = tokio::process::Command::new("/usr/bin/xdg-open")
         .arg(url.as_str())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+        .kill_on_drop(true)
+        .status()
+        .await?;
+    if status.success() { Ok(()) } else { Err(io::Error::other("browser did not open")) }
 }
 
 pub(super) fn forward() -> io::Result<()> {

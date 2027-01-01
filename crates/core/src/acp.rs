@@ -71,6 +71,7 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
 const NOT_ASKING: &str = "the agent is not in its asking mode";
 const BAD_CONFIG: &str = "cannot check Codex configuration";
 const NO_SANDBOX: &str = "agent isolation unavailable";
+const NO_BROWSER: &str = "agent sign-in browser did not open";
 const REFUSED: &str = "the agent gave up after a refusal";
 const NO_MODEL: &str = "the agent did not take the chosen model";
 
@@ -98,6 +99,8 @@ pub enum AcpError {
     Slow(&'static str),
     #[error("Войти в {0} не получилось")]
     Login(&'static str),
+    #[error("Не удалось открыть браузер для входа в {0}")]
+    Browser(&'static str),
     #[error("Вход в {0} не завершён за десять минут")]
     LoginTimeout(&'static str),
 }
@@ -181,7 +184,7 @@ pub async fn sign_in(kind: AcpKind, folder: &Path) -> Result<(), AcpError> {
     let done = tokio::time::timeout(LOGIN_TIMEOUT, log_in(kind, folder)).await;
     let done = done.map_err(|_| AcpError::LoginTimeout(kind.name()))?;
     done.map_err(|error| match explain(kind, None, error) {
-        unavailable @ (AcpError::NoProgram(_) | AcpError::Isolation(_)) => unavailable,
+        unavailable @ (AcpError::NoProgram(_) | AcpError::Isolation(_) | AcpError::Browser(_)) => unavailable,
         _ => AcpError::Login(kind.name()),
     })?;
     set_refused(kind, false);
@@ -237,15 +240,23 @@ async fn log_in(kind: AcpKind, folder: &Path) -> Result<(), Error> {
                 None
             };
             let mut answer = None;
+            let browser_failure = Arc::new(tokio::sync::Notify::new());
+            let failed_to_open = browser_failure.clone();
             let ended = Client
                 .v1()
                 .on_receive_request(
-                    async move |request: CreateElicitationRequest, responder, _connection| {
-                        let ElicitationMode::Url(url) = request.mode else {
-                            return Err(Error::invalid_params());
-                        };
-                        browser::open(kind, &url.url).map_err(|_| Error::invalid_params())?;
-                        responder.respond(CreateElicitationResponse::new(ElicitationAcceptAction::new()))
+                    move |request: CreateElicitationRequest, responder, _connection| {
+                        let failed_to_open = failed_to_open.clone();
+                        async move {
+                            let ElicitationMode::Url(url) = request.mode else {
+                                return Err(Error::invalid_params());
+                            };
+                            if browser::open(kind, &url.url).await.is_err() {
+                                failed_to_open.notify_one();
+                                return Err(Error::internal_error().data(NO_BROWSER));
+                            }
+                            responder.respond(CreateElicitationResponse::new(ElicitationAcceptAction::new()))
+                        }
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
@@ -265,9 +276,11 @@ async fn log_in(kind: AcpKind, folder: &Path) -> Result<(), Error> {
             let ended = if let Some(browser) = browser {
                 tokio::pin!(ended);
                 tokio::select! {
+                    biased;
+                    _ = browser_failure.notified() => Err(Error::internal_error().data(NO_BROWSER)),
                     result = &mut ended => result,
                     result = browser.serve(kind) => {
-                        result.map_err(|_| Error::internal_error())?;
+                        result.map_err(|_| Error::internal_error().data(NO_BROWSER))?;
                         ended.await
                     }
                 }
@@ -331,6 +344,8 @@ fn explain(kind: AcpKind, model: Option<&AcpModel>, error: Error) -> AcpError {
         AcpError::Config
     } else if data.contains(NO_SANDBOX) {
         AcpError::Isolation(kind.name())
+    } else if data.contains(NO_BROWSER) {
+        AcpError::Browser(kind.name())
     } else if let Some(model) = model.filter(|_| data.contains(NO_MODEL)) {
         AcpError::NoModel(kind.name(), model.name.clone())
     } else if error.code == ErrorCode::AuthRequired {
