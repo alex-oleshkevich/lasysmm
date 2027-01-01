@@ -724,7 +724,10 @@ impl Workspace {
         if self.is_manual(chat, cx) {
             return self.manual_line(chat, row, cx);
         }
-        let is_choosing = self.login_of(chat.client_id).is_some();
+        let is_published = chat.status == Status::Published;
+        let account =
+            if is_published { chat.kit.as_ref().map(|kit| &kit.account).or(account) } else { account };
+        let is_choosing = !is_published && self.login_of(chat.client_id).is_some();
         let old = account.filter(|_| is_choosing && !needs_account(chat));
         let keep = old.map(|old| {
             ui::quiet("keep-account", format!("Оставить @{}", old.username), cx).on_click(cx.listener(
@@ -734,7 +737,8 @@ impl Workspace {
                 },
             ))
         });
-        let Some(account) = account.filter(|_| !needs_account(chat) && !is_choosing) else {
+        let account = account.filter(|_| is_published || !needs_account(chat) && !is_choosing);
+        if account.is_none() && !is_published {
             return match self.login_of(chat.client_id) {
                 Some(LoginState::Waiting) => row
                     .child(
@@ -777,29 +781,31 @@ impl Workspace {
                     )
                 }
             };
-        };
+        }
         let client = chat.client_id;
         let can_change = chat.kit.is_none() && chat.sent.is_none();
-        let username = format!("@{}", account.username);
-        // Имя само и есть кнопка: слово «Сменить» закрывало бы его или сдвигало соседнюю кнопку.
-        let name = if can_change {
-            ui::quiet("change-account", username, cx)
-                .px(px(6.0))
-                .ml(px(-6.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .tooltip(|window, cx| Tooltip::new("Сменить аккаунт").build(window, cx))
-                .on_click(cx.listener(move |view, _, _, cx| view.change_account(client, cx)))
-                .into_any_element()
-        } else {
-            div().child(ui::text(username)).into_any_element()
-        };
-        let name = div()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .children(self.client.as_ref().map(|client| ui::avatar(client, &hub(cx).store, 24.0)))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(name));
-        let row = row.child(name);
+        let name = account.filter(|account| !is_published || !account.username.is_empty()).map(|account| {
+            let username = format!("@{}", account.username);
+            // Имя само и есть кнопка: слово «Сменить» закрывало бы его или сдвигало соседнюю кнопку.
+            let name = if can_change && !is_published {
+                ui::quiet("change-account", username, cx)
+                    .px(px(6.0))
+                    .ml(px(-6.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .tooltip(|window, cx| Tooltip::new("Сменить аккаунт").build(window, cx))
+                    .on_click(cx.listener(move |view, _, _, cx| view.change_account(client, cx)))
+                    .into_any_element()
+            } else {
+                div().child(ui::text(username)).into_any_element()
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .children(self.client.as_ref().map(|client| ui::avatar(client, &hub(cx).store, 24.0)))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+        });
+        let row = row.children(name);
         if hub(cx).releases.is_sending(chat.id) {
             let id = chat.id;
             if chat.release_error.as_deref() == Some(CHECKING) {

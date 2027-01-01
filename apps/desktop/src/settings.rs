@@ -643,14 +643,11 @@ impl SettingsView {
                 // Пока новый отвечал, на прежний ушёл ещё один пост.
                 let joined = joined.and_then(|()| {
                     anyhow::ensure!(!is_moved || now <= waiting, still_waits(now));
-                    Ok(())
-                });
-                if joined.is_ok() {
                     if is_moved {
-                        let store = hub(cx).store.clone();
-                        for client in store.clients().unwrap_or_default() {
+                        let store = &hub(cx).store;
+                        for client in store.clients()? {
                             if client.account.is_some() {
-                                let _ = store.edit_client(client.id, |client| client.account = None);
+                                store.edit_client(client.id, |client| client.account = None)?;
                             }
                         }
                     }
@@ -658,7 +655,8 @@ impl SettingsView {
                         settings.server = Some(url);
                         settings.publishes = true;
                     });
-                }
+                    Ok(())
+                });
                 view.server_state = Some(joined.map_err(|error| error.to_string()));
                 cx.notify();
             });
