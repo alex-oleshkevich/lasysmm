@@ -72,9 +72,12 @@ pub(super) fn open(kind: AcpKind, address: &str) -> io::Result<()> {
         (AcpKind::Antigravity, "http", Some("127.0.0.1" | "localhost")) => {
             url.port().is_some() && url.path() == "/onboarding"
         }
-        (AcpKind::Antigravity, "https", Some("accounts.google.com"))
-        | (AcpKind::Grok, "https", Some("accounts.x.ai"))
-        | (AcpKind::Muse, "https", Some("auth.meta.com")) => url.port().is_none(),
+        (AcpKind::Grok, "https", Some("accounts.x.ai")) => {
+            url.port().is_none() && url.path() == "/oauth2/device"
+        }
+        (AcpKind::Muse, "https", Some("auth.meta.com")) => {
+            url.port().is_none() && url.path() == "/oauth/device/"
+        }
         _ => false,
     };
     if !allowed || !url.username().is_empty() || url.password().is_some() {

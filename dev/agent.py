@@ -4,15 +4,18 @@
 на свой инструмент, «долго» — молчит минуту, «не вошёл» — отказ входа.
 Пока есть файл /tmp/stand-agent-logged-out, вход не выполнен; «Войти» его убирает."""
 import json, os, subprocess, sys, time
+from pathlib import Path
 
 # Так приложение спрашивает Codex о чужих MCP-серверах перед запуском.
 if "mcp" in sys.argv[1:]:
     print("[]")
     sys.exit()
 
-LOGGED_OUT = "/tmp/stand-agent-logged-out"
+HOME = Path.home()
+ISOLATED = HOME.parent.name == "acp" and HOME.name in ("agy", "grok", "muse")
+LOGGED_OUT = HOME / "stand-agent-logged-out" if ISOLATED else "/tmp/stand-agent-logged-out"
 # Пока есть этот файл, программа стартует 30 секунд, как при первом скачивании.
-SLOW = "/tmp/stand-agent-slow"
+SLOW = HOME / "stand-agent-slow" if ISOLATED else "/tmp/stand-agent-slow"
 
 
 def log_in():
