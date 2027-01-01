@@ -3755,7 +3755,7 @@ dependencies = [
 
 [[package]]
 name = "lasysmm"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "ashpd 0.13.13",
@@ -3778,7 +3778,7 @@ dependencies = [
 
 [[package]]
 name = "lasysmm-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -3809,7 +3809,7 @@ dependencies = [
 
 [[package]]
 name = "lasysmm-server"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",

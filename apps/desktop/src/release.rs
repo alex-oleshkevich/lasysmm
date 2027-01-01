@@ -128,7 +128,7 @@ pub fn keep_syncing(cx: &mut App) {
         loop {
             let is_soon = cx.update(|cx| {
                 // Общий сервер один на всех: без дела спрашиваем его реже.
-                let is_shared = cloud().is_some() && hub(cx).settings.server == cloud();
+                let is_shared = hub(cx).settings.server.as_deref() == Some(cloud().as_str());
                 let now = Local::now().timestamp();
                 let chats = hub(cx).store.chats().unwrap_or_default();
                 let is_soon = chats
@@ -413,6 +413,10 @@ impl Workspace {
             None => self.client.as_ref().map(|client| client.id),
         };
         let Some(client) = client else { return };
+        if then_retry.is_none() && !hub(cx).settings.publishes {
+            crate::settings::open(Some(Page::Publishing), cx);
+            return;
+        }
         let server = match server(cx) {
             Ok(server) => server,
             Err(_) => {

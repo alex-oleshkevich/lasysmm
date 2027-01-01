@@ -13,7 +13,7 @@ use lasysmm_core::acp::AgentState;
 use lasysmm_core::llm::{self, LlmError, ModelInfo};
 use lasysmm_core::memory::{Field, Hold};
 use lasysmm_core::model::Status;
-use lasysmm_core::release::{NOT_KNOWN, Server, key_name, on_server, waits_on_server};
+use lasysmm_core::release::{Server, on_server, waits_on_server};
 use lasysmm_core::settings::{
     AcpKind, ImageKind, Model, Search, Service, Settings, Theme, cloud, openrouter, service_url,
 };
@@ -33,10 +33,6 @@ pub use welcome::Welcomed;
 
 const NO_KEY: &str = "Ключа нет в хранилище паролей";
 const BAD_KEY: &str = "В ключе лишние знаки. Скопируйте его ещё раз";
-const NO_SERVER_KEY: &str = "Впишите ключ сервера";
-/// Так отвечает `apps/server`.
-const WRONG_SERVER_KEY: &str = "Ключ сервера не подошёл";
-
 struct Opened(WindowHandle<Root>);
 
 struct Shown(WeakEntity<SettingsView>);
@@ -225,38 +221,12 @@ enum Way {
     Hand,
     /// Общий сервер: ни адреса, ни ключа человек не вводит.
     Cloud,
-    Own,
 }
 
 impl Way {
     fn of(settings: &Settings) -> Self {
-        match settings.publishes {
-            false => Self::Hand,
-            true if settings.server.is_some() && settings.server == cloud() => Self::Cloud,
-            true => Self::Own,
-        }
+        if settings.publishes { Self::Cloud } else { Self::Hand }
     }
-}
-
-/// Живой прежний сервер выпустит свои посты сам, на новом они вышли бы второй раз.
-async fn leave_old(old: Option<String>, waiting: usize) -> anyhow::Result<()> {
-    if old.is_some() && old == cloud() {
-        // Общий сервер молчит недолго и потом всё выпустит. Посты пропали, только если он стёр ключ.
-        let answer = match Server::of(old.as_deref()) {
-            Ok(server) => server.accounts().await.map(|_| ()),
-            Err(error) => Err(error),
-        };
-        return match answer {
-            Err(error) if error.to_string() == NOT_KNOWN => Ok(()),
-            _ => Err(anyhow::anyhow!(still_waits(waiting))),
-        };
-    }
-    if let Some(old) = old.and_then(|old| Server::of(Some(&old)).ok())
-        && old.accounts().await.is_ok()
-    {
-        anyhow::bail!(still_waits(waiting));
-    }
-    Ok(())
 }
 
 fn still_waits(n: usize) -> String {
@@ -300,13 +270,9 @@ pub struct SettingsView {
     search_key: Entity<InputState>,
     search_saved: bool,
     has_search_form: bool,
-    server: Entity<InputState>,
-    server_key: Entity<InputState>,
     server_state: Option<Result<(), String>>,
     /// Идущая проверка. Убранная ничего не сохранит.
     server_check: Option<Task<()>>,
-    has_server_form: bool,
-    /// Выбран свой сервер. Посты пойдут через него, только когда он ответит.
     wants: Way,
     /// Спросили «Отключить?».
     is_leaving: bool,
@@ -325,18 +291,6 @@ impl SettingsView {
         let settings = hub(cx).settings.clone();
         let shared = hub(cx).store.shared();
         let search_key = cx.new(|cx| InputState::new(window, cx).masked(true));
-        let address = settings.server.clone().filter(|url| Some(url) != cloud().as_ref()).unwrap_or_default();
-        let server = cx
-            .new(|cx| InputState::new(window, cx).placeholder("Адрес своего сервера").default_value(address));
-        let server_key = cx.new(|cx| {
-            let has_key = settings.server.as_ref().is_some_and(|url| has_key(&key_name(url)));
-            let hint = if has_key {
-                "••••••••••••••••"
-            } else {
-                "Ключ сервера"
-            };
-            InputState::new(window, cx).masked(true).placeholder(hint)
-        });
         let memory = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("Например: без смайлов").default_value(shared)
         });
@@ -345,16 +299,6 @@ impl SettingsView {
                 InputEvent::PressEnter { .. } if view.step.is_some() => view.finish(window, cx),
                 InputEvent::PressEnter { .. } | InputEvent::Blur => view.save_search_key(window, cx),
                 _ => {}
-            }),
-            cx.subscribe_in(&server, window, |view, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    view.save_server(window, cx);
-                }
-            }),
-            cx.subscribe_in(&server_key, window, |view, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    view.save_server(window, cx);
-                }
             }),
             cx.subscribe(&memory, |view, memory, event, cx| {
                 // Пока курсор в поле, память из разговоров ждёт: запись из поля затёрла бы её.
@@ -428,11 +372,8 @@ impl SettingsView {
             search_key,
             search_saved: false,
             has_search_form: false,
-            server,
-            server_key,
             server_state: None,
             server_check: None,
-            has_server_form: false,
             wants: Way::of(&settings),
             is_leaving: false,
             has_stayed: false,
@@ -444,10 +385,8 @@ impl SettingsView {
         };
         view.search_saved = settings.search.key_name().is_some_and(has_key);
         view.refresh_search_hint(window, cx);
-        match view.wants {
-            Way::Hand => {}
-            Way::Cloud => view.join_cloud(window, cx),
-            Way::Own => view.save_server(window, cx),
+        if view.wants == Way::Cloud {
+            view.join_cloud(window, cx);
         }
         if settings.services.is_empty() {
             view.page = Page::Connections;
@@ -662,97 +601,6 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Проверяется сразу: пост в расписании без живого сервера не выйдет.
-    fn save_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.server_check.is_some() {
-            return;
-        }
-        let address = self.server.read(cx).value().trim().to_owned();
-        let typed = self.server_key.read(cx).value().trim().to_owned();
-        cx.notify();
-        if address.is_empty() {
-            self.server_state = Some(Err("Впишите адрес сервера".into()));
-            return;
-        }
-        let url = match service_url(&address) {
-            Ok(url) => url,
-            Err(error) => {
-                self.server_state = Some(Err(error.to_string()));
-                return;
-            }
-        };
-        let name = key_name(&url);
-        let key = match keys::clean(&typed) {
-            None if !typed.is_empty() => Err(BAD_KEY),
-            Some(key) => Ok(key),
-            None => keys::read(&name).ok().flatten().ok_or(NO_SERVER_KEY),
-        };
-        let key = match key {
-            Ok(key) => key,
-            Err(error) => {
-                self.server_state = Some(Err(error.into()));
-                return;
-            }
-        };
-        self.server_state = None;
-        let server = Server::new(&url, &key);
-        let waiting = self.waiting(cx);
-        let old = hub(cx).settings.server.clone().filter(|old| *old != url && waiting > 0);
-        let asked = RUNTIME.spawn(async move {
-            leave_old(old, waiting).await?;
-            server.accounts().await
-        });
-        self.server_check = Some(cx.spawn_in(window, async move |view, cx| {
-            let checked = asked.await.unwrap_or_else(|_| Err(anyhow::anyhow!("Проверка прервалась")));
-            let _ = view.update_in(cx, |view, window, cx| {
-                view.server_check = None;
-                cx.notify();
-                // Поля поправили, пока сервер отвечал: ответ уже не про них.
-                if view.server.read(cx).value().trim() != address
-                    || view.server_key.read(cx).value().trim() != typed
-                {
-                    return;
-                }
-                let is_moved = hub(cx).settings.server.as_ref().is_some_and(|old| *old != url);
-                let now = view.waiting(cx);
-                let saved = checked.and_then(|_| {
-                    // Пока новый отвечал, на прежний ушёл ещё один пост.
-                    anyhow::ensure!(!is_moved || now <= waiting, still_waits(now));
-                    if typed.is_empty() { Ok(()) } else { keys::save(&name, &key) }
-                });
-                if saved.is_ok() {
-                    view.server_key.update(cx, |input, cx| {
-                        input.set_value("", window, cx);
-                        input.set_placeholder("••••••••••••••••", window, cx);
-                    });
-                    view.server.update(cx, |input, cx| input.set_value(url.clone(), window, cx));
-                    view.has_server_form = false;
-                    edit_settings(cx, |settings| {
-                        settings.server = Some(url);
-                        settings.publishes = true;
-                    });
-                }
-                view.server_state = Some(saved.map_err(|error| error.to_string()));
-            });
-        }));
-    }
-
-    fn remove_server(&mut self, cx: &mut Context<Self>) {
-        let waiting = self.waiting(cx);
-        if waiting > 0 {
-            self.server_state = Some(Err(still_waits(waiting)));
-        } else {
-            self.server_state = None;
-            self.has_server_form = false;
-            self.wants = Way::Hand;
-            edit_settings(cx, |settings| {
-                settings.server = None;
-                settings.publishes = false;
-            });
-        }
-        cx.notify();
-    }
-
     fn set_publishing(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
         if self.wants == way {
             return;
@@ -762,28 +610,31 @@ impl SettingsView {
         if way == Way::Hand {
             edit_settings(cx, |settings| settings.publishes = false);
         }
-        self.reset_server_form(window, cx);
-        match way {
-            Way::Hand => {}
-            Way::Cloud => self.join_cloud(window, cx),
-            Way::Own if self.server.read(cx).value().is_empty() => {}
-            Way::Own => self.save_server(window, cx),
+        self.server_check = None;
+        self.server_state = None;
+        self.has_stayed = false;
+        if way == Way::Cloud {
+            self.join_cloud(window, cx);
         }
+        cx.notify();
     }
 
     fn join_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(url) = cloud().filter(|_| self.server_check.is_none()) else { return };
+        if self.server_check.is_some() {
+            return;
+        }
+        let url = cloud();
         self.server_state = None;
         self.has_stayed = false;
         cx.notify();
         let waiting = self.waiting(cx);
-        let old = hub(cx).settings.server.clone();
-        let is_moved = old.as_ref().is_some_and(|old| *old != url);
+        let is_moved = hub(cx).settings.server.as_ref().is_some_and(|old| *old != url);
+        if is_moved && waiting > 0 {
+            self.server_state = Some(Err(still_waits(waiting)));
+            return;
+        }
         let address = url.clone();
-        let asked = RUNTIME.spawn(async move {
-            leave_old(old.filter(|_| is_moved && waiting > 0), waiting).await?;
-            Server::join(&address, if is_moved { 0 } else { waiting }).await
-        });
+        let asked = RUNTIME.spawn(async move { Server::join(&address, waiting).await });
         self.server_check = Some(cx.spawn_in(window, async move |view, cx| {
             let joined = asked.await.unwrap_or_else(|_| Err(anyhow::anyhow!("Проверка прервалась")));
             let _ = view.update(cx, |view, cx| {
@@ -795,6 +646,14 @@ impl SettingsView {
                     Ok(())
                 });
                 if joined.is_ok() {
+                    if is_moved {
+                        let store = hub(cx).store.clone();
+                        for client in store.clients().unwrap_or_default() {
+                            if client.account.is_some() {
+                                let _ = store.edit_client(client.id, |client| client.account = None);
+                            }
+                        }
+                    }
                     edit_settings(cx, |settings| {
                         settings.server = Some(url);
                         settings.publishes = true;
@@ -850,31 +709,6 @@ impl SettingsView {
                 cx.notify();
             });
         }));
-        cx.notify();
-    }
-
-    /// Недописанный адрес уходит, снова виден тот сервер, что работает.
-    fn forget_server_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.reset_server_form(window, cx);
-        self.save_server(window, cx);
-    }
-
-    fn reset_server_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.server_check = None;
-        self.server_state = None;
-        self.has_stayed = false;
-        self.has_server_form = false;
-        let address = hub(cx).settings.server.clone().filter(|url| Some(url) != cloud().as_ref());
-        let address = address.unwrap_or_default();
-        self.server.update(cx, |input, cx| input.set_value(address, window, cx));
-        self.server_key.update(cx, |input, cx| input.set_value("", window, cx));
-        cx.notify();
-    }
-
-    fn change_server(&mut self, cx: &mut Context<Self>) {
-        self.server_check = None;
-        self.server_state = None;
-        self.has_server_form = true;
         cx.notify();
     }
 
@@ -1598,10 +1432,11 @@ impl SettingsView {
         };
         let page =
             div().flex().flex_col().gap(px(10.0)).child(part("Как выходят посты", cx).pt_0().pb_0()).child(
-                ui::segments(cx)
-                    .child(choice(Way::Hand, "Вручную", cx))
-                    .children(cloud().map(|_| choice(Way::Cloud, "Через lasysmm", cx)))
-                    .child(choice(Way::Own, "Через свой сервер", cx)),
+                ui::segments(cx).child(choice(Way::Hand, "Вручную", cx)).child(choice(
+                    Way::Cloud,
+                    "Через облако",
+                    cx,
+                )),
             );
         let left = if hub(cx).settings.publishes { 0 } else { self.waiting(cx) };
         let left = (left > 0).then(|| {
@@ -1610,24 +1445,8 @@ impl SettingsView {
         if self.wants == Way::Cloud {
             return page.child(self.cloud_card(cx)).children(left);
         }
-        if self.wants == Way::Hand {
-            return page
-                .child(hint("В назначенное время придёт напоминание. Файл и подпись будут готовы.", cx))
-                .children(left);
-        }
-        if Way::of(&hub(cx).settings) == Way::Own && !self.has_server_form {
-            let is_broken = matches!(self.server_state, Some(Err(_)));
-            return page.child(self.server_card(cx)).when(!is_broken, |page| {
-                page.child(hint("Посты выйдут сами, даже если компьютер выключен.", cx))
-            });
-        }
-        page.child(self.server_form(cx)).when(!hub(cx).settings.publishes, |page| {
-            page.child(hint(
-                "Пока сервер не подключён, посты остаются за вами: в срок придёт напоминание.",
-                cx,
-            ))
+        page.child(hint("В назначенное время придёт напоминание. Файл и подпись будут готовы.", cx))
             .children(left)
-        })
     }
 
     fn cloud_card(&self, cx: &mut Context<Self>) -> Div {
@@ -1697,91 +1516,6 @@ impl SettingsView {
             .when(is_on && !is_broken, |page| {
                 page.child(hint("Посты выйдут сами, даже если компьютер выключен.", cx))
             })
-    }
-
-    fn server_card(&self, cx: &mut Context<Self>) -> Div {
-        let c = colors(cx);
-        let address = hub(cx).settings.server.clone().unwrap_or_default();
-        let trouble = self.server_state.as_ref().and_then(|state| state.as_ref().err()).cloned();
-        let line = row()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(ui::text(address.split("://").last().unwrap_or_default().to_owned())),
-            )
-            .children(self.server_check.is_some().then(|| ui::spinner(16.0, cx)))
-            .children(matches!(self.server_state, Some(Ok(()))).then(|| ui::icon("check", 18.0, c.ok)))
-            .child(
-                ui::quiet("server-change", "Изменить", cx)
-                    .on_click(cx.listener(|view, _, _, cx| view.change_server(cx))),
-            );
-        card(cx).child(line).children(trouble.map(|error| {
-            let needs_key = [NO_SERVER_KEY, WRONG_SERVER_KEY].contains(&error.as_str());
-            row()
-                .border_t_1()
-                .border_color(c.line)
-                .child(div().flex_1().min_w_0().py(px(8.0)).text_color(c.bad).child(ui::text(error)))
-                .child(
-                    ui::outlined("server-again", if needs_key { "Сменить ключ" } else { "Повторить" }, cx)
-                        .h(px(30.0))
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if needs_key {
-                                view.change_server(cx);
-                                view.server_key.update(cx, |input, cx| input.focus(window, cx));
-                            } else {
-                                view.save_server(window, cx);
-                            }
-                        })),
-                )
-        }))
-    }
-
-    fn server_form(&self, cx: &mut Context<Self>) -> Div {
-        let c = colors(cx);
-        let trouble = self.server_state.as_ref().and_then(|state| state.as_ref().err()).cloned();
-        // Адрес стёрли: свой сервер можно убрать.
-        let is_removal = self.server_check.is_none()
-            && hub(cx).settings.server.as_ref().is_some_and(|url| Some(url) != cloud().as_ref())
-            && self.server.read(cx).value().trim().is_empty();
-        let label = match self.server_check.is_some() {
-            true => "Проверяю…",
-            false if is_removal => "Убрать сервер",
-            false => "Подключить",
-        };
-        let field = |label: &'static str, input: Input| line(label).child(boxed(input, cx).flex_1());
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(field("Адрес", Input::new(&self.server).aria_label("Сервер публикации").appearance(false)))
-            .child(field("Ключ", Input::new(&self.server_key).aria_label("Ключ сервера").appearance(false)))
-            .child(
-                div()
-                    .pl(px(LABEL))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(ui::primary("server-connect", label, cx).on_click(cx.listener(
-                        move |view, _, window, cx| {
-                            if is_removal {
-                                view.remove_server(cx);
-                            } else {
-                                view.save_server(window, cx);
-                            }
-                        },
-                    )))
-                    .when(self.has_server_form, |buttons| {
-                        buttons.child(
-                            ui::quiet("server-no", "Отмена", cx).on_click(
-                                cx.listener(|view, _, window, cx| view.forget_server_form(window, cx)),
-                            ),
-                        )
-                    }),
-            )
-            .children(trouble.map(|error| div().pl(px(LABEL)).text_color(c.bad).child(ui::text(error))))
     }
 
     fn search_part(&self, cx: &mut Context<Self>) -> Div {
@@ -1919,11 +1653,7 @@ impl SettingsView {
         let c = colors(cx);
         let is_troubled = |page: Page| match page {
             Page::Connections => self.known.iter().any(|known| known.models.is_err()),
-            Page::Publishing => {
-                hub(cx).settings.publishes
-                    && matches!(self.server_state, Some(Err(_)))
-                    && !self.has_server_form
-            }
+            Page::Publishing => hub(cx).settings.publishes && matches!(self.server_state, Some(Err(_))),
             _ => false,
         };
         let troubled = PAGES.map(|(page, _)| is_troubled(page));

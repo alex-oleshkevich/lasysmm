@@ -21,8 +21,6 @@ FROM tools
 WORKDIR /src
 COPY . .
 ARG JOBS=4
-# Адрес общего сервера публикации. Пусто: в настройках нет выбора «Через lasysmm».
-ARG LASYSMM_CLOUD_URL
 RUN cargo build --release --locked -j "$JOBS" -p lasysmm \
     && sh dev/appimage.sh target/release/lasysmm /out/lasysmm-x86_64.AppImage
 CMD ["cat", "/out/lasysmm-x86_64.AppImage"]

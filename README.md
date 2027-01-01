@@ -34,47 +34,14 @@ cargo run --release -p lasysmm
 - Linux: `docker build -f dev/AppImage.Dockerfile -t lasysmm-appimage . && docker run --rm lasysmm-appimage > lasysmm-x86_64.AppImage`, потом `chmod +x lasysmm-x86_64.AppImage`. ffmpeg уже внутри, от системы нужны `libxcb`, `libxkbcommon`, `libxkbcommon-x11` и `libasound2`. Нет FUSE — запускайте с `--appimage-extract-and-run`.
 - Mac: `dev/ffmpeg-mac.sh target/ffmpeg && FFMPEG_DIR=target/ffmpeg dev/dmg.sh` на самом Mac. Как подписать своим сертификатом, написано в начале `dev/dmg.sh`.
 
-## Сервер публикации
+## Публикация
 
-Не обязателен. Без него приложение в назначенное время напомнит о посте, а выложите его вы. Не будет
-только списка постов и их цифр из Инстаграма. Нужен
-сервер с постоянным адресом https: Инстаграм сам забирает с него файлы.
+В настройках публикации выберите «Через облако» и подключите Instagram из приложения.
+В ручном режиме приложение напомнит о посте в назначенное время.
 
-1. На [developers.facebook.com](https://developers.facebook.com) создайте приложение типа Business
-   с Facebook Login for Business. Адрес возврата: `https://ваш-адрес/callback`. Если вход отвечает
-   «Invalid Scopes», заведите в нём конфигурацию входа (своему серверу нужен именно токен пользователя; права `instagram_basic`,
-   `instagram_content_publish`, `instagram_manage_comments`, `pages_show_list`,
-   `pages_read_engagement`, `business_management`) и впишите её номер в `META_CONFIG_ID`.
-2. Аккаунт в Инстаграме должен быть профессиональным и привязанным к странице Facebook. Пока
-   приложение в режиме разработки, добавьте владельца аккаунта в его тестировщики.
-3. Запустите сервер:
+### Развёртывание облака
 
-```sh
-docker build -f apps/server/Dockerfile -t lasysmm-server .
-docker run -d --restart unless-stopped -p 8080:8080 -v lasysmm:/data \
-  -e PUBLIC_URL=https://ваш-адрес \
-  -e LASYSMM_SERVER_KEY=длинный-случайный-ключ \
-  -e META_APP_ID=… -e META_APP_SECRET=… \
-  lasysmm-server
-```
-
-4. В приложении: Настройки → Публикация → «Через свой сервер», впишите адрес и ключ.
-
-Порт 8080 отдаёт обычный http, https ставит ваш прокси, например Caddy.
-
-На чистой машине с Docker то же самое вместе с https поднимает `apps/server/compose.yml`. Нужны имя,
-которое ведёт на машину, и открытые порты 80 и 443. В `apps/server/server.env` впишите
-`LASYSMM_SERVER_KEY` (не короче 16 знаков), `META_APP_ID`, `META_APP_SECRET` и, если нужен,
-`META_CONFIG_ID`, в `apps/server/.env` — `DOMAIN=ваше.имя`, затем:
-
-```sh
-cd apps/server && docker compose up -d --build
-```
-
-### Общий сервер на Cloudflare
-
-`apps/cloud` — тот же сервер для многих людей сразу: Worker, D1 и R2. Каждое приложение само получает у него личный
-ключ. Чтобы выложить его под своим адресом:
+`apps/cloud` — общий сервер публикации на Worker, D1 и R2. Каждое приложение само получает у него личный ключ.
 
 ```sh
 cd apps/cloud && npm ci
@@ -86,9 +53,8 @@ openssl rand -base64 32 | npx wrangler secret put TOKEN_KEY
 npm run deploy
 ```
 
-В `wrangler.jsonc` впишите ещё `PUBLIC_URL`, `META_APP_ID` и `META_CONFIG_ID`. Приложение узнаёт адрес при сборке:
-`LASYSMM_CLOUD_URL=https://ваш-адрес cargo build --release`. Выпуск на GitHub берёт его из переменной репозитория
-`LASYSMM_CLOUD_URL`.
+В `wrangler.jsonc` впишите ещё `PUBLIC_URL`, `META_APP_ID` и `META_CONFIG_ID`. Выпускные сборки
+используют адрес облака из `crates/core/src/settings.rs`.
 
 ## Чужие тексты
 
