@@ -5,16 +5,15 @@ description: How a lasysmm post gets out and what must never happen on the way -
 
 # Publishing
 
-Three ways out, and a post remembers its own:
+Two ways out, and a post remembers its own:
 
 - **By hand** (the default): `Kit.is_manual`. No server, no account. When the time comes the app shows «Пора выложить» with the file and
   the caption, and the person says when it is out.
-- **Through the user's server**: the app sends the approved kit, `apps/server` publishes it even when the computer is off.
-- **Through lasysmm** (`Server.is_cloud`): the same from the app's side, but `apps/cloud` serves many people. The app gets its own key with
+- **Through the cloud** (`Server.is_cloud`): `apps/cloud` publishes the approved kit even when the computer is off. The app gets its own key with
   `POST /users`; every query there is bound to that user.
 
 The switch in the settings decides for new posts. A post already on the server stays there after the switch is off, so the app keeps
-asking the server about it.
+asking the server about it. After upgrading, old self-hosted connections are retained for queued posts and new posts default to manual.
 
 ## The kit
 

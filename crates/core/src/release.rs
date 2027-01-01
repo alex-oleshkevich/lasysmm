@@ -65,7 +65,7 @@ impl Server {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
-        let is_cloud = cloud().is_some_and(|cloud| cloud == url);
+        let is_cloud = cloud() == url;
         Self { http, url: url.into(), key: key.into(), is_cloud }
     }
 

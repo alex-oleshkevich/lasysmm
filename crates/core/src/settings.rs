@@ -150,8 +150,8 @@ impl Settings {
         let read = std::fs::read(root.join("settings.json")).ok();
         let mut settings: Self =
             read.and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-        // Прежний выпуск включал публикацию и без сервера: посты не вышли бы ни сами, ни с напоминанием.
-        settings.publishes &= settings.server.is_some();
+        // Адрес прежнего сервера ещё нужен для постов, которые уже ждут там.
+        settings.publishes &= settings.server.as_deref() == Some(cloud().as_str());
         settings
     }
 
@@ -165,10 +165,8 @@ pub(crate) fn address(name: &str, real: &str) -> String {
     if cfg!(debug_assertions) { std::env::var(name).unwrap_or_else(|_| real.into()) } else { real.into() }
 }
 
-/// Общий сервер публикации. Пусто — сборка сделана без него, и такого выбора в настройках нет.
-pub fn cloud() -> Option<String> {
-    let url = address("LASYSMM_CLOUD_URL", option_env!("LASYSMM_CLOUD_URL").unwrap_or_default());
-    (!url.is_empty()).then_some(url)
+pub fn cloud() -> String {
+    address("LASYSMM_CLOUD_URL", "https://lasysmm.alex-oleshkevich7377.workers.dev")
 }
 
 pub fn openrouter() -> String {
@@ -250,7 +248,24 @@ fn is_local(host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImageKind, Model, Models, Service, Settings, service_url};
+    use super::{ImageKind, Model, Models, Service, Settings, cloud, service_url};
+
+    #[test]
+    fn прежний_сервер_остаётся_для_ожидающих_постов() {
+        let root = std::env::temp_dir().join(format!("lasysmm-publishing-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut settings =
+            Settings { server: Some("https://old.example".into()), publishes: true, ..Settings::default() };
+        settings.save(&root).unwrap();
+        let legacy = Settings::load(&root);
+        assert_eq!(legacy.server, settings.server);
+        assert!(!legacy.publishes);
+
+        settings.server = Some(cloud());
+        settings.save(&root).unwrap();
+        assert!(Settings::load(&root).publishes);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn an_image_kind_without_its_own_model_uses_the_common_one() {
