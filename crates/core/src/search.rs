@@ -273,7 +273,7 @@ fn is_utm_pair(pair: &str) -> bool {
 
 /// Все не-`utm_*` параметры должны совпадать; `utm_*` из `known` можно опускать, но новые или изменённые в `asked` запрещены.
 fn query_matches(known: Option<&str>, asked: Option<&str>) -> bool {
-    let split = |q: Option<&str>| -> (Vec<&str>, Vec<&str>) {
+    fn split(q: Option<&str>) -> (Vec<&str>, Vec<&str>) {
         let mut plain = Vec::new();
         let mut utm = Vec::new();
         for pair in q.into_iter().flat_map(|s| s.split('&')).filter(|s| !s.is_empty()) {
@@ -284,7 +284,7 @@ fn query_matches(known: Option<&str>, asked: Option<&str>) -> bool {
             }
         }
         (plain, utm)
-    };
+    }
     let (known_plain, known_utm) = split(known);
     let (asked_plain, asked_utm) = split(asked);
     known_plain == asked_plain && asked_utm.iter().all(|pair| known_utm.contains(pair))
