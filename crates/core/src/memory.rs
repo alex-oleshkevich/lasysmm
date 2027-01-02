@@ -14,7 +14,7 @@ use tokio::time::sleep;
 use crate::RUNTIME;
 use crate::agent::{Agents, is_told_to_forget, plain};
 use crate::llm::{Llm, LlmError, Reply};
-use crate::model::{Chat, Learned, Message};
+use crate::model::{Chat, ChatKind, Learned, Message};
 use crate::settings::{Settings, address};
 use crate::spend::Meter;
 use crate::store::Store;
@@ -398,6 +398,7 @@ const OBSERVE: &str = "\
 - client — всё о клиенте: его дело, товары, стиль, что ему можно и нельзя.
 - everyone — только привычки самого человека в работе, не связанные с этим клиентом. Сомневаешься — в client.
 Разовые просьбы про один пост, вопросы и предположения не записывай. Не повторяй то, что уже в памяти, и то, что из неё убрано.
+Если ниже приведён документ о клиенте целиком — не дублируй в client факты, которые уже записаны в его разделах (Бизнес, Товары, Стиль и др.).
 Каждая запись — одно короткое предложение по-русски, без адресов сайтов. Нечего записать — пустые списки. Это обычный ответ.";
 
 const COMPRESS: &str = "\
@@ -565,8 +566,20 @@ impl Agents {
                 state.gone.into_iter().rev().take(50)
             })
             .collect();
+        let about_block = if chat.kind == ChatKind::About {
+            let about: String = store.about(client.id).chars().take(MAX_INPUT).collect();
+            if about.trim().is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "# Документ о клиенте (не дублируй в client то, что уже записано в его разделах)\n{about}\n\n"
+                )
+            }
+        } else {
+            String::new()
+        };
         let input = format!(
-            "# Клиент: {}\n\n# Уже в памяти клиента\n{memory}\n\n# Уже в общей памяти\n{shared}\n\n# Убрано из памяти\n{}\n\n# Слова человека\n{}",
+            "# Клиент: {}\n\n{about_block}# Уже в памяти клиента\n{memory}\n\n# Уже в общей памяти\n{shared}\n\n# Убрано из памяти\n{}\n\n# Слова человека\n{}",
             client.name,
             removed.join("\n"),
             said.join("\n\n")

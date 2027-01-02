@@ -72,7 +72,7 @@ impl Planner {
                 said.drain(..extra);
                 return Ok(Reply { text: reply.text, undo });
             }
-            messages.push(assistant(&reply.text, &reply.calls));
+            messages.push(assistant(&reply.text, &reply));
             for call in &reply.calls {
                 let content = match self.call(settings, client, call).await {
                     Ok(done) => {

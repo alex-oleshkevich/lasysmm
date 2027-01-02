@@ -41,6 +41,10 @@ pub fn is_empty(body: &str) -> bool {
     body.is_empty() || body == NOT_YET || body == "Не нашёл" || body == "Пришлите удачные подписи, добавлю"
 }
 
+pub fn is_known(text: &str) -> bool {
+    text.lines().filter_map(heading).any(|name| section(text, name).is_some_and(|body| !is_empty(&body)))
+}
+
 pub fn set_section(text: &str, name: &str, body: &str) -> String {
     // Заголовок второго уровня внутри текста расколол бы раздел надвое.
     let body: Vec<String> = body
