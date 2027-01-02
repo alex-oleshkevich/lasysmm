@@ -55,6 +55,7 @@ pub fn is_ready(settings: &Settings) -> bool {
     key(settings.search).is_some() || settings.has_usual_search()
 }
 
+#[cfg(test)]
 fn retold(query: &str, text: &str, cited: Vec<String>) -> Found {
     retold_with(query, text, cited, &[])
 }
