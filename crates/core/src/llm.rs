@@ -50,6 +50,8 @@ pub enum LlmError {
     Unreadable,
     #[error("В записи не разобрать слов. Скажите ещё раз")]
     Unheard,
+    #[error("Ответ модели не поместился по длине")]
+    Truncated,
     #[error("{0}")]
     Keychain(String),
     #[error(transparent)]
@@ -112,6 +114,8 @@ pub struct Llm {
 #[derive(Clone, Debug, Default)]
 pub struct Reply {
     pub text: String,
+    pub reasoning: String,
+    pub reasoning_details: Vec<Value>,
     pub calls: Vec<Call>,
 }
 
@@ -625,7 +629,10 @@ fn dollars(price: f64) -> String {
 #[derive(Default)]
 struct Streamed {
     text: String,
+    reasoning: String,
+    reasoning_details: Vec<Value>,
     calls: BTreeMap<u64, Call>,
+    last_call: Option<u64>,
 }
 
 impl Streamed {
@@ -634,8 +641,16 @@ impl Streamed {
             self.text.push_str(text);
             on_text(text);
         }
-        for piece in delta["tool_calls"].as_array().into_iter().flatten() {
-            let call = self.calls.entry(piece["index"].as_u64().unwrap_or(0)).or_default();
+        if let Some(reasoning) = delta["reasoning"].as_str().filter(|text| !text.is_empty()) {
+            self.reasoning.push_str(reasoning);
+        }
+        for item in delta["reasoning_details"].as_array().into_iter().flatten() {
+            merge_reasoning_detail(&mut self.reasoning_details, item);
+        }
+        for (pos, piece) in delta["tool_calls"].as_array().into_iter().flatten().enumerate() {
+            let key = self.call_key(pos, piece);
+            self.last_call = Some(key);
+            let call = self.calls.entry(key).or_default();
             if let Some(id) = piece["id"].as_str().filter(|id| !id.is_empty()) {
                 call.id = id.into();
             }
@@ -648,10 +663,79 @@ impl Streamed {
         }
     }
 
+    fn call_key(&self, pos: usize, piece: &Value) -> u64 {
+        if let Some(index) = piece["index"].as_u64() {
+            return index;
+        }
+        if let Some(id) = piece["id"].as_str().filter(|id| !id.is_empty())
+            && let Some((&key, _)) = self.calls.iter().find(|(_, call)| call.id == id)
+        {
+            return key;
+        }
+        let next = self.calls.keys().next_back().map_or(0, |key| key + 1);
+        let no_id = piece["id"].as_str().is_none_or(str::is_empty);
+        let no_name = piece["function"]["name"].as_str().is_none_or(str::is_empty);
+        if pos == 0
+            && no_id
+            && let Some(last) = self.last_call
+            && (no_name || self.calls.get(&last).is_some_and(|call| call.name.is_empty()))
+        {
+            return last;
+        }
+        next
+    }
+
     fn reply(self) -> Reply {
-        Reply {
-            text: self.text,
-            calls: self.calls.into_values().filter(|call| !call.name.is_empty()).collect(),
+        let mut calls: Vec<Call> = self.calls.into_values().filter(|call| !call.name.is_empty()).collect();
+        let mut used: std::collections::HashSet<String> =
+            calls.iter().filter(|call| !call.id.is_empty()).map(|call| call.id.clone()).collect();
+        let mut next = 1_usize;
+        for call in &mut calls {
+            if call.id.is_empty() {
+                loop {
+                    let candidate = format!("call_{next}");
+                    next += 1;
+                    if used.insert(candidate.clone()) {
+                        call.id = candidate;
+                        break;
+                    }
+                }
+            }
+        }
+        Reply { text: self.text, reasoning: self.reasoning, reasoning_details: self.reasoning_details, calls }
+    }
+}
+
+fn merge_reasoning_detail(details: &mut Vec<Value>, incoming: &Value) {
+    let Some(inc) = incoming.as_object() else {
+        details.push(incoming.clone());
+        return;
+    };
+    let same = |item: &Value| -> bool {
+        let Some(old) = item.as_object() else { return false };
+        let Some(idx) = inc.get("index").and_then(Value::as_u64) else { return false };
+        if old.get("index").and_then(Value::as_u64) != Some(idx) {
+            return false;
+        }
+        let same_str =
+            |key: &str| match (old.get(key).and_then(Value::as_str), inc.get(key).and_then(Value::as_str)) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+        same_str("type") && same_str("id")
+    };
+    let Some(existing) = details.iter_mut().find(|item| same(item)).and_then(Value::as_object_mut) else {
+        details.push(incoming.clone());
+        return;
+    };
+    for (key, value) in inc {
+        if matches!(key.as_str(), "text" | "summary" | "thinking" | "data")
+            && let Some(more) = value.as_str()
+            && let Some(Value::String(prev)) = existing.get_mut(key)
+        {
+            prev.push_str(more);
+        } else if !value.is_null() || !existing.contains_key(key) {
+            existing.insert(key.clone(), value.clone());
         }
     }
 }
@@ -670,6 +754,7 @@ async fn read_stream(
     let mut waiting = Vec::new();
     let mut size = 0;
     let mut finished = false;
+    let mut truncated = false;
     while let Some(piece) = timeout(IDLE_LIMIT, response.chunk()).await.map_err(|_| LlmError::Timeout)?? {
         size += piece.len();
         if size > max_bytes {
@@ -682,8 +767,11 @@ async fn read_stream(
             searched = 0;
             let Some(data) = line.trim_ascii().strip_prefix(b"data:") else { continue };
             let data = data.trim_ascii();
+            if data.is_empty() {
+                continue;
+            }
             if data == b"[DONE]" {
-                return Ok(());
+                return if truncated { Err(LlmError::Truncated) } else { Ok(()) };
             }
             let chunk: Value = serde_json::from_slice(data).map_err(|_| LlmError::Unreadable)?;
             // Цену присылают последним куском, бывает и вместе с ошибкой.
@@ -693,11 +781,13 @@ async fn read_stream(
             }
             let choice = &chunk["choices"][0];
             on_delta(&choice["delta"]);
-            finished |= choice["finish_reason"].is_string();
+            let reason = choice["finish_reason"].as_str();
+            finished |= reason.is_some();
+            truncated |= reason == Some("length");
         }
     }
     // Часть совместимых сервисов закрывает поток без [DONE].
-    if finished { Ok(()) } else { Err(LlmError::Network) }
+    if finished { if truncated { Err(LlmError::Truncated) } else { Ok(()) } } else { Err(LlmError::Network) }
 }
 
 fn retry_after(response: &Response) -> u64 {
@@ -857,5 +947,100 @@ mod tests {
         let (made, _) =
             video(&[(202, r#"{"id":"job"}"#), (200, r#"{"status":"failed","error":"no faces"}"#)]).await;
         assert!(matches!(made, Err(LlmError::Refused(reason)) if reason == "no faces"));
+    }
+
+    #[test]
+    fn streamed_keeps_reasoning_details_and_assigns_missing_tool_ids() {
+        let mut streamed = Streamed::default();
+        let mut out = String::new();
+        streamed.take(
+            &json!({
+                "reasoning": "Шаг 1. ",
+                "reasoning_details": [
+                    { "index": 0, "type": "reasoning.text", "text": "Думаю " },
+                    { "index": 1, "type": "reasoning.encrypted", "format": "google-gemini-v1", "data": "sig_xyz" }
+                ],
+                "tool_calls": [
+                    { "function": { "name": "search", "arguments": "{\"query\":" } }
+                ]
+            }),
+            &mut |text| out.push_str(text),
+        );
+        streamed.take(
+            &json!({
+                "reasoning": "Шаг 2.",
+                "reasoning_details": [
+                    { "index": 0, "type": "reasoning.text", "text": "дальше", "signature": "anth_sig" }
+                ],
+                "tool_calls": [
+                    { "function": { "arguments": "\"шарфы\"}" } }
+                ]
+            }),
+            &mut |text| out.push_str(text),
+        );
+        streamed.take(
+            &json!({
+                "content": "Ищу.",
+                "tool_calls": [
+                    { "id": "", "function": { "name": "read_page", "arguments": "{\"url\":\"https://a.example\"}" } }
+                ]
+            }),
+            &mut |text| out.push_str(text),
+        );
+        let reply = streamed.reply();
+        assert_eq!(out, "Ищу.");
+        assert_eq!(reply.text, "Ищу.");
+        assert_eq!(reply.reasoning, "Шаг 1. Шаг 2.");
+        assert_eq!(reply.reasoning_details.len(), 2);
+        assert_eq!(reply.reasoning_details[0]["text"], "Думаю дальше");
+        assert_eq!(reply.reasoning_details[0]["signature"], "anth_sig");
+        assert_eq!(reply.reasoning_details[1]["data"], "sig_xyz");
+        assert_eq!(reply.calls.len(), 2);
+        assert_eq!(reply.calls[0].id, "call_1");
+        assert_eq!(reply.calls[0].name, "search");
+        assert_eq!(reply.calls[0].arguments, "{\"query\":\"шарфы\"}");
+        assert_eq!(reply.calls[1].id, "call_2");
+        assert_eq!(reply.calls[1].name, "read_page");
+    }
+
+    #[tokio::test]
+    async fn sse_skips_empty_data_and_rejects_length_truncation() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let llm = Llm {
+            http: http(),
+            base,
+            key: "key".into(),
+            model: "model".into(),
+            name: "model".into(),
+            meter: None,
+            consent: None,
+        };
+        let sse = |body: String| async move {
+            let (mut peer, _) = server.accept().await.unwrap();
+            let mut req = [0; 2048];
+            let _ = peer.read(&mut req).await.unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: text/event-stream\r\ncontent-length: {}",
+                body.len()
+            );
+            peer.write_all(format!("{head}\r\n\r\n{body}").as_bytes()).await.unwrap();
+        };
+
+        let ok_body = format!(
+            "data:\n\ndata:   \n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({ "choices": [{ "delta": { "content": "Готово" } }] }),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
+        );
+        let (res, _) = tokio::join!(llm.chat(&[], &[], |_| {}), sse(ok_body));
+        assert_eq!(res.unwrap().text, "Готово");
+
+        let trunc_body = format!(
+            "data:\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({ "choices": [{ "delta": { "content": "Начало" } }] }),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "length" }] }),
+        );
+        let (res, _) = tokio::join!(llm.chat(&[], &[], |_| {}), sse(trunc_body));
+        assert!(matches!(res, Err(LlmError::Truncated)));
     }
 }

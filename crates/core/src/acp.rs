@@ -5,6 +5,7 @@ use std::net::{Shutdown, TcpStream};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -399,6 +400,7 @@ async fn session(
                 let initialized =
                     connection.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
                 let takes_images = initialized.agent_capabilities.prompt_capabilities.image;
+                server.takes_images.store(takes_images, Ordering::Relaxed);
                 let _ = started.send(Event::Started);
                 let mut account = None;
                 if prompt.is_none() {
@@ -542,13 +544,19 @@ fn is_printable(c: char) -> bool {
         && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
+const NO_IMAGE: &str = "[картинка не передана: выбранная модель не принимает изображения]";
+
 /// Часть сообщения в виде OpenAI, как её собирает приложение.
 fn block(part: &Value, takes_images: bool) -> Option<ContentBlock> {
     if let Some(text) = part["text"].as_str() {
         return Some(ContentBlock::Text(TextContent::new(text)));
     }
     let (mime, data) = data_url(part["image_url"]["url"].as_str()?)?;
-    takes_images.then(|| ContentBlock::Image(ImageContent::new(data, mime)))
+    if takes_images {
+        Some(ContentBlock::Image(ImageContent::new(data, mime)))
+    } else {
+        Some(ContentBlock::Text(TextContent::new(NO_IMAGE)))
+    }
 }
 
 fn data_url(url: &str) -> Option<(&str, &str)> {
@@ -823,6 +831,7 @@ fn ask_shell() -> Option<String> {
 struct Tools {
     tools: Arc<[Tool]>,
     events: events::UnboundedSender<Event>,
+    takes_images: Arc<AtomicBool>,
 }
 
 impl ServerHandler for Tools {
@@ -852,12 +861,18 @@ impl ServerHandler for Tools {
         let closed = || ErrorData::internal_error("the turn is over", None);
         self.events.send(Event::Call(call, reply)).map_err(|_| closed())?;
         let (is_done, parts) = answer.await.map_err(|_| closed())?;
+        let takes_images = self.takes_images.load(Ordering::Relaxed);
         let content = parts
             .iter()
             .filter_map(|part| match part["text"].as_str() {
                 Some(text) => Some(ToolContent::text(text)),
-                None => data_url(part["image_url"]["url"].as_str()?)
-                    .map(|(mime, data)| ToolContent::image(data.to_owned(), mime.to_owned())),
+                None => data_url(part["image_url"]["url"].as_str()?).map(|(mime, data)| {
+                    if takes_images {
+                        ToolContent::image(data.to_owned(), mime.to_owned())
+                    } else {
+                        ToolContent::text(NO_IMAGE)
+                    }
+                }),
             })
             .collect();
         let result = if is_done { CallToolResult::success(content) } else { CallToolResult::error(content) };
@@ -878,6 +893,7 @@ fn tool(described: &Value) -> Option<Tool> {
 struct ToolServer {
     address: String,
     token: String,
+    takes_images: Arc<AtomicBool>,
     listening: JoinHandle<()>,
 }
 
@@ -889,7 +905,12 @@ impl ToolServer {
         getrandom::fill(&mut secret).map_err(io::Error::other)?;
         let token = STANDARD.encode(secret);
         let expected = format!("{token}\n");
-        let tools = Tools { tools: tools.iter().filter_map(tool).collect(), events };
+        let takes_images = Arc::new(AtomicBool::new(true));
+        let tools = Tools {
+            tools: tools.iter().filter_map(tool).collect(),
+            events,
+            takes_images: takes_images.clone(),
+        };
         let listening = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let (expected, tools) = (expected.clone(), tools.clone());
@@ -906,7 +927,7 @@ impl ToolServer {
                 });
             }
         });
-        Ok(Self { address, token, listening })
+        Ok(Self { address, token, takes_images, listening })
     }
 }
 

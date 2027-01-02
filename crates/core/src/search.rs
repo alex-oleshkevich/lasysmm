@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::error::Error as StdError;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -55,9 +56,13 @@ pub fn is_ready(settings: &Settings) -> bool {
 }
 
 fn retold(query: &str, text: &str, cited: Vec<String>) -> Found {
+    retold_with(query, text, cited, &[])
+}
+
+fn retold_with(query: &str, text: &str, cited: Vec<String>, allowed: &[String]) -> Found {
     let mut links: Vec<String> = Vec::new();
     for link in cited {
-        if addresses(&link).eq([link.as_str()]) && !is_echo(query, &link) && !links.contains(&link) {
+        if addresses(&link).eq([link.as_str()]) && !is_echo(query, &link, allowed) && !links.contains(&link) {
             links.push(link);
         }
         if links.len() == MAX_LINKS {
@@ -73,11 +78,14 @@ fn retold(query: &str, text: &str, cited: Vec<String>) -> Found {
 }
 
 /// Сайт из запроса узнаём, даже если точки и косые в нём заменили.
-fn is_echo(query: &str, address: &str) -> bool {
+fn is_echo(query: &str, address: &str, allowed: &[String]) -> bool {
     let plain = |text: &str| -> String {
         text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
     };
     let Some((host, ..)) = target(address) else { return false };
+    if host == "instagram.com" || allowed.iter().any(|known| known == &host) {
+        return false;
+    }
     let written = address.split_once("://").map_or(address, |(_, rest)| rest);
     let written = written.split(['/', '?', '#']).next().unwrap_or_default().trim_start_matches("www.");
     let query_plain = plain(query);
@@ -86,12 +94,16 @@ fn is_echo(query: &str, address: &str) -> bool {
 }
 
 pub async fn find(settings: &Settings, query: &str, meter: &Meter) -> Result<Found> {
+    find_for(settings, query, meter, &[]).await
+}
+
+pub async fn find_for(settings: &Settings, query: &str, meter: &Meter, allowed: &[String]) -> Result<Found> {
     let Some(key) = key(settings.search) else {
         if !settings.has_usual_search() {
             bail!("поиск не подключён");
         }
         let (text, cited) = Llm::of(settings.agent.as_ref(), meter)?.search(query).await?;
-        return Ok(retold(query, &text, cited));
+        return Ok(retold_with(query, &text, cited, allowed));
     };
     let hits = ask(settings.search, &key, query, false, meter).await?;
     if hits.is_empty() {
@@ -245,19 +257,80 @@ fn parse(address: &str) -> Option<Url> {
     Url::parse(&if address.contains("://") { address.into() } else { format!("https://{address}") }).ok()
 }
 
-/// Адрес таким, каким его откроет `fetch`: сайт, порт, путь и запрос.
+/// Адрес таким, каким его откроет `fetch`: сайт, порт, путь и запрос (без `utm_*`).
 fn target(address: &str) -> Option<(String, Option<u16>, String, Option<String>)> {
     let url = parse(address)?;
     let host = url.host_str()?.trim_start_matches("www.").to_owned();
     let is_plain = matches!(url.scheme(), "http" | "https") && url.username().is_empty();
-    (is_plain && url.password().is_none() && host.contains('.')).then(|| {
-        (host, url.port(), url.path().trim_end_matches('/').to_owned(), url.query().map(str::to_owned))
-    })
+    (is_plain && url.password().is_none() && host.contains('.'))
+        .then(|| (host, url.port(), url.path().trim_end_matches('/').to_owned(), clean_query(url.query())))
+}
+
+fn clean_query(query: Option<&str>) -> Option<String> {
+    let query = query?;
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split('=').next().unwrap_or("");
+            !key.to_ascii_lowercase().starts_with("utm_")
+        })
+        .collect();
+    (!kept.is_empty()).then(|| kept.join("&"))
+}
+
+fn trim_url_token(mut s: &str) -> &str {
+    // Отбрасываем текст и открывающую скобку перед схемой (`[текст](https://...`), не ломая `(...)` в пути.
+    if let Some(scheme) = s.find("://")
+        && let Some(open) = s[..scheme].rfind('(')
+    {
+        s = &s[open + 1..];
+    }
+    let punct = ['.', ',', ';', ':', '!', '?', '«', '»', '*', '`'];
+    s = s.trim_start_matches(punct);
+    loop {
+        let trimmed = s.trim_end_matches(punct);
+        if trimmed.len() != s.len() {
+            s = trimmed;
+            continue;
+        }
+        if s.ends_with(')')
+            && s.bytes().filter(|&b| b == b')').count() > s.bytes().filter(|&b| b == b'(').count()
+        {
+            s = &s[..s.len() - 1];
+            continue;
+        }
+        break;
+    }
+    s
+}
+
+enum WordSplit<'a> {
+    One(std::iter::Once<&'a str>),
+    Many(std::str::Split<'a, [char; 2]>),
+}
+
+impl<'a> Iterator for WordSplit<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::One(iter) => iter.next(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
 }
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| c.is_whitespace() || "<>\"'()[]".contains(c))
-        .map(|word| word.trim_matches(['.', ',', ';', ':', '!', '?', '«', '»', '*', '`']))
+    let punct = ['.', ',', ';', ':', '!', '?', '«', '»', '*', '`'];
+    text.split(|c: char| c.is_whitespace() || "<>\"'[]".contains(c))
+        .flat_map(move |token| {
+            if token.contains("://") {
+                WordSplit::One(std::iter::once(trim_url_token(token)))
+            } else {
+                WordSplit::Many(token.split(['(', ')']))
+            }
+        })
+        .map(move |word| word.trim_matches(punct))
 }
 
 fn targets(text: &str) -> impl Iterator<Item = (String, Option<u16>, String, Option<String>)> {
@@ -280,6 +353,42 @@ fn named(text: &str) -> impl Iterator<Item = (String, Option<u16>, String, Optio
 
 pub fn addresses(text: &str) -> impl Iterator<Item = &str> {
     words(text).filter(|word| word.contains("://") && target(word).is_some())
+}
+
+pub fn hosts(text: &str) -> impl Iterator<Item = String> + '_ {
+    addresses(text).filter_map(target).map(|site| site.0)
+}
+
+pub fn named_hosts(text: &str) -> impl Iterator<Item = String> + '_ {
+    named(text).map(|site| site.0)
+}
+
+/// Сайты из пользовательского файла: отсекает обычные расширения имён файлов вроде `price.pdf`.
+pub fn file_sites(text: &str) -> Vec<(String, String)> {
+    const EXTENSIONS: [&str; 22] = [
+        "pdf", "docx", "doc", "txt", "md", "csv", "json", "html", "htm", "xml", "jpg", "jpeg", "png", "webp",
+        "gif", "svg", "mp4", "mov", "mp3", "wav", "zip", "xlsx",
+    ];
+    words(text)
+        .filter_map(|word| {
+            let site = target(word)?;
+            let written = word.split(['/', ':', '?', '#']).next()?;
+            let is_site = word.contains("://")
+                || match site.0.parse::<Ipv4Addr>() {
+                    Ok(_) => written == site.0,
+                    Err(_) => {
+                        let tld = written.rsplit('.').next()?;
+                        tld.chars().count() > 1
+                            && (word.contains('/')
+                                || !EXTENSIONS.contains(&tld.to_ascii_lowercase().as_str()))
+                    }
+                };
+            is_site.then(|| {
+                let url = if word.contains("://") { word.to_owned() } else { format!("https://{}/", site.0) };
+                (site.0, url)
+            })
+        })
+        .collect()
 }
 
 /// Встречался ли в прочитанном именно этот адрес, без добавок. Сайт без «https://» назвать может только человек.
@@ -306,12 +415,31 @@ pub fn names_address(said: &str, address: &str) -> bool {
 pub fn is_profile(address: &str) -> bool {
     target(address).is_some_and(|(host, port, path, query)| {
         let name = path.strip_prefix('/').unwrap_or_default();
-        host == "instagram.com"
-            && port.is_none()
-            && query.is_none()
-            && (1..=30).contains(&name.len())
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+        host == "instagram.com" && port.is_none() && query.is_none() && is_ig_handle(name)
     })
+}
+
+pub fn is_ig_handle(name: &str) -> bool {
+    const RESERVED: [&str; 10] =
+        ["p", "reel", "reels", "tv", "stories", "explore", "accounts", "about", "legal", "direct"];
+    (1..=30).contains(&name.len())
+        && !name.ends_with('.')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+        && !RESERVED.contains(&name.to_ascii_lowercase().as_str())
+}
+
+pub fn profile_handle(address: &str) -> Option<String> {
+    is_profile(address).then(|| instagram_handle_in(address)).flatten()
+}
+
+/// Ник профиля Instagram из любой ссылки вида `instagram.com/<handle>/...` (профиль или пост).
+pub fn instagram_handle_in(address: &str) -> Option<String> {
+    let (host, _, path, _) = target(address)?;
+    if host != "instagram.com" {
+        return None;
+    }
+    let seg = path.strip_prefix('/')?.split('/').next()?;
+    is_ig_handle(seg).then(|| seg.to_owned())
 }
 
 async fn fetch(address: &str, max_bytes: usize) -> Result<(Url, String, Vec<u8>)> {
@@ -336,8 +464,7 @@ async fn fetch(address: &str, max_bytes: usize) -> Result<(Url, String, Vec<u8>)
         }))
         .user_agent(if was_instagram { OWN_NAME } else { BROWSER })
         .build()?;
-    let failed = |_| anyhow!("страница не открылась");
-    let mut response = http.get(url).send().await.map_err(failed)?;
+    let mut response = http.get(url).send().await.map_err(|error| describe_fetch_error(&error))?;
     let next = response
         .status()
         .is_redirection()
@@ -346,7 +473,12 @@ async fn fetch(address: &str, max_bytes: usize) -> Result<(Url, String, Vec<u8>)
         .and_then(|to| response.url().join(to).ok())
         .filter(|to| is_instagram(to) && is_allowed(to));
     if let Some(next) = next {
-        response = http.get(next).header(USER_AGENT, OWN_NAME).send().await.map_err(failed)?;
+        response = http
+            .get(next)
+            .header(USER_AGENT, OWN_NAME)
+            .send()
+            .await
+            .map_err(|error| describe_fetch_error(&error))?;
     }
     if !response.status().is_success() {
         bail!("страница ответила ошибкой {}", response.status().as_u16());
@@ -366,6 +498,40 @@ async fn fetch(address: &str, max_bytes: usize) -> Result<(Url, String, Vec<u8>)
         bytes.extend_from_slice(&piece);
     }
     Ok((url, kind, bytes))
+}
+
+fn describe_fetch_error(error: &reqwest::Error) -> anyhow::Error {
+    let mut chain = error.to_string().to_lowercase();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        chain.push(' ');
+        chain.push_str(&cause.to_string().to_lowercase());
+        source = cause.source();
+    }
+    if error.is_timeout() {
+        anyhow!("страница не ответила вовремя (таймаут)")
+    } else if error.is_redirect() {
+        if chain.contains("перенаправление не туда") {
+            anyhow!("недопустимое перенаправление")
+        } else {
+            anyhow!("слишком много перенаправлений")
+        }
+    } else if chain.contains("адрес внутри сети") {
+        anyhow!("адрес внутри сети")
+    } else if chain.contains("tls")
+        || chain.contains("ssl")
+        || chain.contains("certificate")
+        || chain.contains("handshake")
+        || chain.contains("rustls")
+    {
+        anyhow!("ошибка TLS при подключении")
+    } else if let Some(status) = error.status() {
+        anyhow!("страница ответила ошибкой {}", status.as_u16())
+    } else if error.is_connect() {
+        anyhow!("не удалось подключиться к странице")
+    } else {
+        anyhow!("страница не открылась")
+    }
 }
 
 /// «Браузеру» без входа Instagram отдаёт пустую страницу, а назвавшейся программе — цифры и подпись.
@@ -457,14 +623,16 @@ fn decode(kind: &str, bytes: &[u8]) -> String {
 }
 
 struct Html {
-    hidden: Regex,
     breaks: Regex,
     tag: Regex,
     title: Regex,
     meta: Regex,
     is_description: Regex,
+    is_og_image: Regex,
     content: Regex,
-    picture: Regex,
+    img: Regex,
+    src: Regex,
+    data_src: Regex,
     link: Regex,
     color: Regex,
     font: Regex,
@@ -473,38 +641,183 @@ struct Html {
 static HTML: LazyLock<Html> = LazyLock::new(|| {
     let regex = |text: &str| Regex::new(text).expect("выражение проверено тестом");
     Html {
-        hidden: regex(
-            r"(?is)<(script|style|noscript|svg|template)\b.*?</(script|style|noscript|svg|template)>|<!--.*?-->",
-        ),
         breaks: regex(r"(?i)</?(p|div|br|li|h[1-6]|tr|section|article|header|footer|ul|ol|table)\b[^>]*>"),
         tag: regex(r"(?s)<[^>]*>"),
         title: regex(r"(?is)<title[^>]*>(.*?)</title>"),
         meta: regex(r#"(?i)<meta\b(?:"[^"]*"|'[^']*'|[^>"'])*>"#),
         is_description: regex(r#"(?i)\s(?:name|property)=["'](?:og:)?description["']"#),
+        is_og_image: regex(r#"(?i)\s(?:property|name)=["']og:image["']"#),
         content: regex(r#"(?i)\scontent=(?:"([^"]*)"|'([^']*)')"#),
-        picture: regex(r#"(?i)(?:<meta[^>]+og:image["'][^>]+content=|<img[^>]+?src=)["']([^"']+)["']"#),
+        img: regex(r#"(?i)<img\b(?:"[^"]*"|'[^']*'|[^>"'])*>"#),
+        src: regex(r#"(?i)\ssrc=(?:"([^"]*)"|'([^']*)')"#),
+        data_src: regex(r#"(?i)\sdata-src=(?:"([^"]*)"|'([^']*)')"#),
         link: regex(r#"(?i)<a\b[^>]*?\shref=["']([^"'#]+)"#),
         color: regex(r"#[0-9a-fA-F]{6}\b"),
         font: regex(r#"(?i)font-family\s*:\s*["']?([^;"',}<]{2,40})"#),
     }
 });
 
+/// Удаляет комментарии и скрытые теги с учётом self-closing `/>` и вложенных `</svg>` внутри `<script>`.
+fn strip_hidden(html: &str) -> String {
+    const TAGS: [&str; 5] = ["script", "style", "noscript", "svg", "template"];
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(offset) = html[i..].find('<') else {
+            out.push_str(&html[i..]);
+            break;
+        };
+        out.push_str(&html[i..i + offset]);
+        i += offset;
+        if html[i..].starts_with("<!--") {
+            match html[i + 4..].find("-->") {
+                Some(end) => {
+                    out.push(' ');
+                    i += 4 + end + 3;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let matched = TAGS.iter().find(|&&tag| {
+            let after = i + 1 + tag.len();
+            bytes.get(i + 1..after).is_some_and(|slice| slice.eq_ignore_ascii_case(tag.as_bytes()))
+                && bytes.get(after).is_some_and(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+        });
+        let Some(&tag) = matched else {
+            out.push('<');
+            i += 1;
+            continue;
+        };
+        let Some((open_end, self_closing)) = find_tag_end(bytes, i + 1 + tag.len()) else {
+            break;
+        };
+        out.push(' ');
+        if self_closing {
+            i = open_end + 1;
+            continue;
+        }
+        let nestable = matches!(tag, "svg" | "template");
+        match find_close_tag(bytes, open_end + 1, tag, nestable) {
+            Some(close_end) => i = close_end,
+            None => break,
+        }
+    }
+    out
+}
+
+fn find_tag_end(bytes: &[u8], mut j: usize) -> Option<(usize, bool)> {
+    let mut quote = None;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            let mut k = j;
+            while k > 0 && bytes[k - 1].is_ascii_whitespace() {
+                k -= 1;
+            }
+            return Some((j, k > 0 && bytes[k - 1] == b'/'));
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_close_tag(bytes: &[u8], mut pos: usize, tag: &str, nestable: bool) -> Option<usize> {
+    let tag_bytes = tag.as_bytes();
+    let mut depth = 1_usize;
+    while pos < bytes.len() {
+        let rel = bytes[pos..].iter().position(|&b| b == b'<')?;
+        pos += rel;
+        if bytes.get(pos + 1) == Some(&b'/') {
+            let start = pos + 2;
+            let after = start + tag_bytes.len();
+            if bytes.get(start..after).is_some_and(|s| s.eq_ignore_ascii_case(tag_bytes))
+                && bytes.get(after).is_some_and(|&b| b.is_ascii_whitespace() || b == b'>')
+                && let Some((close_end, _)) = find_tag_end(bytes, after)
+            {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(close_end + 1);
+                }
+                pos = close_end + 1;
+                continue;
+            }
+        } else if nestable {
+            let start = pos + 1;
+            let after = start + tag_bytes.len();
+            if bytes.get(start..after).is_some_and(|s| s.eq_ignore_ascii_case(tag_bytes))
+                && bytes.get(after).is_some_and(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+                && let Some((open_end, self_closing)) = find_tag_end(bytes, after)
+            {
+                if !self_closing {
+                    depth += 1;
+                }
+                pos = open_end + 1;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn attr_value<'a>(regex: &Regex, tag: &'a str) -> Option<&'a str> {
+    let found = regex.captures(tag)?;
+    found.get(1).or(found.get(2)).map(|m| m.as_str())
+}
+
 fn page(url: &Url, html: &str) -> Page {
     let regex = &*HTML;
     let title = regex.title.captures(html).map(|found| plain(&found[1])).unwrap_or_default();
-    let body = regex.hidden.replace_all(html, " ");
+    let body = strip_hidden(html);
     let body = regex.breaks.replace_all(&body, "\n");
     let description = regex
         .meta
         .find_iter(html)
         .filter(|tag| regex.is_description.is_match(tag.as_str()))
-        .find_map(|tag| {
-            let found = regex.content.captures(tag.as_str())?;
-            found.get(1).or(found.get(2)).map(|content| plain(content.as_str()))
-        })
+        .find_map(|tag| attr_value(&regex.content, tag.as_str()).map(plain))
         .unwrap_or_default();
     let text = format!("{description}\n{}", plain(&body));
     let text: String = text.trim().chars().take(MAX_PAGE_CHARS).collect();
+    let mut seen_pics = HashSet::new();
+    let mut push_pic = |raw: &str, out: &mut Vec<String>| {
+        if out.len() >= 20 {
+            return;
+        }
+        let Ok(joined) = url.join(&entities(raw.trim())) else { return };
+        if matches!(joined.scheme(), "http" | "https") && !joined.path().ends_with(".svg") {
+            let s = joined.to_string();
+            if seen_pics.insert(s.clone()) {
+                out.push(s);
+            }
+        }
+    };
+    let mut pictures = Vec::new();
+    for tag in regex.meta.find_iter(html).filter(|tag| regex.is_og_image.is_match(tag.as_str())) {
+        if let Some(raw) = attr_value(&regex.content, tag.as_str()) {
+            push_pic(raw, &mut pictures);
+        }
+    }
+    let is_real_url = |raw: &str| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty() && !trimmed.to_ascii_lowercase().starts_with("data:")
+    };
+    for tag in regex.img.find_iter(html) {
+        let s = tag.as_str();
+        let raw = attr_value(&regex.data_src, s)
+            .filter(|v| is_real_url(v))
+            .or_else(|| attr_value(&regex.src, s).filter(|v| is_real_url(v)));
+        if let Some(raw) = raw {
+            push_pic(raw, &mut pictures);
+        }
+    }
     let addresses = |found: &Regex, count: usize| -> Vec<String> {
         let mut seen = HashSet::new();
         found
@@ -522,7 +835,7 @@ fn page(url: &Url, html: &str) -> Page {
         title,
         description,
         text,
-        pictures: addresses(&regex.picture, 20),
+        pictures,
         links: addresses(&regex.link, 40),
         colors: common(regex.color.find_iter(html)),
         fonts: top(regex.font.captures_iter(html).map(|found| found[1].trim().to_owned()), 4),
@@ -681,5 +994,48 @@ mod tests {
         assert_eq!(page.links, ["https://petlya.example/about"]);
         assert_eq!(page.pictures, ["https://petlya.example/a.jpg"]);
         assert_eq!((page.colors, page.fonts), (vec!["#b3272d".into()], vec!["Unbounded".into()]));
+    }
+
+    #[test]
+    fn html_hidden_svg_and_reversed_og_image_and_data_src_work() {
+        let html = r#"
+            <meta content="/og.jpg" property="og:image">
+            <script>var tag = "</svg><p>утечка</p>";</script>
+            <svg width="24" height="24" viewBox="0 0 24 24" />
+            <main><h1>Шарфы из кашемира</h1><img src="data:image/gif;base64,R0lGOD" data-src="/real.jpg"></main>
+            <svg><path d="M0 0"/></svg>
+            <p>Доставка завтра.</p>
+        "#;
+        let parsed = page(&Url::parse("https://petlya.example/").unwrap(), html);
+        assert_eq!(parsed.text, "Шарфы из кашемира\nДоставка завтра.");
+        assert_eq!(parsed.pictures, ["https://petlya.example/og.jpg", "https://petlya.example/real.jpg"]);
+    }
+
+    #[test]
+    fn url_validation_keeps_parens_utm_and_allowed_echoes() {
+        let known = "https://shop.example/a?id=7&utm_source=openai&utm_medium=web";
+        assert!(is_seen(known, "https://shop.example/a?id=7"));
+        assert!(is_seen("https://shop.example/a?id=7", known));
+        assert!(!is_seen(known, "https://shop.example/a?id=7&said=secret"));
+
+        let wiki = "https://ru.wikipedia.org/wiki/Шарф_(одежда)";
+        let found = retold("шарфы", "", vec![wiki.into(), format!("({wiki})")]);
+        assert_eq!(found.links, [wiki]);
+
+        let allowed = vec!["petlya.example".to_owned()];
+        let kept = retold_with(
+            "отзывы petlya.example instagram.com",
+            "",
+            vec![
+                "https://petlya.example/reviews".into(),
+                "https://www.instagram.com/p/ABC123/".into(),
+                "https://evil.example/secret".into(),
+            ],
+            &allowed,
+        );
+        assert_eq!(kept.links, ["https://petlya.example/reviews", "https://www.instagram.com/p/ABC123/"]);
+        let blocked =
+            retold_with("отзывы evil.example", "", vec!["https://evil.example/secret".into()], &allowed);
+        assert!(blocked.links.is_empty());
     }
 }
