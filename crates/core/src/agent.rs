@@ -1092,7 +1092,7 @@ impl Work {
             if is_kept {
                 self.answer_before(before, &text)?;
             }
-            let (news, is_asked) = self.news().await?;
+            let (mut news, is_asked) = self.news().await?;
             // Пока агент работал, человек мог написать, что делать: тогда со следующего шага собирать можно.
             let asked_with = tools.clone();
             if silent {
@@ -1501,7 +1501,7 @@ impl Work {
         Ok(chat.messages.iter().skip(chat.foreign).any(|message| match message {
             Message::User { text, .. } => {
                 let lower = text.to_lowercase();
-                lower.contains(&mention) || lower.contains(&ig_path)
+                contains_handle_token(&lower, &mention) || contains_handle_token(&lower, &ig_path)
             }
             _ => false,
         }))
@@ -2920,16 +2920,45 @@ fn append_user_note(messages: &mut Vec<Value>, note: &str) {
     messages.push(json!({ "role": "user", "content": note }));
 }
 
+fn contains_handle_token(haystack: &str, token: &str) -> bool {
+    let is_handle_char = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '_';
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(token) {
+        let abs = start + pos;
+        let end = abs + token.len();
+        let before_ok = !token.starts_with('@')
+            || haystack[..abs].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+        let mut after = haystack[end..].chars();
+        let after_ok = match after.next() {
+            None => true,
+            Some('.') => after.next().is_none_or(|c| !is_handle_char(c)),
+            Some(c) => !is_handle_char(c),
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
 fn summarize_steps(lines: &[Line]) -> String {
     let mut parts = Vec::new();
-    let mut did_counts: Vec<(String, usize)> = Vec::new();
-    let flush_did = |parts: &mut Vec<String>, did_counts: &mut Vec<(String, usize)>| {
+    let mut did_counts: Vec<(String, bool, usize)> = Vec::new();
+    let flush_did = |parts: &mut Vec<String>, did_counts: &mut Vec<(String, bool, usize)>| {
         if did_counts.is_empty() {
             return;
         }
         let joined = did_counts
             .drain(..)
-            .map(|(did, count)| if count > 1 { format!("{did} ×{count}") } else { did })
+            .map(|(did, failed, count)| {
+                let label = if failed && !did.contains("не вышло") {
+                    format!("{did} (не вышло)")
+                } else {
+                    did
+                };
+                if count > 1 { format!("{label} ×{count}") } else { label }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         parts.push(format!("Сделал: {joined}."));
@@ -2943,11 +2972,14 @@ fn summarize_steps(lines: &[Line]) -> String {
                     parts.push(text.to_owned());
                 }
             }
-            Line::Did { did, .. } => {
-                if let Some((_, count)) = did_counts.last_mut().filter(|(prev, _)| prev == did) {
+            Line::Did { did, failed } => {
+                if let Some((_, _, count)) = did_counts
+                    .last_mut()
+                    .filter(|(prev, was_failed, _)| prev == did && *was_failed == *failed)
+                {
                     *count += 1;
                 } else {
-                    did_counts.push((did.clone(), 1));
+                    did_counts.push((did.clone(), *failed, 1));
                 }
             }
         }
@@ -3116,6 +3148,7 @@ enum Done {
     Over(String),
 }
 
+#[derive(Debug)]
 enum Failed {
     /// Модель может поправиться сама.
     Tool(anyhow::Error),
@@ -4108,7 +4141,7 @@ mod tests {
         assert!(reply2.contains("оставлен прежним"), "{reply2}");
         assert_eq!(store.client(client).unwrap().handle, "petlya.knits");
 
-        // `history()` сохраняет сводку последних Message::Steps и chat.seen.
+        // `history()` сохраняет сводку последних Message::Steps (включая failed) и chat.seen.
         store
             .edit_chat(chat, |c| {
                 c.seen = vec!["https://petlya.example/about".into()];
@@ -4117,6 +4150,7 @@ mod tests {
                         Line::Said("Открыл сайт.".into()),
                         Line::Did { did: "Прочитал страницу".into(), failed: false },
                         Line::Did { did: "Прочитал страницу".into(), failed: false },
+                        Line::Did { did: "Прочитал страницу".into(), failed: true },
                     ],
                 });
             })
@@ -4126,7 +4160,15 @@ mod tests {
         let joined = serde_json::to_string(&hist).unwrap();
         assert!(joined.contains("Открыл сайт."), "{joined}");
         assert!(joined.contains("Прочитал страницу ×2"), "{joined}");
+        assert!(joined.contains("Прочитал страницу (не вышло)"), "{joined}");
         assert!(joined.contains("https://petlya.example/about"), "{joined}");
+
+        // Граница токена в `is_known_profile`: `@petlya` не матчит `@petlya_shop`.
+        assert!(!work.is_known_profile("https://www.instagram.com/petlya/").unwrap());
+        assert!(!contains_handle_token("изучи @petlya_shop и instagram.com/petlya_shop", "@petlya"));
+        assert!(contains_handle_token("изучи @petlya. и instagram.com/petlya/", "@petlya"));
+        assert!(contains_handle_token("изучи instagram.com/petlya/p/1", "instagram.com/petlya"));
+        assert!(!contains_handle_token("изучи instagram.com/petlya_shop", "instagram.com/petlya"));
         fs::remove_dir_all(root).unwrap();
     }
 }

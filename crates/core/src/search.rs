@@ -257,25 +257,37 @@ fn parse(address: &str) -> Option<Url> {
     Url::parse(&if address.contains("://") { address.into() } else { format!("https://{address}") }).ok()
 }
 
-/// Адрес таким, каким его откроет `fetch`: сайт, порт, путь и запрос (без `utm_*`).
+/// Адрес таким, каким его откроет `fetch`: сайт, порт, путь и запрос.
 fn target(address: &str) -> Option<(String, Option<u16>, String, Option<String>)> {
     let url = parse(address)?;
     let host = url.host_str()?.trim_start_matches("www.").to_owned();
     let is_plain = matches!(url.scheme(), "http" | "https") && url.username().is_empty();
-    (is_plain && url.password().is_none() && host.contains('.'))
-        .then(|| (host, url.port(), url.path().trim_end_matches('/').to_owned(), clean_query(url.query())))
+    (is_plain && url.password().is_none() && host.contains('.')).then(|| {
+        (host, url.port(), url.path().trim_end_matches('/').to_owned(), url.query().map(str::to_owned))
+    })
 }
 
-fn clean_query(query: Option<&str>) -> Option<String> {
-    let query = query?;
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|pair| {
-            let key = pair.split('=').next().unwrap_or("");
-            !key.to_ascii_lowercase().starts_with("utm_")
-        })
-        .collect();
-    (!kept.is_empty()).then(|| kept.join("&"))
+fn is_utm_pair(pair: &str) -> bool {
+    pair.split('=').next().unwrap_or("").to_ascii_lowercase().starts_with("utm_")
+}
+
+/// Все не-`utm_*` параметры должны совпадать; `utm_*` из `known` можно опускать, но новые или изменённые в `asked` запрещены.
+fn query_matches(known: Option<&str>, asked: Option<&str>) -> bool {
+    let split = |q: Option<&str>| -> (Vec<&str>, Vec<&str>) {
+        let mut plain = Vec::new();
+        let mut utm = Vec::new();
+        for pair in q.into_iter().flat_map(|s| s.split('&')).filter(|s| !s.is_empty()) {
+            if is_utm_pair(pair) {
+                utm.push(pair);
+            } else {
+                plain.push(pair);
+            }
+        }
+        (plain, utm)
+    };
+    let (known_plain, known_utm) = split(known);
+    let (asked_plain, asked_utm) = split(asked);
+    known_plain == asked_plain && asked_utm.iter().all(|pair| known_utm.contains(pair))
 }
 
 fn trim_url_token(mut s: &str) -> &str {
@@ -363,7 +375,7 @@ pub fn named_hosts(text: &str) -> impl Iterator<Item = String> + '_ {
     named(text).map(|site| site.0)
 }
 
-/// Сайты из пользовательского файла: отсекает обычные расширения имён файлов вроде `price.pdf`.
+/// Сайты из пользовательского файла: отсекает числа, версии, IPv4 и обычные расширения имён файлов.
 pub fn file_sites(text: &str) -> Vec<(String, String)> {
     const EXTENSIONS: [&str; 22] = [
         "pdf", "docx", "doc", "txt", "md", "csv", "json", "html", "htm", "xml", "jpg", "jpeg", "png", "webp",
@@ -372,28 +384,37 @@ pub fn file_sites(text: &str) -> Vec<(String, String)> {
     words(text)
         .filter_map(|word| {
             let site = target(word)?;
+            if word.contains("://") {
+                return Some((site.0, word.to_owned()));
+            }
             let written = word.split(['/', ':', '?', '#']).next()?;
-            let is_site = word.contains("://")
-                || match site.0.parse::<Ipv4Addr>() {
-                    Ok(_) => written == site.0,
-                    Err(_) => {
-                        let tld = written.rsplit('.').next()?;
-                        tld.chars().count() > 1
-                            && (word.contains('/')
-                                || !EXTENSIONS.contains(&tld.to_ascii_lowercase().as_str()))
-                    }
-                };
-            is_site.then(|| {
-                let url = if word.contains("://") { word.to_owned() } else { format!("https://{}/", site.0) };
-                (site.0, url)
-            })
+            if site.0.parse::<Ipv4Addr>().is_ok() || written.parse::<Ipv4Addr>().is_ok() {
+                return None;
+            }
+            let is_version = written
+                .strip_prefix(['v', 'V'])
+                .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()));
+            if is_version {
+                return None;
+            }
+            let tld = written.rsplit('.').next()?;
+            let valid_tld = tld.chars().count() >= 2
+                && tld.chars().all(char::is_alphabetic)
+                && !EXTENSIONS.contains(&tld.to_ascii_lowercase().as_str());
+            valid_tld.then(|| (site.0.clone(), format!("https://{}/", site.0)))
         })
         .collect()
 }
 
 /// Встречался ли в прочитанном именно этот адрес, без добавок. Сайт без «https://» назвать может только человек.
 pub fn is_seen(known: &str, address: &str) -> bool {
-    target(address).is_some_and(|asked| addresses(known).filter_map(target).any(|seen| seen == asked))
+    let Some((host, port, path, asked_q)) = target(address) else { return false };
+    addresses(known).filter_map(target).any(|(seen_h, seen_p, seen_path, seen_q)| {
+        seen_h == host
+            && seen_p == port
+            && seen_path == path
+            && query_matches(seen_q.as_deref(), asked_q.as_deref())
+    })
 }
 
 /// Назвал ли человек этот сайт: по нему агент ходит свободно.
@@ -1015,8 +1036,20 @@ mod tests {
     fn url_validation_keeps_parens_utm_and_allowed_echoes() {
         let known = "https://shop.example/a?id=7&utm_source=openai&utm_medium=web";
         assert!(is_seen(known, "https://shop.example/a?id=7"));
-        assert!(is_seen("https://shop.example/a?id=7", known));
+        assert!(is_seen(known, "https://shop.example/a?id=7&utm_source=openai"));
+        assert!(!is_seen("https://shop.example/a?id=7", "https://shop.example/a?id=7&utm_campaign=SECRET"));
+        assert!(!is_seen(known, "https://shop.example/a?id=7&utm_source=SECRET"));
         assert!(!is_seen(known, "https://shop.example/a?id=7&said=secret"));
+
+        assert_eq!(
+            file_sites(
+                "Цены 95.50 от 2026.01, сервер 1.2.3.4, релиз v1.20, прайс price.pdf, сайт petlya.by и https://shop.example/p"
+            ),
+            vec![
+                ("petlya.by".into(), "https://petlya.by/".into()),
+                ("shop.example".into(), "https://shop.example/p".into()),
+            ]
+        );
 
         let wiki = "https://ru.wikipedia.org/wiki/Шарф_(одежда)";
         let found = retold("шарфы", "", vec![wiki.into(), format!("({wiki})")]);

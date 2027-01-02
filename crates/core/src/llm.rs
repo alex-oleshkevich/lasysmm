@@ -654,7 +654,10 @@ impl Streamed {
             if let Some(id) = piece["id"].as_str().filter(|id| !id.is_empty()) {
                 call.id = id.into();
             }
-            if let Some(name) = piece["function"]["name"].as_str() {
+            if let Some(name) = piece["function"]["name"].as_str()
+                && !name.is_empty()
+                && (call.name.is_empty() || call.name != name)
+            {
                 call.name.push_str(name);
             }
             if let Some(arguments) = piece["function"]["arguments"].as_str() {
@@ -973,7 +976,7 @@ mod tests {
                     { "index": 0, "type": "reasoning.text", "text": "дальше", "signature": "anth_sig" }
                 ],
                 "tool_calls": [
-                    { "function": { "arguments": "\"шарфы\"}" } }
+                    { "function": { "name": "search", "arguments": "\"шарфы\"}" } }
                 ]
             }),
             &mut |text| out.push_str(text),
@@ -1016,15 +1019,18 @@ mod tests {
             meter: None,
             consent: None,
         };
-        let sse = |body: String| async move {
-            let (mut peer, _) = server.accept().await.unwrap();
-            let mut req = [0; 2048];
-            let _ = peer.read(&mut req).await.unwrap();
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: text/event-stream\r\ncontent-length: {}",
-                body.len()
-            );
-            peer.write_all(format!("{head}\r\n\r\n{body}").as_bytes()).await.unwrap();
+        let sse = |body: String| {
+            let server = &server;
+            async move {
+                let (mut peer, _) = server.accept().await.unwrap();
+                let mut req = [0; 2048];
+                let _ = peer.read(&mut req).await.unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: text/event-stream\r\ncontent-length: {}",
+                    body.len()
+                );
+                peer.write_all(format!("{head}\r\n\r\n{body}").as_bytes()).await.unwrap();
+            }
         };
 
         let ok_body = format!(
